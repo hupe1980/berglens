@@ -45,6 +45,13 @@ $ berglens query --catalog https://catalog.example/api/catalog \
   scope. Every tool call runs under the user's identity, within budgets, with provenance.
 - ⏱️ **Budgets.** Row, time and memory limits per query, with messages that say which one and how
   to raise it.
+- ✅ **Data contracts as tests (ODCS 3.2).** `berglens check` runs every rule of your contracts —
+  `required`, `unique`, `nullValues`, `invalidValues`, `duplicateValues`, `rowCount`, custom SQL —
+  against the lake and fails CI when a blocking rule fails. Row counts come from snapshot metadata
+  when that is exact; `GET /v1/quality/verdict` tells a pipeline whether a snapshot is publishable.
+- 🧬 **OpenLineage out of the box.** Every check run is an OpenLineage event with
+  `dataQualityAssertions` and the snapshot as dataset version — to a JSON-lines file or any
+  receiver (Marquez, DataHub, OpenMetadata).
 - 🛰️ **Arrow Flight SQL** for ADBC, pandas, Polars and BI tools — per-call identity, same rules.
 - 🧱 **Standalone.** One binary, any Iceberg REST catalog, no other service. Deletes and deletion
   vectors applied; read-only SQL enforced.
@@ -69,6 +76,27 @@ berglens metric revenue_per_customer --explain       # the SQL it lowers to
 berglens serve --catalog https://catalog.example --identity exchange
 curl -s localhost:7070/v1/query -H "authorization: Bearer $TOKEN" -d '{"sql":"select 1"}'
 ```
+
+## ✅ Data contracts
+
+```console
+$ BERGLENS_CONTRACTS=contracts/ berglens check
+📋 orders-contract · sales.orders @ 6512379044   ❌ not publishable
+   ✅ orders.rows                 rowCount        10 (expected between 5 and 20) (metadata)
+   ✅ orders.id.required          nullValues      0 (expected = 0)
+   ⚠️  orders.region.eu_only      invalidValues   50 (expected ≤ 10)
+   ❌ orders.region.duplicates    duplicateValues 8 (expected = 0)
+$ echo $?
+1
+```
+
+Contracts are [ODCS](https://bitol-io.github.io/open-data-contract-standard/) files (`*.odcs.yaml`);
+an `iceberg` server's `namespace` plus the object's `physicalName` (or `name`) names the table.
+Failures block unless `severity` is `warning`/`info`/`low`. `text` and `custom` rules are reported
+as skipped; a rule that cannot be evaluated is an error, never a pass. With `--identity service` and
+`quality.interval = "15m"`, `serve` re-checks each table when its snapshot changes and emits the
+results as OpenLineage (`[lineage] jsonl = "…"`, `url = "https://…/api/v1/lineage"`, token in
+`BERGLENS_LINEAGE_TOKEN`).
 
 ## 🤖 MCP
 
@@ -121,6 +149,14 @@ public_url = "https://lens.example.com"
 [flight]
 listen = "127.0.0.1:32010"                 # Arrow Flight SQL; unset = off
 
+[quality]
+contracts = ["contracts/"]                 # files, or directories scanned for *.odcs.yaml
+interval = "15m"                           # serve: re-check on new snapshots (service identity)
+
+[lineage]
+jsonl = "/var/lib/berglens/lineage.jsonl"
+url = "https://marquez.example/api/v1/lineage"
+
 [metrics]
 models = ["models/"]                       # files, or directories scanned for *.ossie.yaml
 
@@ -136,9 +172,11 @@ sql = false                                # service mode: offer query_sql
 | `BERGLENS_IDENTITY` | identity mode |
 | `BERGLENS_CLIENT_SECRET` | client secret for `exchange` / `service` |
 | `BERGLENS_MODELS` | Ossie model paths (`:`-separated) |
+| `BERGLENS_CONTRACTS` | ODCS contract paths (`:`-separated) |
+| `BERGLENS_LINEAGE_TOKEN` | bearer token for the lineage receiver |
 | `BERGLENS_LOG` | log filter, e.g. `info` |
 
-Exit codes: `0` ok · `1` query or catalog error · `2` configuration · `3` budget exceeded ·
+Exit codes: `0` ok · `1` query or catalog error, or blocking checks failed · `2` configuration · `3` budget exceeded ·
 `4` access refused or a restriction cannot be applied.
 
 ## 🛰️ Arrow Flight SQL (notebooks, pandas, Polars, BI)
@@ -176,14 +214,16 @@ A native Postgres-wire endpoint is on the roadmap.
 | `GET /v1/metrics` | metrics and their dimensions |
 | `POST /v1/metrics/query` `{"dimensions": […], "metrics": […], "filter": "…"}` | `{columns, rows, provenance, sql}` |
 | `POST /v1/metrics/explain` | the lowering, without running it |
+| `POST /v1/quality/check` `{"contract"?, "table"?}` | quality reports |
+| `GET /v1/quality/verdict?table=ns.t` | `{publishable, snapshot_id, failed}` |
 | `GET /healthz`, `GET /readyz` | liveness, readiness |
 
 Errors are RFC 9457 `application/problem+json` with the request id.
 
 ## 🗺️ Roadmap
 
-Postgres wire · data-contract (ODCS) quality checks with OpenLineage results ·
-a two-page console (a question, a table) · Ossie Layer 2 (`AGG()` in SQL).
+A two-page console (a question, a table) · Postgres wire · Ossie Layer 2 (`AGG()` in SQL) ·
+quality on write-audit-publish branches · anomaly checks from result history.
 
 ## License
 

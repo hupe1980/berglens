@@ -27,6 +27,10 @@ pub struct AppState {
     pub lens: Lens,
     /// Loaded Ossie models.
     pub models: Arc<Models>,
+    /// Loaded data contracts.
+    pub contracts: Arc<crate::quality::Contracts>,
+    /// Lineage sinks.
+    pub sinks: Arc<crate::lineage::Sinks>,
     mcp: McpSettings,
     server: ServerSettings,
     issuer: Option<String>,
@@ -40,6 +44,8 @@ impl AppState {
         Ok(Self {
             lens: Lens::new(cfg)?,
             models: Arc::new(Models::load(&cfg.metrics.models)?),
+            contracts: Arc::new(crate::quality::Contracts::load(&cfg.quality.contracts)?),
+            sinks: Arc::new(crate::lineage::Sinks::new(&cfg.lineage)?),
             mcp: cfg.mcp.clone(),
             server: cfg.server.clone(),
             issuer: cfg.identity.issuer.clone(),
@@ -108,7 +114,9 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/tables", get(tables))
         .route("/v1/metrics", get(metrics_list))
         .route("/v1/metrics/query", post(metrics_query))
-        .route("/v1/metrics/explain", post(metrics_explain));
+        .route("/v1/metrics/explain", post(metrics_explain))
+        .route("/v1/quality/check", post(quality_check))
+        .route("/v1/quality/verdict", get(quality_verdict));
     if state.mcp_enabled() {
         use rmcp::transport::streamable_http_server::session::never::NeverSessionManager;
         use rmcp::transport::streamable_http_server::{
@@ -217,6 +225,126 @@ async fn mcp_auth(
         sql,
     });
     next.run(req).await
+}
+
+#[derive(Deserialize, Default)]
+struct CheckRequest {
+    contract: Option<String>,
+    table: Option<String>,
+}
+
+async fn run_checks(
+    s: &AppState,
+    headers: &HeaderMap,
+    contract: Option<&str>,
+    table: Option<&str>,
+) -> std::result::Result<(Correlation, Vec<crate::quality::TableReport>), Problem> {
+    let (corr, cred) = s.caller(headers).await?;
+    let _slot = s.slot(&corr).await?;
+    let reports = s
+        .lens
+        .check(&s.contracts, contract, table, cred, corr.clone())
+        .await
+        .map_err(|e| Problem::new(e, &corr))?;
+    s.sinks
+        .emit(&reports, s.lens.catalog().base().as_str())
+        .await;
+    Ok((corr, reports))
+}
+
+async fn quality_check(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<CheckRequest>>,
+) -> Response {
+    let req = body.map(|b| b.0).unwrap_or_default();
+    match run_checks(&s, &headers, req.contract.as_deref(), req.table.as_deref()).await {
+        Ok((corr, reports)) => with_correlation(
+            Json(serde_json::json!({ "reports": reports })).into_response(),
+            &corr,
+        ),
+        Err(p) => p.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct VerdictQuery {
+    table: String,
+}
+
+/// Is the table's current snapshot publishable under its contracts?
+async fn quality_verdict(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<VerdictQuery>,
+) -> Response {
+    match run_checks(&s, &headers, None, Some(&q.table)).await {
+        Ok((corr, reports)) => {
+            let failed: Vec<&crate::quality::RuleResult> = reports
+                .iter()
+                .flat_map(|r| r.results.iter())
+                .filter(|x| {
+                    x.blocking
+                        && matches!(
+                            x.status,
+                            crate::quality::Status::Failed | crate::quality::Status::Error
+                        )
+                })
+                .collect();
+            let body = serde_json::json!({
+                "table": q.table,
+                "snapshot_id": reports.first().and_then(|r| r.snapshot_id),
+                "publishable": failed.is_empty(),
+                "failed": failed,
+                "contracts": reports.iter().map(|r| &r.contract).collect::<Vec<_>>(),
+            });
+            with_correlation(Json(body).into_response(), &corr)
+        }
+        Err(p) => p.into_response(),
+    }
+}
+
+/// Re-check tables whose snapshot changed, as the service identity.
+pub async fn schedule_checks(s: AppState, every: std::time::Duration) {
+    let mut last: std::collections::HashMap<String, Option<i64>> = Default::default();
+    let mut tick = tokio::time::interval(every);
+    loop {
+        tick.tick().await;
+        for (_, _, ns, tbl) in s.contracts.targets(None, None) {
+            let name = format!("{}.{tbl}", ns.join("."));
+            let corr = Correlation::new(None, None);
+            let Ok(cred) = s.lens.identity().for_cli(&corr).await else {
+                continue;
+            };
+            let snap = match s
+                .lens
+                .load_table(cred.clone(), corr.clone(), &ns, &tbl)
+                .await
+            {
+                Ok(t) => t.metadata.current_snapshot().map(|x| x.snapshot_id()),
+                Err(e) => {
+                    tracing::warn!("quality: {name}: {e}");
+                    continue;
+                }
+            };
+            if last.get(&name) == Some(&snap) {
+                continue;
+            }
+            match s
+                .lens
+                .check(&s.contracts, None, Some(&name), cred, corr)
+                .await
+            {
+                Ok(reports) => {
+                    s.sinks
+                        .emit(&reports, s.lens.catalog().base().as_str())
+                        .await;
+                    last.insert(name, snap);
+                }
+                Err(e) => tracing::warn!("quality: {name}: {e}"),
+            }
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -329,6 +457,18 @@ pub async fn serve(cfg: Config) -> Result<()> {
         eprintln!(
             "   mcp      off — needs --identity exchange or service (MCP forbids token passthrough)"
         );
+    }
+    if let Some(every) = cfg.quality.interval {
+        if state.lens.identity().mode() == IdentityMode::Service && !state.contracts.is_empty() {
+            eprintln!(
+                "   quality  every {} ({} contract(s))",
+                humantime::format_duration(every),
+                state.contracts.all().len()
+            );
+            tokio::spawn(schedule_checks(state.clone(), every));
+        } else {
+            eprintln!("   quality  schedule off — needs --identity service and quality.contracts");
+        }
     }
     if let Some(f) = cfg.flight.listen {
         let lens = state.lens.clone();

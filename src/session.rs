@@ -327,6 +327,19 @@ impl Lens {
         .await
     }
 
+    /// Load one table under the caller's identity (metadata, restrictions, planning mode).
+    pub async fn load_table(
+        &self,
+        credential: CatalogCredential,
+        corr: Correlation,
+        namespace: &[String],
+        name: &str,
+    ) -> Result<crate::catalog::LoadedTable> {
+        let deadline = Instant::now() + self.budget.timeout;
+        let session = self.catalog.session(credential, corr, deadline).await?;
+        session.load_table(namespace, name).await
+    }
+
     /// Every table the caller can see, with whether it is restricted.
     pub async fn tables(
         &self,

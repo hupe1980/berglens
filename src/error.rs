@@ -48,6 +48,9 @@ pub enum Error {
     /// Anything the query engine reports.
     #[error("{0}")]
     Engine(String),
+    /// Data-contract checks failed (the report was printed).
+    #[error("{0} blocking quality check(s) failed")]
+    ChecksFailed(usize),
     /// A metric query violates Ossie's rules.
     #[error("{code}: {message}")]
     Metric {
@@ -110,6 +113,7 @@ impl Error {
             Self::Upstream(_) => (502, "catalog-unavailable"),
             Self::Engine(_) => (500, "engine"),
             Self::Metric { .. } => (422, "metric-query"),
+            Self::ChecksFailed(_) => (422, "checks-failed"),
         }
     }
 

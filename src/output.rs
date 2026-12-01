@@ -224,6 +224,90 @@ pub fn write_tables(out: &mut dyn Write, tables: &[TableEntry], format: Format) 
     Ok(())
 }
 
+/// Write quality reports: one block per table, one line per rule.
+pub fn write_reports(
+    out: &mut dyn Write,
+    reports: &[crate::quality::TableReport],
+    format: Format,
+    color: bool,
+) -> Result<()> {
+    use crate::quality::Status;
+    let io = |e: std::io::Error| Error::Engine(format!("writing output: {e}"));
+    if format == Format::Json {
+        for r in reports {
+            writeln!(out, "{}", serde_json::to_string(r).unwrap()).map_err(io)?;
+        }
+        return Ok(());
+    }
+    let paint = |code: &str, s: &str| {
+        if color {
+            format!("\x1b[{code}m{s}\x1b[0m")
+        } else {
+            s.to_string()
+        }
+    };
+    for r in reports {
+        let snap = r
+            .snapshot_id
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| "no snapshot".into());
+        let verdict = if r.publishable {
+            paint("32", "✅ publishable")
+        } else {
+            paint("31", "❌ not publishable")
+        };
+        let lock = if r.restricted {
+            " 🔒 restricted view"
+        } else {
+            ""
+        };
+        writeln!(
+            out,
+            "📋 {} · {} @ {snap}{lock}   {verdict}",
+            r.contract, r.table
+        )
+        .map_err(io)?;
+        let width = r.results.iter().map(|x| x.rule.len()).max().unwrap_or(0);
+        for x in &r.results {
+            let icon = match (x.status, x.blocking) {
+                (Status::Passed, _) => "✅",
+                (Status::Failed, true) => "❌",
+                (Status::Failed, false) => "⚠️ ",
+                (Status::Error, _) => "💥",
+                (Status::Skipped, _) => "⏭️ ",
+            };
+            let actual = x
+                .actual
+                .map(|v| {
+                    if v.fract() == 0.0 {
+                        format!("{v:.0}")
+                    } else {
+                        format!("{v:.2}")
+                    }
+                })
+                .unwrap_or_else(|| "—".into());
+            let src = if x.source == "metadata" {
+                paint("2", " (metadata)")
+            } else {
+                String::new()
+            };
+            let msg = x
+                .message
+                .as_ref()
+                .map(|m| paint("2", &format!("  {m}")))
+                .unwrap_or_default();
+            writeln!(
+                out,
+                "   {icon} {:<width$}  {:<15} {actual} (expected {}){src}{msg}",
+                x.rule, x.metric, x.expected
+            )
+            .map_err(io)?;
+        }
+        writeln!(out).map_err(io)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -75,6 +75,18 @@ enum Command {
         #[arg(long, value_enum, default_value_t = Format::Table)]
         format: Format,
     },
+    /// Run the data-contract (ODCS) checks; exits 1 when a blocking check fails.
+    Check {
+        /// Only this contract (id or name).
+        #[arg(long)]
+        contract: Option<String>,
+        /// Only this table (`namespace.table`).
+        #[arg(long)]
+        table: Option<String>,
+        /// Output format (table or json).
+        #[arg(long, value_enum, default_value_t = Format::Table)]
+        format: Format,
+    },
     /// List the tables you can see; 🔒 marks restricted ones.
     Tables {
         /// Only this namespace (levels separated by dots).
@@ -198,6 +210,50 @@ async fn run(cli: Cli) -> Result<(), Error> {
                 format,
                 color,
             )
+        }
+        Command::Check {
+            contract,
+            table,
+            format,
+        } => {
+            let contracts = berglens::quality::Contracts::load(&cfg.quality.contracts)?;
+            let sinks = berglens::lineage::Sinks::new(&cfg.lineage)?;
+            let lens = Lens::new(&cfg)?;
+            let corr = Correlation::new(None, None);
+            let cred = lens.identity().for_cli(&corr).await?;
+            let reports = lens
+                .check(
+                    &contracts,
+                    contract.as_deref(),
+                    table.as_deref(),
+                    cred,
+                    corr,
+                )
+                .await?;
+            sinks.emit(&reports, lens.catalog().base().as_str()).await;
+            let color = std::io::stdout().is_terminal();
+            output::write_reports(&mut std::io::stdout().lock(), &reports, format, color)?;
+            let failed: usize = reports
+                .iter()
+                .map(|r| {
+                    r.results
+                        .iter()
+                        .filter(|x| {
+                            x.blocking
+                                && matches!(
+                                    x.status,
+                                    berglens::quality::Status::Failed
+                                        | berglens::quality::Status::Error
+                                )
+                        })
+                        .count()
+                })
+                .sum();
+            if failed > 0 {
+                Err(Error::ChecksFailed(failed))
+            } else {
+                Ok(())
+            }
         }
         Command::Tables { namespace, format } => {
             let lens = Lens::new(&cfg)?;

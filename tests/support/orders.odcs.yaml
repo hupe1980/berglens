@@ -1,0 +1,35 @@
+apiVersion: v3.2.0
+kind: DataContract
+id: orders-contract
+name: Orders
+version: 1.2.0
+status: active
+servers:
+  - server: lake
+    type: iceberg
+    namespace: sales
+schema:
+  - name: orders
+    physicalType: table
+    quality:
+      - {id: orders.rows, metric: rowCount, mustBeBetween: [5, 20]}
+      - {id: orders.region.duplicates, metric: duplicateValues, arguments: {properties: [region]}, mustBe: 0, dimension: uniqueness}
+      - {id: orders.text, type: text, description: Orders look plausible}
+    properties:
+      - {name: id, logicalType: integer, required: true, unique: true}
+      - name: region
+        logicalType: string
+        quality:
+          - {id: orders.region.valid, metric: invalidValues, arguments: {validValues: [EU, US]}, mustBe: 0}
+          - {id: orders.region.eu_only, metric: invalidValues, arguments: {validValues: [EU]}, mustBeLessOrEqualTo: 10, unit: percent, severity: warning}
+      - name: email
+        logicalType: string
+        quality:
+          - {id: orders.email.pattern, metric: invalidValues, arguments: {pattern: '^user[0-9]+@example\.org$'}}
+      - name: amount
+        logicalType: number
+        quality:
+          - {id: orders.amount.max, type: sql, query: "SELECT MAX({property}) FROM {object}", mustBeLessOrEqualTo: 100}
+          - {id: orders.amount.string, type: sql, query: "SELECT 'x' FROM {object}", mustBe: 0}
+          - {id: orders.amount.delete, type: sql, query: "DELETE FROM {object}", mustBe: 0}
+          - {id: orders.amount.file, type: sql, query: "SELECT COUNT(*) FROM '/etc/passwd'", mustBe: 0}

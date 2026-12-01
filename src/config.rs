@@ -27,6 +27,47 @@ pub struct Config {
     pub mcp: McpSettings,
     /// Arrow Flight SQL endpoint.
     pub flight: FlightSettings,
+    /// Data-contract checks.
+    pub quality: QualitySettings,
+    /// Where results go.
+    pub lineage: LineageSettings,
+}
+
+/// Data-contract checks.
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields, default)]
+pub struct QualitySettings {
+    /// ODCS files, or directories scanned for `*.odcs.{yaml,yml}`.
+    pub contracts: Vec<PathBuf>,
+    /// Re-check tables whose snapshot changed at this interval (service identity only).
+    #[serde(default, with = "opt_duration")]
+    pub interval: Option<Duration>,
+}
+
+/// OpenLineage sinks.
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields, default)]
+pub struct LineageSettings {
+    /// Append events to this JSON-lines file.
+    pub jsonl: Option<PathBuf>,
+    /// POST events here (e.g. `https://marquez.example/api/v1/lineage`).
+    pub url: Option<String>,
+    /// Job namespace (default `berglens`).
+    pub namespace: Option<String>,
+}
+
+mod opt_duration {
+    use std::time::Duration;
+
+    use serde::Deserialize;
+
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+        d: D,
+    ) -> Result<Option<Duration>, D::Error> {
+        let s = Option::<String>::deserialize(d)?;
+        s.map(|s| humantime::parse_duration(&s).map_err(serde::de::Error::custom))
+            .transpose()
+    }
 }
 
 /// Arrow Flight SQL settings.
@@ -236,6 +277,9 @@ impl Config {
         }
         if let Some(v) = env("BERGLENS_WAREHOUSE") {
             cfg.catalog.warehouse = Some(v);
+        }
+        if let Some(v) = env("BERGLENS_CONTRACTS") {
+            cfg.quality.contracts = std::env::split_paths(&v).collect();
         }
         if let Some(v) = env("BERGLENS_MODELS") {
             cfg.metrics.models = std::env::split_paths(&v).collect();

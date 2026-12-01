@@ -138,3 +138,30 @@ async fn metric_command_answers_and_explains() {
         "{s}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn check_prints_report_and_fails_ci() {
+    let lake = Lake::new().await;
+    let out = tokio::task::spawn_blocking({
+        let mut c = berglens(&lake);
+        c.env(
+            "BERGLENS_CONTRACTS",
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/support/orders.odcs.yaml"
+            ),
+        );
+        move || c.args(["check"]).output().unwrap()
+    })
+    .await
+    .unwrap();
+    let s = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "{s}");
+    assert!(
+        s.contains("❌ not publishable")
+            && s.contains("✅ orders.id.required")
+            && s.contains("(metadata)"),
+        "{s}"
+    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains("blocking quality check(s) failed"));
+}
