@@ -1,0 +1,31 @@
++++
+title = "Status"
+description = "What berglens does today, what it deliberately does not do, and what is next."
+weight = 3
++++
+
+## Works today
+
+- SQL over any Iceberg REST catalog; client- and server-side planning; deletes and deletion vectors.
+- Iceberg read restrictions: the row filter and all nine projection actions, fail-closed.
+- Identity: `direct`, `exchange` (RFC 8693), `service`; request ids and trace context on every call.
+- Metrics: Apache Ossie wide-table queries with all 17 error codes.
+- MCP server: five tools, scope-gated SQL, protected-resource metadata.
+- Arrow Flight SQL; Grafana through the HTTP API.
+- ODCS data-contract checks, verdict API, scheduler, OpenLineage events.
+- The web UI.
+
+## Not by design
+
+Writing tables · being a catalog · running a language model · a lineage server of its own.
+
+## Next
+
+- Ossie's relational layer (`AGG()` in SQL).
+- A Postgres-wire endpoint (for BI tools without Flight SQL).
+- Checks on write-audit-publish branches, and time travel.
+- Anomaly checks from result history; tracking erasure requests.
+- Results as Iceberg tables.
+
+Limitations today: data files must be Parquet; S3-compatible storage, HTTP(S) pre-signed files and
+local files (development) are supported.

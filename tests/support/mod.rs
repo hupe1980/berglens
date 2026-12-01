@@ -639,7 +639,9 @@ async fn load(
         body["config"]["scan-planning-mode"] = json!("server");
     }
     if let Some(r) = &p.restrictions
-        && p.only_table.as_deref().is_none_or(|only| only == t)
+        && p.only_table
+            .as_deref()
+            .is_none_or(|only| only == t || only == format!("{ns}.{t}"))
     {
         body["read-restrictions"] = r.clone();
     }

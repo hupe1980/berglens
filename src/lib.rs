@@ -1,16 +1,22 @@
 //! # berglens
 //!
-//! A read-only lens onto Apache Iceberg. berglens answers SQL over any Iceberg REST catalog
-//! under the caller's own identity, and enforces the catalog's read restrictions — the
-//! required row filter and every column projection action of the REST specification —
-//! before any user expression can see a value. Nothing it does writes to a table.
+//! A read-only lens onto Apache Iceberg: SQL, governed metrics, data-contract checks and an MCP
+//! server over any Iceberg REST catalog. Every answer runs under the caller's own catalog identity,
+//! and the catalog's read restrictions — the required row filter and every column projection action
+//! of the REST specification — are enforced inside the scan, before any query expression sees a
+//! value. Nothing berglens does writes to a table.
 //!
 //! The pieces an embedder uses:
 //!
 //! - [`config::Config`] — layered configuration.
-//! - [`session::Lens`] — one catalog connection; [`session::Lens::query`] runs a statement for a
-//!   [`identity::CatalogCredential`] and returns rows plus [`provenance::Provenance`].
-//! - [`server`] — the HTTP service behind `berglens serve`.
+//! - [`session::Lens`] — one catalog connection; [`Lens::query`](session::Lens::query) runs a
+//!   statement for an [`identity::CatalogCredential`] and returns rows plus
+//!   [`provenance::Provenance`].
+//! - [`semantic`] — Apache Ossie models and wide-table metric queries
+//!   ([`Lens::metric`](session::Lens::metric)).
+//! - [`quality`] — ODCS data-contract checks ([`Lens::check`](session::Lens::check)) and
+//!   [`lineage`] for their OpenLineage events.
+//! - [`server`], [`mcp`], [`flight`] — the HTTP API, the MCP endpoint and Arrow Flight SQL.
 
 #![forbid(unsafe_code)]
 
@@ -33,5 +39,7 @@ pub mod server;
 pub mod session;
 pub mod storage;
 pub mod trace;
+#[cfg(feature = "ui")]
+pub mod ui;
 
 pub use error::{Error, Result};

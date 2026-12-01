@@ -1,0 +1,149 @@
+// One way to call berglens: the token as a bearer header, RFC 9457 problems surfaced as they are,
+// a rejected token forgotten.
+import { credential, forget } from "./session";
+
+export class ApiError extends Error {
+  constructor(
+    public status: number,
+    message: string,
+    public title?: string,
+    /** berglens's request id: the string that finds this call in the catalog's audit trail. */
+    public reference?: string,
+  ) {
+    super(message);
+  }
+}
+
+let onUnauthorized: () => void = () => {};
+export function whenUnauthorized(handler: () => void): void {
+  onUnauthorized = handler;
+}
+
+export async function call<T>(method: string, path: string, body?: unknown): Promise<T> {
+  const headers: Record<string, string> = { Accept: "application/json" };
+  const token = credential();
+  if (token) headers.Authorization = `Bearer ${token}`;
+  if (body !== undefined) headers["Content-Type"] = "application/json";
+  const response = await fetch(path, {
+    method,
+    headers,
+    body: body === undefined ? undefined : JSON.stringify(body),
+    credentials: "omit",
+    cache: "no-store",
+  });
+  if (!response.ok) {
+    let message = response.statusText || `HTTP ${response.status}`;
+    let title: string | undefined;
+    let reference = response.headers.get("x-request-id") ?? undefined;
+    try {
+      const p = await response.json();
+      message = p?.detail ?? message;
+      title = p?.title;
+      reference = p?.request_id ?? reference;
+    } catch {
+      /* not JSON */
+    }
+    if (response.status === 401) {
+      forget();
+      onUnauthorized();
+    }
+    throw new ApiError(response.status, message, title, reference);
+  }
+  const text = await response.text();
+  return (text ? JSON.parse(text) : undefined) as T;
+}
+
+export const get = <T>(path: string) => call<T>("GET", path);
+export const post = <T>(path: string, body: unknown) => call<T>("POST", path, body);
+
+// ── Shapes ────────────────────────────────────────────────────────────────
+
+export interface Restrictions {
+  row_filter: boolean;
+  row_filter_columns: string[];
+  masks: [string, string][];
+}
+// Snapshot ids are 64-bit: the API sends them as strings so no JavaScript number rounds them.
+export interface TableRead {
+  table: string;
+  snapshot_id: string | null;
+  planning: string;
+  restrictions: Restrictions;
+  files: number;
+  bytes: number;
+}
+export interface Provenance {
+  request_id: string;
+  trace_id: string;
+  identity: string;
+  subject?: string;
+  tables: TableRead[];
+  rows: number;
+  truncated: boolean;
+  row_limit: number;
+  elapsed_ms: number;
+}
+export interface Column {
+  name: string;
+  type: string;
+}
+export interface Answer {
+  columns: Column[];
+  rows: unknown[][];
+  provenance: Provenance;
+  sql?: string;
+  notes?: string[];
+}
+export interface MetricInfo {
+  name: string;
+  model: string;
+  description?: string;
+  datatype?: string;
+  synonyms?: string[];
+  dimensions: string[];
+}
+export interface TableEntry {
+  namespace: string[];
+  name: string;
+  restricted: boolean | null;
+}
+export interface RuleResult {
+  rule: string;
+  property?: string;
+  metric: string;
+  blocking: boolean;
+  status: "passed" | "failed" | "error" | "skipped";
+  actual?: number;
+  expected: string;
+  source: "metadata" | "scan";
+  message?: string;
+}
+export interface Report {
+  contract: string;
+  table: string;
+  snapshot_id: string | null;
+  results: RuleResult[];
+  publishable: boolean;
+  elapsed_ms: number;
+  restricted: boolean;
+}
+export interface TableFacts {
+  table: string;
+  namespace: string[];
+  name: string;
+  format_version: string;
+  location: string;
+  schema: { id: number; name: string; type: string; required: boolean; doc?: string | null }[];
+  snapshot: { id: string; timestamp_ms: number; operation: string; summary: Record<string, string> } | null;
+  snapshots: number;
+  owner: string | null;
+  retention: { max_snapshot_age_ms: string | null; min_snapshots_to_keep: string | null; max_ref_age_ms: string | null };
+  planning: string;
+  restrictions: Restrictions;
+  contracts: { id: string; version?: string; object: string; rules: number }[];
+  metrics: string[];
+  lineage: { time: string; type: string; job: string; run: string; version?: string; passed: number; failed: number }[];
+  erasures: { tracked: boolean };
+}
+
+export const isRestricted = (r: Restrictions) => r.row_filter || r.masks.length > 0;

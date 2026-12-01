@@ -65,7 +65,8 @@ impl fmt::Debug for ReadContext {
 pub struct TableRead {
     /// `ns.table`.
     pub table: String,
-    /// Snapshot read; `None` for a table without snapshots.
+    /// Snapshot read; `None` for a table without snapshots. A string in JSON.
+    #[serde(serialize_with = "crate::provenance::id_as_string")]
     pub snapshot_id: Option<i64>,
     /// `client` or `server`.
     pub planning: String,
@@ -512,17 +513,32 @@ fn conform(batch: RecordBatch, schema: &SchemaRef) -> datafusion::error::Result<
     Ok(RecordBatch::try_new(schema.clone(), cols)?)
 }
 
-/// The scans in an executed plan.
+/// The tables an executed plan read: scans of one table at one snapshot (a metric query scans a
+/// table once per branch) are merged, their files and bytes summed.
 pub fn table_reads(plan: &Arc<dyn ExecutionPlan>) -> Vec<TableRead> {
-    let mut out = Vec::new();
-    fn walk(p: &Arc<dyn ExecutionPlan>, out: &mut Vec<TableRead>) {
-        if let Some(s) = p.downcast_ref::<IcebergScanExec>() {
-            out.push(s.table_read());
-        }
-        for c in p.children() {
-            walk(c, out);
+    let mut all = Vec::new();
+    collect_reads(plan, &mut all);
+    let mut out: Vec<TableRead> = Vec::new();
+    for r in all {
+        match out
+            .iter_mut()
+            .find(|o| o.table == r.table && o.snapshot_id == r.snapshot_id)
+        {
+            Some(o) => {
+                o.files += r.files;
+                o.bytes += r.bytes;
+            }
+            None => out.push(r),
         }
     }
-    walk(plan, &mut out);
     out
+}
+
+fn collect_reads(plan: &Arc<dyn ExecutionPlan>, out: &mut Vec<TableRead>) {
+    if let Some(s) = plan.downcast_ref::<IcebergScanExec>() {
+        out.push(s.table_read());
+    }
+    for c in plan.children() {
+        collect_reads(c, out);
+    }
 }

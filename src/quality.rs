@@ -213,7 +213,8 @@ pub struct TableReport {
     pub contract_version: Option<String>,
     /// `namespace.table`.
     pub table: String,
-    /// Snapshot checked.
+    /// Snapshot checked (a string in JSON).
+    #[serde(serialize_with = "crate::provenance::id_as_string")]
     pub snapshot_id: Option<i64>,
     /// Rules.
     pub results: Vec<RuleResult>,

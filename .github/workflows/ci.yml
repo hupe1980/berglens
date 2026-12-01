@@ -22,6 +22,33 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --all-features --all-targets -- -D warnings
 
+  # The UI: the only job with Node. Type-check, unit, contrast and accessibility tests, the build, then
+  # the server's UI tests against the embedded bundle. Other jobs build without it and serve the page
+  # that explains how to build it.
+  ui:
+    name: UI
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - name: Check, test, build
+        working-directory: ui
+        run: |
+          npm ci
+          npm run check
+          npm test
+          npm run build
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Server UI tests against the embedded bundle
+        env:
+          BERGLENS_REQUIRE_UI: "1"
+        run: cargo test --test ui
+
   test:
     name: Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}

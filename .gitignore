@@ -54,3 +54,9 @@ rustc-ice-*.txt
 # Bug reports and feature requests for upstream crates, drafted while building. Local
 # working notes until filed upstream; deleted once every item in one is resolved.
 /FEEDBACK_*.md
+
+# The UI's build output and dependencies (its source is tracked; `just ui` builds it).
+/ui/node_modules/
+/ui/dist/
+# Docs site build output.
+/site/public/

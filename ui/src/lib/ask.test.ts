@@ -1,0 +1,33 @@
+import { describe, expect, it } from "vitest";
+import { isSql, parse, suggest } from "./ask";
+import type { MetricInfo } from "./api";
+
+const all: MetricInfo[] = [
+  { name: "orders.total_revenue", model: "shop", synonyms: ["sales"], dimensions: ["customers.region", "customers.segment", "orders.status"] },
+  { name: "returns.total_returns", model: "shop", dimensions: ["customers.region", "returns.reason"] },
+  { name: "revenue_per_customer", model: "shop", dimensions: [] },
+];
+
+describe("question grammar", () => {
+  it("resolves short names, synonyms and dimensions shared by every metric", () => {
+    expect(parse("total_revenue by region", all)).toEqual({ metrics: ["orders.total_revenue"], dimensions: ["customers.region"] });
+    expect(parse("sales, total_returns by region where customers.segment = 'SMB'", all)).toEqual({
+      metrics: ["orders.total_revenue", "returns.total_returns"],
+      dimensions: ["customers.region"],
+      filter: "customers.segment = 'SMB'",
+    });
+  });
+  it("explains what it cannot resolve", () => {
+    expect(() => parse("nothing", all)).toThrow(/No metric named/);
+    expect(() => parse("total_revenue, total_returns by status", all)).toThrow(/not a dimension.*customers\.region/);
+  });
+  it("recognises SQL", () => {
+    expect(isSql("  SELECT 1")).toBe(true);
+    expect(isSql("selected_orders by region")).toBe(false);
+  });
+  it("suggests metrics, then the dimensions that fit them", () => {
+    expect(suggest("rev", all).map((s) => s.label)).toEqual(["orders.total_revenue", "revenue_per_customer"]);
+    expect(suggest("total_returns by r", all).map((s) => s.label)).toEqual(["customers.region", "returns.reason"]);
+    expect(suggest("select * from x", all)).toEqual([]);
+  });
+});

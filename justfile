@@ -9,6 +9,23 @@ default:
 fmt:
     cargo fmt --all
 
+# Build the UI into ui/dist, which the binary embeds (Node 24)
+ui:
+    cd ui && npm ci --no-audit --no-fund && npm run build
+
+# The UI with hot reload against a running `berglens serve` on :7070
+ui-dev:
+    cd ui && npm run dev
+
+# Documentation screenshots, light and dark, from a real berglens over the example lake
+shots: ui
+    cargo build
+    cd ui && npm run shots
+
+# The docs site at http://127.0.0.1:1111
+site:
+    cd site && zola serve
+
 test:
     cargo test --all-features
 

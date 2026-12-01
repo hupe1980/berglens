@@ -11,7 +11,28 @@ license = "Apache-2.0 OR MIT"
 repository = "https://github.com/hupe1980/berglens"
 homepage = "https://hupe1980.github.io/berglens/"
 rust-version = "1.95"
-include = ["/src/**", "/README.md", "/LICENSE-*", "/Cargo.toml"]
+# Explicit, because the embedded UI (`ui/dist`) is build output git ignores, and `cargo install`
+# must still get it.
+include = [
+    "/src/**",
+    "/build.rs",
+    "/ui/dist/*",
+    "/ui/src/**",
+    "/ui/public/*",
+    "/ui/index.html",
+    "/ui/package.json",
+    "/ui/package-lock.json",
+    "/ui/tsconfig.json",
+    "/ui/vite.config.ts",
+    "/README.md",
+    "/LICENSE-*",
+    "/Cargo.toml",
+]
+
+[features]
+default = ["ui"]
+# The UI at /ui: a built web app embedded in the binary (`just ui` builds it).
+ui = []
 
 [dependencies]
 # The Arrow line is set by `iceberg`: 0.11 → Arrow 58 → DataFusion 54.

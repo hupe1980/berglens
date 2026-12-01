@@ -46,3 +46,12 @@ impl Provenance {
             .any(|t| t.restrictions.row_filter || !t.restrictions.masks.is_empty())
     }
 }
+
+/// Serialise a 64-bit id as a JSON string: snapshot ids exceed 2^53, and a JSON number would be
+/// rounded by every JavaScript client.
+pub fn id_as_string<S: serde::Serializer>(v: &Option<i64>, s: S) -> Result<S::Ok, S::Error> {
+    match v {
+        Some(id) => s.serialize_str(&id.to_string()),
+        None => s.serialize_none(),
+    }
+}

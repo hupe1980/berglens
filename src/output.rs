@@ -89,12 +89,12 @@ pub fn footer(p: &Provenance, color: bool) -> String {
         String::new()
     };
     let files = if p.files() == 1 {
-        "1 file".to_string()
+        "1 file read".to_string()
     } else {
-        format!("{} files", p.files())
+        format!("{} file reads", p.files())
     };
     s.push_str(&format!(
-        " {rows}{trunc} · {} ms · {files} · {} read\n",
+        " {rows}{trunc} · {} ms · {files} · {}\n",
         p.elapsed_ms,
         bytes(p.bytes())
     ));

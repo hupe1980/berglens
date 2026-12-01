@@ -1,0 +1,186 @@
+{% extends "base.html" %}
+
+{% block body_class %}page-home{% endblock body_class %}
+
+
+
+{% block content %}
+<main id="content">
+
+<section class="hero">
+  <div class="hero__inner">
+    <p class="hero__eyebrow">Apache Iceberg · Rust · MCP · Apache-2.0 OR MIT</p>
+    <h1 class="hero__title">Ask your Iceberg lake.<br><span class="grad">Get governed answers.</span></h1>
+    <p class="hero__lede">
+      berglens is a read-only lens over any Iceberg REST catalog: SQL, metrics defined once in
+      Apache Ossie, data-contract checks and an MCP server for AI agents. Every answer runs as the
+      person asking, honours the catalog's row filters and column masks, and shows what it read.
+    </p>
+    <div class="hero__actions">
+      <a class="btn btn--primary" href="{{ get_url(path='@/docs/getting-started.md') }}">Get started</a>
+      <a class="btn" href="{{ config.extra.repo }}" rel="noopener">View on GitHub</a>
+    </div>
+  </div>
+  <div class="hero__shot">
+    <figure class="shot">
+  <a href="{{ get_url(path='screenshots/ask.webp', trailing_slash=false) }}" aria-label="Open the full-size screenshot: berglens answering 'total_revenue, total_returns by region' with a table, bars, the tables read and the policy applied">
+    <picture>
+      <source srcset="{{ get_url(path='screenshots/ask-dark.webp', trailing_slash=false) }}" media="(prefers-color-scheme: dark)">
+      <img src="{{ get_url(path='screenshots/ask.webp', trailing_slash=false) }}" alt="berglens answering 'total_revenue, total_returns by region' with a table, bars, the tables read and the policy applied" width="2720" height="1720" fetchpriority="high" decoding="async">
+    </picture>
+  </a>
+  <figcaption>One box: the answer, the SQL that ran, the tables and snapshots read, and the policy that applied.</figcaption>
+</figure>
+  </div>
+</section>
+
+<section class="strip" aria-label="At a glance">
+  <div class="strip__inner">
+    <div class="stat"><span class="stat__n">9 / 9</span><span class="stat__l">Iceberg masking actions enforced</span></div>
+    <div class="stat"><span class="stat__n">17</span><span class="stat__l">Ossie error codes, in order</span></div>
+    <div class="stat"><span class="stat__n">0</span><span class="stat__l">writes to your tables</span></div>
+    <div class="stat"><span class="stat__n">1</span><span class="stat__l">binary, any REST catalog</span></div>
+  </div>
+</section>
+
+<section class="section">
+  <div class="wrap">
+    <h2 class="section__title">The catalog decides. berglens enforces it.</h2>
+    <p class="section__lede">
+      Since Iceberg 1.12 a REST catalog can hand each caller a required row filter and column masks.
+      A reader that cannot apply one must refuse the query. berglens applies all of them inside its
+      scan — before filters, joins, sorting, errors or <code>EXPLAIN</code> can see a raw value —
+      and fails closed on anything it cannot apply.
+    </p>
+    <figure class="shot">
+  <a href="{{ get_url(path='screenshots/ask-restricted.webp', trailing_slash=false) }}" aria-label="Open the full-size screenshot: An analyst's SQL answer: only EU rows, emails masked to xxxxn@xxxxxxx.xxx, cards showing the last four digits">
+    <picture>
+      <source srcset="{{ get_url(path='screenshots/ask-restricted-dark.webp', trailing_slash=false) }}" media="(prefers-color-scheme: dark)">
+      <img src="{{ get_url(path='screenshots/ask-restricted.webp', trailing_slash=false) }}" alt="An analyst's SQL answer: only EU rows, emails masked to xxxxn@xxxxxxx.xxx, cards showing the last four digits" width="2720" height="1720" loading="lazy" decoding="async">
+    </picture>
+  </a>
+  <figcaption>The same table, seen by an analyst: rows filtered on region, emails masked, cards showing the last four digits.</figcaption>
+</figure>
+    <div class="pillars">
+      <article class="pillar">
+        <h3>Your identity, all the way down</h3>
+        <p>Forward the caller's catalog token, exchange an SSO token for one (RFC 8693), or use one service credential. Never a shared superuser; every catalog call carries a request id for the audit trail.</p>
+        <a class="pillar__link" href="{{ get_url(path='@/docs/identity.md') }}">Identity modes →</a>
+      </article>
+      <article class="pillar">
+        <h3>Restrictions, fail-closed</h3>
+        <p>All nine projection actions and the row filter, exactly as the REST specification defines them. Server-side planning and pre-signed files when the catalog requires it — never ambient credentials.</p>
+        <a class="pillar__link" href="{{ get_url(path='@/docs/restrictions.md') }}">How enforcement works →</a>
+      </article>
+      <article class="pillar">
+        <h3>Provenance with every answer</h3>
+        <p>Tables and snapshots read, restrictions applied, files and bytes, identity, budget — taken from the executed plan, not from the question's text.</p>
+        <a class="pillar__link" href="{{ get_url(path='@/docs/sql.md') }}">SQL and provenance →</a>
+      </article>
+    </div>
+  </div>
+</section>
+
+<section class="section section--alt">
+  <div class="wrap">
+    <h2 class="section__title">Metrics defined once. Answers agents can trust.</h2>
+    <p class="section__lede">
+      Define metrics in an <a href="https://github.com/apache/ossie" rel="noopener">Apache Ossie</a> semantic model and ask
+      <code>total_revenue by region</code>. berglens implements Ossie's wide-table semantics: it chooses the joins, never
+      double-counts, keeps unmatched rows in a NULL group — and refuses an ambiguous question with the
+      specification's error code and a remedy instead of guessing.
+    </p>
+<pre class="code-showcase"><code class="language-text">$ berglens metric orders.total_revenue returns.total_returns --by customers.region
++--------+---------------+---------------+
+| region | total_revenue | total_returns |
++--------+---------------+---------------+
+| EAST   | 350.0         | 25.0          |
+| WEST   | 300.0         |               |
+| NORTH  |               | 10.0          |
++--------+---------------+---------------+
+ 3 rows · 41 ms · 7 file reads · 13.2 KiB
+ shop.orders @ 4755378778331146315
+ shop.customers @ 3811266759095917875
+ shop.returns @ 8338358418350160816</code></pre>
+    <div class="pillars">
+      <article class="pillar">
+        <h3>An MCP server for agents</h3>
+        <p><code>list_metrics</code>, <code>search</code> (names, synonyms and values), <code>explain</code> and <code>query_metric</code> — each call under the user's identity and budget. Raw <code>query_sql</code> only with its own scope.</p>
+        <a class="pillar__link" href="{{ get_url(path='@/docs/mcp.md') }}">Connect an agent →</a>
+      </article>
+      <article class="pillar">
+        <h3>Arrow Flight SQL</h3>
+        <p>ADBC, pandas, Polars and BI tools get Arrow batches over gRPC — per-call identity, the same restrictions and budgets. Grafana works through the HTTP API.</p>
+        <a class="pillar__link" href="{{ get_url(path='@/docs/flight-grafana.md') }}">Flight SQL and Grafana →</a>
+      </article>
+      <article class="pillar">
+        <h3>No model inside</h3>
+        <p>berglens never calls an LLM. The agent brings the language; berglens brings the definitions, the joins and the permissions.</p>
+        <a class="pillar__link" href="{{ get_url(path='@/docs/metrics.md') }}">Metrics in depth →</a>
+      </article>
+    </div>
+  </div>
+</section>
+
+<section class="section">
+  <div class="wrap">
+    <h2 class="section__title">Data contracts as tests. Results as lineage.</h2>
+    <p class="section__lede">
+      Point berglens at your <a href="https://bitol-io.github.io/open-data-contract-standard/" rel="noopener">ODCS</a> contracts and
+      <code>berglens check</code> runs every rule against the lake, failing CI when a blocking rule fails. Row counts come
+      from snapshot metadata when that is exact. Each run becomes an OpenLineage event with data-quality assertions.
+    </p>
+    <figure class="shot">
+  <a href="{{ get_url(path='screenshots/table.webp', trailing_slash=false) }}" aria-label="Open the full-size screenshot: The table page for sales.orders: snapshot, policy for the caller, retention, schema with masked columns, data contract results and lineage">
+    <picture>
+      <source srcset="{{ get_url(path='screenshots/table-dark.webp', trailing_slash=false) }}" media="(prefers-color-scheme: dark)">
+      <img src="{{ get_url(path='screenshots/table.webp', trailing_slash=false) }}" alt="The table page for sales.orders: snapshot, policy for the caller, retention, schema with masked columns, data contract results and lineage" width="2720" height="1720" loading="lazy" decoding="async">
+    </picture>
+  </a>
+  <figcaption>A table: snapshot, the policy for you, retention, schema, contract results and lineage.</figcaption>
+</figure>
+  </div>
+</section>
+
+<section class="section section--alt">
+  <div class="wrap">
+    <h2 class="section__title">Pick your shape</h2>
+    <div class="shapes">
+      <article class="shape">
+        <h3>From the terminal</h3>
+<pre><code class="language-bash">berglens query --catalog https://catalog.example \
+  "select region, count(*) from sales.orders group by 1"</code></pre>
+      </article>
+      <article class="shape">
+        <h3>As a service, with the UI</h3>
+<pre><code class="language-bash">berglens serve --catalog https://catalog.example \
+  --identity exchange
+open http://localhost:7070/ui/</code></pre>
+      </article>
+      <article class="shape">
+        <h3>In CI</h3>
+<pre><code class="language-bash">BERGLENS_CONTRACTS=contracts/ berglens check
+# exit 1 when a blocking rule fails</code></pre>
+      </article>
+      <article class="shape">
+        <h3>For an agent</h3>
+<pre><code class="language-json">{ "mcpServers": { "lake": {
+    "url": "https://lens.example.com/mcp" } } }</code></pre>
+      </article>
+    </div>
+  </div>
+</section>
+
+<section class="cta">
+  <div class="wrap cta__inner">
+    <h2>Start by asking</h2>
+    <p>One binary, any Iceberg REST catalog. It reads; it never writes.</p>
+    <div class="hero__actions">
+      <a class="btn btn--primary" href="{{ get_url(path='@/docs/getting-started.md') }}">Read the guide</a>
+      <a class="btn" href="{{ get_url(path='@/docs/_index.md') }}">Browse the docs</a>
+    </div>
+  </div>
+</section>
+
+</main>
+{% endblock content %}

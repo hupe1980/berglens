@@ -102,6 +102,11 @@ impl Sinks {
         })
     }
 
+    /// The JSON-lines file, if configured.
+    pub fn jsonl_path(&self) -> Option<&std::path::Path> {
+        self.jsonl.as_ref().map(|(p, _)| p.as_path())
+    }
+
     /// Whether any sink is configured.
     pub fn enabled(&self) -> bool {
         self.jsonl.is_some() || self.url.is_some()

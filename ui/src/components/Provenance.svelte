@@ -1,0 +1,123 @@
+<script lang="ts">
+  // How an answer came about: the SQL that ran, the tables and snapshots read, and the policy that
+  // applied — taken from the executed plan, never from the question's text.
+  import Symbol from "./Symbol.svelte";
+  import { isRestricted, type Provenance } from "../lib/api";
+  import { bytes, plural } from "../lib/format";
+
+  let { provenance: p, sql = undefined }: { provenance: Provenance; sql?: string } = $props();
+  let copied = $state(false);
+  const restricted = $derived(p.tables.some((t) => isRestricted(t.restrictions)));
+
+  async function copy() {
+    if (!sql) return;
+    await navigator.clipboard.writeText(sql);
+    copied = true;
+    setTimeout(() => (copied = false), 1500);
+  }
+</script>
+
+<div class="grid">
+  <section class="card" aria-labelledby="prov-tables">
+    <h3 class="section-title" id="prov-tables">Tables read</h3>
+    {#if p.tables.length}
+      <ul>
+        {#each p.tables as t}
+          <li>
+            <a class="mono" href={`#/table/${encodeURIComponent(t.table)}`}>{t.table}</a>
+            <span class="muted mono">@ {t.snapshot_id ?? "no snapshot"}</span>
+            <span class="muted">{plural(t.files, "file read")} · {bytes(t.bytes)} · {t.planning} planning</span>
+            {#if t.restrictions.row_filter}
+              <span class="state restricted"><Symbol name="filter" size={12} />rows filtered{t.restrictions.row_filter_columns.length ? ` on ${t.restrictions.row_filter_columns.join(", ")}` : ""}</span>
+            {/if}
+            {#each t.restrictions.masks as [col, action]}
+              <span class="state restricted"><Symbol name="eye-slash" size={12} />{col} · {action}</span>
+            {/each}
+          </li>
+        {/each}
+      </ul>
+    {:else}
+      <p class="muted">No table was read.</p>
+    {/if}
+  </section>
+
+  <section class="card" aria-labelledby="prov-policy">
+    <h3 class="section-title" id="prov-policy">Policy applied</h3>
+    <p class="who"><Symbol name="person" size={14} /><span>{p.subject ?? "you"}</span><span class="muted">· {p.identity} identity</span></p>
+    {#if restricted}
+      <p class="state restricted"><Symbol name="shield" size={12} />The catalog's restrictions applied before any value reached your query</p>
+    {:else}
+      <p class="state allowed"><Symbol name="shield-check" size={12} />No restrictions on your view</p>
+    {/if}
+    <p class="muted small">
+      {plural(p.rows, "row")} of {p.row_limit.toLocaleString()} allowed{p.truncated ? " — truncated" : ""} · {p.elapsed_ms} ms ·
+      <span class="mono" title="Request id: joins this answer to the catalog's audit trail">{p.request_id}</span>
+    </p>
+  </section>
+
+  {#if sql}
+    <section class="card wide" aria-labelledby="prov-sql">
+      <div class="head">
+        <h3 class="section-title" id="prov-sql">SQL that ran</h3>
+        <button class="btn plain" onclick={copy} aria-label="Copy SQL"><Symbol name={copied ? "check" : "copy"} size={14} />{copied ? "Copied" : "Copy"}</button>
+      </div>
+      <pre><code>{sql}</code></pre>
+    </section>
+  {/if}
+</div>
+
+<style>
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+    gap: var(--s4);
+    margin-top: var(--s4);
+  }
+  .wide {
+    grid-column: 1 / -1;
+  }
+  ul {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: grid;
+    gap: var(--s3);
+  }
+  li {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 10px;
+    align-items: center;
+  }
+  a {
+    color: var(--accent-ink);
+    text-decoration: none;
+  }
+  a:hover {
+    text-decoration: underline;
+  }
+  .who {
+    display: flex;
+    gap: 6px;
+    align-items: center;
+    margin: 0 0 var(--s3);
+  }
+  .small {
+    font-size: 12px;
+  }
+  .head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }
+  pre {
+    margin: 0;
+    padding: var(--s3) var(--s4);
+    background: var(--surface-2);
+    border-radius: var(--r);
+    overflow: auto;
+    white-space: pre-wrap;
+    word-break: break-word;
+    font: 12px/1.6 var(--mono);
+  }
+</style>

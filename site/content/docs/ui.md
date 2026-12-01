@@ -1,0 +1,66 @@
++++
+title = "The UI"
+description = "berglens's web UI: ask a question in one box and get the answer, the SQL, the tables read and the policy applied; open any table to see its snapshot, policy, schema, contracts and lineage."
+weight = 2
++++
+
+`berglens serve` includes a web UI at `/ui/`. It has two places, and both show only what the
+catalog lets *you* see — every request carries your token.
+
+## Ask
+
+One box. Type a metric in plain words — `total_revenue by region where customers.segment = 'SMB'` —
+or SQL. Suggestions complete metric names (and their synonyms), then the dimensions those metrics
+can be grouped by. The answer comes with a chart when there is one dimension, and with its
+provenance: the SQL that ran, the tables and snapshots read, and the policy that applied.
+
+<figure class="shot">
+<a href="../../screenshots/ask.webp" aria-label="Open the full-size screenshot: Ask: total_revenue and total_returns by region, with a bar chart, the tables read and the policy applied">
+<picture>
+<source srcset="../../screenshots/ask-dark.webp" media="(prefers-color-scheme: dark)">
+<img src="../../screenshots/ask.webp" alt="Ask: total_revenue and total_returns by region, with a bar chart, the tables read and the policy applied" width="2720" height="1720" loading="lazy" decoding="async">
+</picture>
+</a>
+<figcaption>A metric question. Regions without orders or returns keep their row (Ossie's NULL group).</figcaption>
+</figure>
+
+An analyst whose view the catalog restricts sees the same table differently — and the page says so:
+
+<figure class="shot">
+<a href="../../screenshots/ask-restricted.webp" aria-label="Open the full-size screenshot: An analyst&#39;s SQL answer with emails masked, cards showing the last four digits and only EU rows">
+<picture>
+<source srcset="../../screenshots/ask-restricted-dark.webp" media="(prefers-color-scheme: dark)">
+<img src="../../screenshots/ask-restricted.webp" alt="An analyst&#39;s SQL answer with emails masked, cards showing the last four digits and only EU rows" width="2720" height="1720" loading="lazy" decoding="async">
+</picture>
+</a>
+<figcaption>Rows filtered on region, emails masked, cards showing the last four digits.</figcaption>
+</figure>
+
+A question is a link (`/ui/#/ask?q=…`): share it, and the recipient sees their own answer.
+
+## Tables and a table
+
+**Tables** lists every table the catalog lets you see; 🔒 marks those it restricts for you. A table
+page shows the current snapshot, the policy for you (which rows and columns are restricted — never
+the filter's values), retention, the schema with masked columns marked, the data contracts that
+cover it (with **Run checks**), the metrics built on it, and recent quality runs.
+
+<figure class="shot">
+<a href="../../screenshots/table.webp" aria-label="Open the full-size screenshot: The table page for sales.orders">
+<picture>
+<source srcset="../../screenshots/table-dark.webp" media="(prefers-color-scheme: dark)">
+<img src="../../screenshots/table.webp" alt="The table page for sales.orders" width="2720" height="1720" loading="lazy" decoding="async">
+</picture>
+</a>
+<figcaption>sales.orders for the analyst: restricted rows, two masked columns, a contract and its last runs.</figcaption>
+</figure>
+
+Erasure requests are not tracked yet; the page says so rather than implying a table is clean.
+
+## Security
+
+The UI is static files embedded in the binary. It loads nothing from another origin, keeps the token
+in `sessionStorage` only, sends it as an `Authorization` header (never a cookie, so there is no
+CSRF surface) and renders every value as text. Its responses carry a strict Content-Security-Policy,
+`frame-ancestors 'none'` and `nosniff`. A build without the UI (`--no-default-features`) serves a
+page explaining how to build it.

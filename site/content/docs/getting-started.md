@@ -1,0 +1,69 @@
++++
+title = "Getting started"
+description = "Install berglens, point it at an Iceberg REST catalog, and run your first governed query from the terminal, the web UI and an AI agent."
+weight = 1
++++
+
+berglens needs one thing: the URL of an Iceberg REST catalog (Polaris, Lakekeeper, Gravitino,
+Unity Catalog, Nessie, rustberg, AWS Glue's REST endpoint…). It reads table metadata from the
+catalog and data files from object storage. It never writes either.
+
+## Install
+
+```bash
+cargo install berglens        # Rust 1.95 or later
+```
+
+## Ask from the terminal
+
+```bash
+export BERGLENS_CATALOG=https://catalog.example/api/catalog
+export BERGLENS_TOKEN=…        # your token for the catalog
+
+berglens tables                # what you can see; 🔒 marks restricted tables
+berglens query "select region, count(*) from sales.orders group by region"
+```
+
+```text
++--------+----------+
+| region | count(*) |
++--------+----------+
+| EU     | 5        |
++--------+----------+
+ 1 row · 41 ms · 1 file read · 6.2 KiB
+ sales.orders @ 6512379044   🔒 rows filtered on region · email masked (mask-alphanum)
+ identity direct · planning server · request 019ad3c2-…
+```
+
+The footer is the answer's **provenance**: which tables and snapshots were read, which of the
+catalog's restrictions applied to you, and the request id the catalog's audit trail knows this read
+by. `--format json` or `--format csv` writes rows to stdout and provenance to stderr, so you can pipe.
+
+Tables are addressed as `namespace.table`; a nested namespace is quoted: `"a.b".t`.
+
+## Open the UI
+
+```bash
+berglens serve --catalog https://catalog.example/api/catalog
+open http://127.0.0.1:7070/ui/
+```
+
+Paste your token under **Token** (it stays in that browser tab). Ask a question in the box, or open
+a table. See [The UI](@/docs/ui.md).
+
+On any address other than loopback, `serve` refuses to start until you choose how callers are
+identified — see [Identity](@/docs/identity.md).
+
+## Add metrics and contracts
+
+```bash
+export BERGLENS_MODELS=models/         # Apache Ossie models: models/**/*.ossie.yaml
+export BERGLENS_CONTRACTS=contracts/   # ODCS contracts: contracts/**/*.odcs.yaml
+
+berglens metrics
+berglens metric orders.total_revenue --by customers.region
+berglens check                         # exit 1 when a blocking rule fails
+```
+
+Next: [Metrics](@/docs/metrics.md), [Data contracts](@/docs/quality.md),
+[MCP for agents](@/docs/mcp.md).

@@ -1,4 +1,6 @@
-//! `berglens serve`: the HTTP surface the later surfaces (MCP, console) build on.
+//! `berglens serve`: the HTTP API (`/v1/…`), the MCP endpoint (`/mcp`), the UI (`/ui/`), health and
+//! readiness, and the optional quality scheduler. Every request resolves its caller first; nothing
+//! about one caller outlives the request.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -112,6 +114,7 @@ pub fn router(state: AppState) -> Router {
         .route("/readyz", get(readyz))
         .route("/v1/query", post(query))
         .route("/v1/tables", get(tables))
+        .route("/v1/tables/{namespace}/{table}", get(table_facts))
         .route("/v1/metrics", get(metrics_list))
         .route("/v1/metrics/query", post(metrics_query))
         .route("/v1/metrics/explain", post(metrics_explain))
@@ -155,6 +158,10 @@ pub fn router(state: AppState) -> Router {
                     ))
                     .service(mcp),
             );
+    }
+    #[cfg(feature = "ui")]
+    {
+        r = r.merge(crate::ui::routes());
     }
     r.with_state(state)
 }
@@ -227,6 +234,126 @@ async fn mcp_auth(
     next.run(req).await
 }
 
+/// Everything the table page shows, loaded under the caller's identity.
+async fn table_facts(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path((namespace, table)): axum::extract::Path<(String, String)>,
+) -> Response {
+    let (corr, cred) = match s.caller(&headers).await {
+        Ok(v) => v,
+        Err(p) => return p.into_response(),
+    };
+    let ns: Vec<String> = namespace.split('.').map(str::to_string).collect();
+    let t = match s.lens.load_table(cred, corr.clone(), &ns, &table).await {
+        Ok(t) => t,
+        Err(e) => return Problem::new(e, &corr).into_response(),
+    };
+    let md = &t.metadata;
+    let schema: Vec<serde_json::Value> = md
+        .current_schema()
+        .as_struct()
+        .fields()
+        .iter()
+        .map(|f| serde_json::json!({"id": f.id, "name": f.name, "type": f.field_type.to_string(), "required": f.required, "doc": f.doc}))
+        .collect();
+    let snapshot = md.current_snapshot().map(|sn| {
+        serde_json::json!({
+            "id": sn.snapshot_id().to_string(),
+            "timestamp_ms": sn.timestamp_ms(),
+            "operation": format!("{:?}", sn.summary().operation).to_lowercase(),
+            "summary": sn.summary().additional_properties,
+        })
+    });
+    let props = md.properties();
+    let pick = |k: &str| props.get(k).cloned();
+    let full = t.display_name();
+    let contracts: Vec<serde_json::Value> = s
+        .contracts
+        .targets(None, Some(&full))
+        .into_iter()
+        .map(|(c, o, _, _)| {
+            let rules = o.quality.len() + o.properties.iter().map(|p| p.quality.len() + usize::from(p.required) + usize::from(p.unique)).sum::<usize>();
+            serde_json::json!({"id": c.id.clone().or_else(|| c.name.clone()), "version": c.version, "object": o.name, "rules": rules})
+        })
+        .collect();
+    let owner = pick("owner").or_else(|| pick("comment.owner"));
+    let metrics: Vec<String> = s
+        .models
+        .all()
+        .iter()
+        .flat_map(|m| {
+            m.datasets
+                .iter()
+                .filter(|d| d.source == full)
+                .flat_map(|d| {
+                    d.metrics
+                        .iter()
+                        .map(move |x| format!("{}.{}", d.name, x.name))
+                })
+        })
+        .collect();
+    let lineage = recent_lineage(&s, &full, 10);
+    let body = serde_json::json!({
+        "table": full,
+        "namespace": t.namespace,
+        "name": t.name,
+        "format_version": format!("{:?}", md.format_version()),
+        "location": md.location(),
+        "schema": schema,
+        "snapshot": snapshot,
+        "snapshots": md.snapshots().count(),
+        "owner": owner,
+        "retention": {
+            "max_snapshot_age_ms": pick("history.expire.max-snapshot-age-ms"),
+            "min_snapshots_to_keep": pick("history.expire.min-snapshots-to-keep"),
+            "max_ref_age_ms": pick("history.expire.max-ref-age-ms"),
+        },
+        "planning": t.planning,
+        "restrictions": t.restrictions.summary(),
+        "contracts": contracts,
+        "metrics": metrics,
+        "lineage": lineage,
+        "erasures": {"tracked": false},
+    });
+    with_correlation(Json(body).into_response(), &corr)
+}
+
+/// The last `n` lineage events for a table from the JSON-lines sink, newest first.
+fn recent_lineage(s: &AppState, table: &str, n: usize) -> Vec<serde_json::Value> {
+    let Some(path) = s.sinks.jsonl_path() else {
+        return vec![];
+    };
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return vec![];
+    };
+    text.lines()
+        .rev()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|e| {
+            e["inputs"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|i| i["name"] == table))
+        })
+        .take(n)
+        .map(|e| {
+            let assertions = e["inputs"][0]["facets"]["dataQualityAssertions"]["assertions"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            serde_json::json!({
+                "time": e["eventTime"],
+                "type": e["eventType"],
+                "job": e["job"]["name"],
+                "run": e["run"]["runId"],
+                "version": e["inputs"][0]["facets"]["version"]["datasetVersion"],
+                "passed": assertions.iter().filter(|a| a["success"] == true).count(),
+                "failed": assertions.iter().filter(|a| a["success"] == false).count(),
+            })
+        })
+        .collect()
+}
+
 #[derive(Deserialize, Default)]
 struct CheckRequest {
     contract: Option<String>,
@@ -293,7 +420,7 @@ async fn quality_verdict(
                 .collect();
             let body = serde_json::json!({
                 "table": q.table,
-                "snapshot_id": reports.first().and_then(|r| r.snapshot_id),
+                "snapshot_id": reports.first().and_then(|r| r.snapshot_id).map(|s| s.to_string()),
                 "publishable": failed.is_empty(),
                 "failed": failed,
                 "contracts": reports.iter().map(|r| &r.contract).collect::<Vec<_>>(),
