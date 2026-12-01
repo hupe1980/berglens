@@ -22,6 +22,8 @@ arrow = { version = "58", default-features = false, features = ["prettyprint", "
 
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal"] }
 futures = "0.3"
+# DataFusion, iceberg and the Flight SQL server declare their traits with #[async_trait];
+# implementations must match.
 async-trait = "0.1"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "form", "stream"] }
 bytes = "1"
@@ -41,7 +43,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 thiserror = "2"
 humantime = "2"
 typetag = "0.2"
-chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+jiff = "1"
 # Same sqlparser as DataFusion 54, with the AST visitor for rewriting Ossie expressions.
 sqlparser = { version = "0.62", features = ["visitor"] }
 serde-saphyr = "2"
@@ -51,6 +53,8 @@ tower = "0.5"
 # On DataFusion 54 / Arrow 58 (0.4.19+ moves to DataFusion 55).
 datafusion-flight-sql-server = "=0.4.18"
 tonic = "0.14"
+# Its dependency resolves to 0.5.10 (DataFusion 55) unless pinned: a second DataFusion in the build.
+datafusion-federation = "=0.5.5"
 
 [dev-dependencies]
 arrow-flight = { version = "58", features = ["flight-sql"] }

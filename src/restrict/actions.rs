@@ -13,9 +13,11 @@ use arrow::array::{
 };
 use arrow::compute::cast;
 use arrow::datatypes::{DataType, TimeUnit};
-use chrono::{DateTime, Datelike, NaiveDate};
 use datafusion::scalar::ScalarValue;
 use iceberg::spec::{PrimitiveType, Type};
+use jiff::Timestamp;
+use jiff::civil::Date;
+use jiff::tz::TimeZone;
 use sha2::{Digest, Sha256};
 
 /// A projection action.
@@ -232,23 +234,30 @@ pub fn show_last_4(s: &str) -> String {
 }
 
 fn truncate(a: &ArrayRef, keep_month: bool) -> Result<ArrayRef, String> {
-    let trunc_date = |d: NaiveDate| -> NaiveDate {
-        NaiveDate::from_ymd_opt(d.year(), if keep_month { d.month() } else { 1 }, 1)
-            .expect("valid date")
+    const DAY: i64 = 86_400;
+    let range = |e: jiff::Error| format!("date out of range: {e}");
+    // The UTC calendar day of an instant, truncated to the year or month, as seconds since the epoch.
+    let trunc_secs = |secs: i64| -> Result<i64, String> {
+        let d = Timestamp::from_second(secs)
+            .map_err(range)?
+            .to_zoned_datetime(TimeZone::UTC)
+            .date();
+        let t = Date::new(d.year(), if keep_month { d.month() } else { 1 }, 1).map_err(range)?;
+        Ok(t.to_zoned_datetime(TimeZone::UTC)
+            .map_err(range)?
+            .timestamp()
+            .as_second())
     };
-    let epoch = NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
     match a.data_type() {
         DataType::Date32 => {
             let arr = a.as_primitive::<arrow::datatypes::Date32Type>();
-            let out: Date32Array = arr
+            let out = arr
                 .iter()
                 .map(|v| {
-                    v.map(|days| {
-                        let d = epoch + chrono::Days::new(0) + chrono::Duration::days(days as i64);
-                        (trunc_date(d) - epoch).num_days() as i32
-                    })
+                    v.map(|days| trunc_secs(days as i64 * DAY).map(|s| (s / DAY) as i32))
+                        .transpose()
                 })
-                .collect();
+                .collect::<Result<Date32Array, String>>()?;
             Ok(Arc::new(out))
         }
         DataType::Timestamp(unit, tz) => {
@@ -259,11 +268,8 @@ fn truncate(a: &ArrayRef, keep_month: bool) -> Result<ArrayRef, String> {
                 TimeUnit::Nanosecond => 1_000_000_000,
             };
             let f = |v: i64| -> Result<i64, String> {
-                let secs = v.div_euclid(per_sec);
-                let dt = DateTime::from_timestamp(secs, 0).ok_or("timestamp out of range")?;
-                let day = trunc_date(dt.date_naive());
-                let s = day.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp();
-                s.checked_mul(per_sec)
+                trunc_secs(v.div_euclid(per_sec))?
+                    .checked_mul(per_sec)
                     .ok_or_else(|| "timestamp out of range".to_string())
             };
             macro_rules! ts {

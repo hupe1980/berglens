@@ -787,7 +787,7 @@ impl Lens {
             results,
             publishable,
             run_id: uuid::Uuid::now_v7().to_string(),
-            finished_at: chrono::Utc::now().to_rfc3339(),
+            finished_at: jiff::Timestamp::now().to_string(),
             elapsed_ms: started.elapsed().as_millis() as u64,
             restricted,
         }
