@@ -91,3 +91,50 @@ async fn exit_codes() {
     assert!(o.status.success());
     assert!(String::from_utf8_lossy(&o.stdout).contains("sales.orders"));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn metric_command_answers_and_explains() {
+    let lake = Lake::new().await;
+    let model = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/shop.ossie.yaml");
+    let out = tokio::task::spawn_blocking({
+        let mut c = berglens(&lake);
+        c.env("BERGLENS_MODELS", model);
+        move || {
+            c.args([
+                "metric",
+                "orders.total_revenue",
+                "--by",
+                "customers.region",
+                "--where",
+                "customers.region <> 'NORTH'",
+            ])
+            .output()
+            .unwrap()
+        }
+    })
+    .await
+    .unwrap();
+    let s = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success()
+            && s.contains("EAST")
+            && s.contains("350")
+            && s.contains("shop.orders @"),
+        "{s}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = tokio::task::spawn_blocking({
+        let mut c = berglens(&lake);
+        c.env("BERGLENS_MODELS", model);
+        move || c.args(["metrics"]).output().unwrap()
+    })
+    .await
+    .unwrap();
+    let s = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        s.contains("orders.total_revenue")
+            && s.contains("revenue_per_customer")
+            && !s.contains("windowed"),
+        "{s}"
+    );
+}

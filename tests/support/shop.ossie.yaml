@@ -1,0 +1,92 @@
+# Ossie wide-table semantics, Appendix B.1/B.2 data, plus datasets that exercise every error code.
+version: 0.3.0.dev0
+name: shop
+description: Orders, returns and visits by customer
+ai_context:
+  instructions: Use for revenue and returns analysis.
+datasets:
+  - name: customers
+    source: shop.customers
+    primary_key: [customer_id]
+    fields:
+      - {name: customer_id, datatype: String, expression: {sql: customer_id}}
+      - name: region
+        datatype: String
+        expression: {sql: region}
+        description: Sales region of the customer
+        ai_context: {synonyms: [territory, area]}
+      - {name: segment, datatype: String, expression: {sql: segment}}
+      - {name: rate, datatype: Float, expression: {sql: rate}}
+    metrics:
+      - {name: customer_count, expression: {sql: COUNT(*)}}
+  - name: orders
+    source: shop.orders
+    primary_key: [order_id]
+    fields:
+      - {name: order_id, datatype: String, expression: {sql: order_id}}
+      - {name: customer_id, datatype: String, expression: {sql: customer_id}}
+      - {name: amount, datatype: Decimal, expression: {sql: amount}}
+      - {name: status, datatype: String, expression: {sql: status}}
+    metrics:
+      - name: total_revenue
+        description: Sum of order amounts
+        expression: {sql: SUM(amount)}
+        ai_context: {synonyms: [sales, turnover]}
+      - {name: total_amount, expression: {sql: SUM(amount)}}
+  - name: returns
+    source: shop.returns
+    primary_key: [return_id]
+    fields:
+      - {name: return_id, datatype: String, expression: {sql: return_id}}
+      - {name: customer_id, datatype: String, expression: {sql: customer_id}}
+      - {name: amount, datatype: Decimal, expression: {sql: amount}}
+      - {name: reason, datatype: String, expression: {sql: reason}}
+    metrics:
+      - {name: total_returns, expression: {sql: SUM(amount)}}
+      - {name: total_amount, expression: {sql: SUM(amount)}}
+  - name: visits
+    source: shop.visits
+    primary_key: [visit_id]
+    fields:
+      - {name: visit_id, datatype: String, expression: {sql: visit_id}}
+      - {name: customer_id, datatype: String, expression: {sql: customer_id}}
+      - {name: channel, datatype: String, expression: {sql: channel}}
+    metrics:
+      - {name: visit_count, expression: {sql: COUNT(*)}}
+  - name: tickets
+    source: shop.tickets
+    fields:
+      - {name: ticket_id, datatype: String, expression: {sql: ticket_id}}
+    metrics:
+      - {name: ticket_count, expression: {sql: COUNT(*)}}
+  - name: sales
+    source: shop.sales
+    fields:
+      - {name: amount, datatype: Decimal, expression: {sql: amount}}
+      - {name: sale_date, datatype: Date, expression: {sql: sale_date}}
+      - {name: store_id, datatype: String, expression: {sql: store_id}}
+    metrics:
+      - {name: total, expression: {sql: SUM(amount)}}
+  - name: stores
+    source: shop.stores
+    fields:
+      - {name: store_id, datatype: String, expression: {sql: store_id}}
+      - {name: closed_date, datatype: Date, expression: {sql: closed_date}}
+  - name: dates
+    source: shop.dates
+    fields:
+      - {name: day, datatype: Date, expression: {sql: day}}
+relationships:
+  - {name: orders_to_customers, from: orders, to: customers, from_columns: [customer_id], to_columns: [customer_id]}
+  - {name: returns_to_customers, from: returns, to: customers, from_columns: [customer_id], to_columns: [customer_id]}
+  - {name: visits_to_customers, from: visits, to: customers, from_columns: [customer_id], to_columns: [customer_id]}
+  - {name: sales_to_dates, from: sales, to: dates, from_columns: [sale_date], to_columns: [day]}
+  - {name: sales_to_stores, from: sales, to: stores, from_columns: [store_id], to_columns: [store_id]}
+  - {name: stores_to_dates, from: stores, to: dates, from_columns: [closed_date], to_columns: [day]}
+metrics:
+  - name: revenue_per_customer
+    description: Revenue divided by the number of customers
+    expression: {sql: SUM(orders.amount) / COUNT(DISTINCT customers.customer_id)}
+  - {name: unaggregated, expression: {sql: SUM(orders.amount) * customers.rate}}
+  - {name: windowed, expression: {sql: SUM(orders.amount) OVER (ORDER BY orders.order_id)}}
+  - {name: cross_grain, expression: {sql: SUM(orders.amount * customers.rate)}}

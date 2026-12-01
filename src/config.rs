@@ -21,6 +21,37 @@ pub struct Config {
     pub budget: Budget,
     /// `serve` settings.
     pub server: ServerSettings,
+    /// Semantic models.
+    pub metrics: MetricsSettings,
+    /// MCP endpoint.
+    pub mcp: McpSettings,
+}
+
+/// Where Ossie models come from.
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields, default)]
+pub struct MetricsSettings {
+    /// Model files, or directories scanned for `*.ossie.{yaml,yml,json}`.
+    pub models: Vec<PathBuf>,
+}
+
+/// MCP endpoint settings.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct McpSettings {
+    /// Serve `/mcp` (needs `exchange` or `service` identity).
+    pub enabled: bool,
+    /// In `service` mode, offer `query_sql` (in `exchange` mode the `berglens:sql` scope decides).
+    pub sql: bool,
+}
+
+impl Default for McpSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            sql: false,
+        }
+    }
 }
 
 /// The catalog to read.
@@ -142,6 +173,12 @@ pub struct ServerSettings {
     pub listen: SocketAddr,
     /// Queries running at once; more wait.
     pub max_concurrent: usize,
+    /// Host names accepted on `/mcp` (DNS-rebinding protection); loopback names by default.
+    pub allowed_hosts: Vec<String>,
+    /// Browser origins accepted on `/mcp`; requests with any other `Origin` are refused.
+    pub allowed_origins: Vec<String>,
+    /// Public base URL (for OAuth protected-resource metadata); derived from `Host` when unset.
+    pub public_url: Option<String>,
 }
 
 impl Default for ServerSettings {
@@ -149,6 +186,9 @@ impl Default for ServerSettings {
         Self {
             listen: "127.0.0.1:7070".parse().unwrap(),
             max_concurrent: 8,
+            allowed_hosts: vec!["localhost".into(), "127.0.0.1".into(), "::1".into()],
+            allowed_origins: vec![],
+            public_url: None,
         }
     }
 }
@@ -186,6 +226,9 @@ impl Config {
         }
         if let Some(v) = env("BERGLENS_WAREHOUSE") {
             cfg.catalog.warehouse = Some(v);
+        }
+        if let Some(v) = env("BERGLENS_MODELS") {
+            cfg.metrics.models = std::env::split_paths(&v).collect();
         }
         if let Some(v) = env("BERGLENS_IDENTITY") {
             cfg.identity.mode = Some(v.parse()?);

@@ -45,6 +45,8 @@ pub const AUDIENCE: &str = "berglens";
 pub struct Policy {
     /// `read-restrictions` JSON for every table (None: unrestricted).
     pub restrictions: Option<Value>,
+    /// Apply `restrictions` only to the table with this name.
+    pub only_table: Option<String>,
     /// `server` to require server-side planning.
     pub server_planning: bool,
     /// Serve planned files as pre-signed http URLs instead of their paths.
@@ -227,6 +229,62 @@ impl Lake {
         .unwrap();
         create_with_rows(&catalog, &ab, "t", small, Some(b)).await;
 
+        // The Ossie wide-table worked examples (Appendix B.1/B.2).
+        let shop = NamespaceIdent::new("shop".into());
+        catalog
+            .create_namespace(&shop, HashMap::new())
+            .await
+            .unwrap();
+        let s = |v: &[&str]| Col::Str(v.iter().map(|x| Some(x.to_string())).collect());
+        let n = |v: &[f64]| Col::F64(v.to_vec());
+        create_cols(
+            &catalog,
+            &shop,
+            "customers",
+            vec![
+                ("customer_id", s(&["C1", "C2", "C3", "C4"])),
+                ("region", s(&["EAST", "EAST", "WEST", "NORTH"])),
+                ("segment", s(&["SMB", "ENT", "SMB", "SMB"])),
+                ("rate", n(&[1.0, 1.0, 1.0, 1.0])),
+            ],
+        )
+        .await;
+        create_cols(
+            &catalog,
+            &shop,
+            "orders",
+            vec![
+                ("order_id", s(&["O1", "O2", "O3", "O4"])),
+                ("customer_id", s(&["C1", "C1", "C2", "C3"])),
+                ("amount", n(&[100.0, 200.0, 50.0, 300.0])),
+                ("status", s(&["open", "done", "done", "open"])),
+            ],
+        )
+        .await;
+        create_cols(
+            &catalog,
+            &shop,
+            "returns",
+            vec![
+                ("return_id", s(&["R1", "R2"])),
+                ("customer_id", s(&["C1", "C4"])),
+                ("amount", n(&[25.0, 10.0])),
+                ("reason", s(&["damaged", "late"])),
+            ],
+        )
+        .await;
+        create_cols(
+            &catalog,
+            &shop,
+            "visits",
+            vec![
+                ("visit_id", s(&["V1", "V2", "V3"])),
+                ("customer_id", s(&["C4", "C4", "C3"])),
+                ("channel", s(&["web", "app", "Germany shop"])),
+            ],
+        )
+        .await;
+
         let mut st = StubState {
             warehouse: warehouse.clone(),
             ..Default::default()
@@ -235,11 +293,16 @@ impl Lake {
             vec!["sales".into()],
             vec!["a".into()],
             vec!["a".into(), "b".into()],
+            vec!["shop".into()],
         ];
         for (ns, name) in [
             (vec!["sales"], "orders"),
             (vec!["sales"], "empty"),
             (vec!["a", "b"], "t"),
+            (vec!["shop"], "customers"),
+            (vec!["shop"], "orders"),
+            (vec!["shop"], "returns"),
+            (vec!["shop"], "visits"),
         ] {
             let ident = TableIdent::from_strs(ns.iter().copied().chain([name])).unwrap();
             let t = catalog.load_table(&ident).await.unwrap();
@@ -281,9 +344,13 @@ impl Lake {
         format!("{}{ISSUER_PATH}", self.base)
     }
 
-    /// A config pointing at the stub with `direct` identity and `token`.
+    /// A config pointing at the stub with `direct` identity and `token`, with the shop model.
     pub fn config(&self, token: Option<&str>) -> Config {
         let mut c = Config::default();
+        c.metrics.models = vec![std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/support/shop.ossie.yaml"
+        ))];
         c.catalog.url = Some(self.base.clone());
         c.identity.mode = Some(IdentityMode::Direct);
         c.identity.token = token.map(Secret::new);
@@ -337,6 +404,45 @@ impl Lake {
     }
 }
 
+pub enum Col {
+    Str(Vec<Option<String>>),
+    F64(Vec<f64>),
+}
+
+/// A table of optional string/double columns with the given rows.
+async fn create_cols(
+    catalog: &Arc<dyn Catalog>,
+    ns: &NamespaceIdent,
+    name: &str,
+    cols: Vec<(&str, Col)>,
+) {
+    let mut fields = Vec::new();
+    let mut afields = Vec::new();
+    let mut arrays: Vec<ArrayRef> = Vec::new();
+    for (i, (n, c)) in cols.into_iter().enumerate() {
+        let id = i as i32 + 1;
+        match c {
+            Col::Str(v) => {
+                fields.push(
+                    NestedField::optional(id, n, Type::Primitive(PrimitiveType::String)).into(),
+                );
+                afields.push(fid(Field::new(n, DataType::Utf8, true), id));
+                arrays.push(Arc::new(StringArray::from(v)));
+            }
+            Col::F64(v) => {
+                fields.push(
+                    NestedField::optional(id, n, Type::Primitive(PrimitiveType::Double)).into(),
+                );
+                afields.push(fid(Field::new(n, DataType::Float64, true), id));
+                arrays.push(Arc::new(Float64Array::from(v)));
+            }
+        }
+    }
+    let schema = Schema::builder().with_fields(fields).build().unwrap();
+    let batch = RecordBatch::try_new(Arc::new(ArrowSchema::new(afields)), arrays).unwrap();
+    create_with_rows(catalog, ns, name, schema, Some(batch)).await;
+}
+
 async fn create_with_rows(
     catalog: &Arc<dyn Catalog>,
     ns: &NamespaceIdent,
@@ -375,9 +481,19 @@ async fn create_with_rows(
 
 /// A signed RS256 token from the stub issuer.
 pub fn token(issuer: &str, audience: &str, sub: &str, exp_offset: i64) -> String {
+    token_with_scope(issuer, audience, sub, exp_offset, "berglens:metrics")
+}
+
+/// A signed RS256 token with a `scope` claim.
+pub fn token_with_scope(
+    issuer: &str,
+    audience: &str,
+    sub: &str,
+    exp_offset: i64,
+    scope: &str,
+) -> String {
     let now = chrono_now();
-    let claims =
-        json!({"iss": issuer, "aud": audience, "sub": sub, "exp": now + exp_offset, "iat": now});
+    let claims = json!({"iss": issuer, "aud": audience, "sub": sub, "exp": now + exp_offset, "iat": now, "scope": scope});
     let mut h = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
     h.kid = Some("k1".into());
     jsonwebtoken::encode(
@@ -522,7 +638,9 @@ async fn load(
     if p.server_planning {
         body["config"]["scan-planning-mode"] = json!("server");
     }
-    if let Some(r) = &p.restrictions {
+    if let Some(r) = &p.restrictions
+        && p.only_table.as_deref().is_none_or(|only| only == t)
+    {
         body["read-restrictions"] = r.clone();
     }
     Json(body).into_response()

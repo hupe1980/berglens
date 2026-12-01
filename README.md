@@ -1,9 +1,9 @@
 # 🔭 berglens
 
-**A read-only lens onto Apache Iceberg.** Point it at any Iceberg REST catalog and ask SQL —
-from the terminal, over HTTP, and soon from agents (MCP), BI tools (Postgres wire, Flight SQL)
-and a two-page console. Every answer runs under the caller's own catalog identity, honours the
-catalog's row filters and column masks, and tells you what it read.
+**A read-only lens onto Apache Iceberg.** Point it at any Iceberg REST catalog and ask —
+in SQL or by metric name — from the terminal, over HTTP, or from an AI agent over MCP. Every answer
+runs under the caller's own catalog identity, honours the catalog's row filters and column masks,
+and tells you what it read.
 
 It looks; it never writes your tables.
 
@@ -36,6 +36,13 @@ $ berglens query --catalog https://catalog.example/api/catalog \
   bytes read, identity and planning mode — taken from the executed plan, not the SQL text.
 - 🛰️ **Server-side planning and pre-signed files.** When a catalog requires it, berglens asks the
   catalog for the scan plan and reads only the files it returns — never with ambient credentials.
+- 📊 **Governed metrics (Apache Ossie).** Define metrics once in an [Ossie](https://github.com/apache/ossie)
+  semantic model; ask `orders.total_revenue by customers.region`. berglens implements Ossie's
+  wide-table semantics: it picks the joins, never double-counts, keeps unmatched rows in a NULL group,
+  and refuses ambiguous questions with the spec's error codes (`E_AMBIGUOUS_PATH`, …) and a remedy.
+- 🤖 **An MCP server for agents.** `list_metrics`, `search` (names, synonyms *and* values like
+  “Germany”), `explain`, `query_metric` — and `query_sql` only for callers with the `berglens:sql`
+  scope. Every tool call runs under the user's identity, within budgets, with provenance.
 - ⏱️ **Budgets.** Row, time and memory limits per query, with messages that say which one and how
   to raise it.
 - 🧱 **Standalone.** One binary, any Iceberg REST catalog, no other service. Deletes and deletion
@@ -51,10 +58,32 @@ berglens query --catalog http://127.0.0.1:8181 "select count(*) from ns.events"
 berglens query --format json "select * from ns.events limit 10" | jq .   # rows on stdout, provenance on stderr
 berglens tables                                                           # 🔒 marks restricted tables
 
-# As a service
+# Metrics from an Ossie model
+export BERGLENS_MODELS=models/                       # loads models/**/*.ossie.yaml
+berglens metrics
+berglens metric orders.total_revenue --by customers.region --where "customers.segment = 'SMB'"
+berglens metric revenue_per_customer --explain       # the SQL it lowers to
+
+# As a service (HTTP + MCP)
 berglens serve --catalog https://catalog.example --identity exchange
 curl -s localhost:7070/v1/query -H "authorization: Bearer $TOKEN" -d '{"sql":"select 1"}'
 ```
+
+## 🤖 MCP
+
+`serve` exposes a stateless MCP endpoint at `/mcp` (protocol 2026-07-28) when the identity mode is
+`exchange` or `service` — never `direct`, because MCP forbids passing a client's token through.
+Unauthenticated requests get `401` with a `WWW-Authenticate` pointing at
+`/.well-known/oauth-protected-resource`; requests from browser origins not listed in
+`server.allowed_origins` are refused.
+
+| Tool | What it does |
+|---|---|
+| `list_metrics` | Metrics and the dimensions each can be grouped by |
+| `search` | Metrics and fields by name, description or synonym; dimension values containing the text |
+| `explain` | The SQL a metric query lowers to, and any assumptions |
+| `query_metric` | Rows + provenance for `{dimensions, metrics, filter}` |
+| `query_sql` | Read-only SQL — only with scope `berglens:sql` (or `mcp.sql = true` in service mode) |
 
 `serve` refuses a non-loopback address until you choose an identity mode.
 
@@ -84,6 +113,16 @@ memory = "512MiB"
 [server]
 listen = "0.0.0.0:7070"
 max_concurrent = 8
+allowed_hosts = ["lens.example.com"]       # Host names accepted on /mcp
+allowed_origins = []                       # browser origins accepted on /mcp
+public_url = "https://lens.example.com"
+
+[metrics]
+models = ["models/"]                       # files, or directories scanned for *.ossie.yaml
+
+[mcp]
+enabled = true
+sql = false                                # service mode: offer query_sql
 ```
 
 | Env | Meaning |
@@ -92,6 +131,7 @@ max_concurrent = 8
 | `BERGLENS_TOKEN` | catalog token (`direct`) or static service token |
 | `BERGLENS_IDENTITY` | identity mode |
 | `BERGLENS_CLIENT_SECRET` | client secret for `exchange` / `service` |
+| `BERGLENS_MODELS` | Ossie model paths (`:`-separated) |
 | `BERGLENS_LOG` | log filter, e.g. `info` |
 
 Exit codes: `0` ok · `1` query or catalog error · `2` configuration · `3` budget exceeded ·
@@ -103,15 +143,17 @@ Exit codes: `0` ok · `1` query or catalog error · `2` configuration · `3` bud
 |---|---|
 | `POST /v1/query` `{"sql": "…"}` | `{columns, rows, provenance}` |
 | `GET /v1/tables?namespace=a.b` | visible tables, restricted ones marked |
+| `GET /v1/metrics` | metrics and their dimensions |
+| `POST /v1/metrics/query` `{"dimensions": […], "metrics": […], "filter": "…"}` | `{columns, rows, provenance, sql}` |
+| `POST /v1/metrics/explain` | the lowering, without running it |
 | `GET /healthz`, `GET /readyz` | liveness, readiness |
 
 Errors are RFC 9457 `application/problem+json` with the request id.
 
 ## 🗺️ Roadmap
 
-Metrics compiled from Apache Ossie semantic models · an MCP server for agents · Postgres wire and
-Arrow Flight SQL · data-contract (ODCS) quality checks with OpenLineage results · a two-page
-console (a question, a table).
+Postgres wire and Arrow Flight SQL · data-contract (ODCS) quality checks with OpenLineage results ·
+a two-page console (a question, a table) · Ossie Layer 2 (`AGG()` in SQL).
 
 ## License
 

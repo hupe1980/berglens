@@ -12,9 +12,11 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use tokio::sync::Semaphore;
 
-use crate::config::Config;
+use crate::config::{Config, IdentityMode, McpSettings, ServerSettings};
 use crate::error::{Error, Result};
 use crate::identity::CatalogCredential;
+use crate::mcp::{McpCaller, McpService, SQL_SCOPE};
+use crate::semantic::{self, MetricQuery, Models};
 use crate::session::Lens;
 use crate::trace::Correlation;
 
@@ -23,18 +25,32 @@ use crate::trace::Correlation;
 pub struct AppState {
     /// The lens.
     pub lens: Lens,
+    /// Loaded Ossie models.
+    pub models: Arc<Models>,
+    mcp: McpSettings,
+    server: ServerSettings,
+    issuer: Option<String>,
     slots: Arc<Semaphore>,
     ready: Arc<AtomicBool>,
 }
 
 impl AppState {
-    /// Build state from configuration.
+    /// Build state from configuration (loads the Ossie models; an invalid model is an error).
     pub fn new(cfg: &Config) -> Result<Self> {
         Ok(Self {
             lens: Lens::new(cfg)?,
+            models: Arc::new(Models::load(&cfg.metrics.models)?),
+            mcp: cfg.mcp.clone(),
+            server: cfg.server.clone(),
+            issuer: cfg.identity.issuer.clone(),
             slots: Arc::new(Semaphore::new(cfg.server.max_concurrent.max(1))),
             ready: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    /// Whether `/mcp` is served: enabled, and an identity mode that never passes tokens through.
+    pub fn mcp_enabled(&self) -> bool {
+        self.mcp.enabled && self.lens.identity().mode() != IdentityMode::Direct
     }
 
     /// Correlation and credential for an inbound request.
@@ -85,12 +101,194 @@ pub fn check_listen(cfg: &Config) -> Result<()> {
 
 /// The router.
 pub fn router(state: AppState) -> Router {
-    Router::new()
+    let mut r = Router::new()
         .route("/healthz", get(|| async { "ok" }))
         .route("/readyz", get(readyz))
         .route("/v1/query", post(query))
         .route("/v1/tables", get(tables))
-        .with_state(state)
+        .route("/v1/metrics", get(metrics_list))
+        .route("/v1/metrics/query", post(metrics_query))
+        .route("/v1/metrics/explain", post(metrics_explain));
+    if state.mcp_enabled() {
+        use rmcp::transport::streamable_http_server::session::never::NeverSessionManager;
+        use rmcp::transport::streamable_http_server::{
+            StreamableHttpServerConfig, StreamableHttpService,
+        };
+        let mut cfg = StreamableHttpServerConfig::default();
+        cfg.legacy_session_mode = false;
+        cfg.json_response = true;
+        cfg.allowed_hosts = state.server.allowed_hosts.clone();
+        cfg.allowed_origins = state.server.allowed_origins.clone();
+        if state.server.allowed_origins.is_empty() {
+            // No browser origin is trusted unless configured (DNS rebinding, cross-site calls).
+            cfg = cfg.enforce_origin_validation();
+        }
+        let svc_state = state.clone();
+        let mcp = StreamableHttpService::new(
+            move || Ok(McpService::new(svc_state.clone())),
+            Arc::new(NeverSessionManager::default()),
+            cfg,
+        );
+        r = r
+            .route(
+                "/.well-known/oauth-protected-resource",
+                get(protected_resource),
+            )
+            .route(
+                "/.well-known/oauth-protected-resource/mcp",
+                get(protected_resource),
+            )
+            .nest_service(
+                "/mcp",
+                tower::ServiceBuilder::new()
+                    .layer(axum::middleware::from_fn_with_state(
+                        state.clone(),
+                        mcp_auth,
+                    ))
+                    .service(mcp),
+            );
+    }
+    r.with_state(state)
+}
+
+fn base_url(s: &AppState, headers: &HeaderMap) -> String {
+    if let Some(u) = &s.server.public_url {
+        return u.trim_end_matches('/').to_string();
+    }
+    let host = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("localhost");
+    let scheme = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("http");
+    format!("{scheme}://{host}")
+}
+
+/// RFC 9728 protected-resource metadata for the MCP endpoint.
+async fn protected_resource(State(s): State<AppState>, headers: HeaderMap) -> Response {
+    let base = base_url(&s, &headers);
+    Json(serde_json::json!({
+        "resource": format!("{base}/mcp"),
+        "authorization_servers": s.issuer.iter().collect::<Vec<_>>(),
+        "scopes_supported": ["berglens:metrics", SQL_SCOPE],
+        "bearer_methods_supported": ["header"],
+        "resource_name": "berglens",
+    }))
+    .into_response()
+}
+
+/// Authenticate every MCP request before rmcp sees it.
+async fn mcp_auth(
+    State(s): State<AppState>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let headers = req.headers().clone();
+    let (corr, credential) = match s.caller(&headers).await {
+        Ok(v) => v,
+        Err(p) => {
+            let meta = format!(
+                "{}/.well-known/oauth-protected-resource",
+                base_url(&s, &headers)
+            );
+            let mut r = p.into_response();
+            if r.status() == StatusCode::UNAUTHORIZED
+                && let Ok(v) = HeaderValue::from_str(&format!(
+                    "Bearer resource_metadata=\"{meta}\", error=\"invalid_token\""
+                ))
+            {
+                r.headers_mut().insert(header::WWW_AUTHENTICATE, v);
+            }
+            return r;
+        }
+    };
+    let sql = match credential.mode {
+        IdentityMode::Exchange => credential.scopes.iter().any(|x| x == SQL_SCOPE),
+        IdentityMode::Service => s.mcp.sql,
+        IdentityMode::Direct => false,
+    };
+    tracing::info!(request_id = %corr.request_id, "mcp request");
+    let mut req = req;
+    req.extensions_mut().insert(McpCaller {
+        credential,
+        correlation: corr,
+        sql,
+    });
+    next.run(req).await
+}
+
+#[derive(Deserialize)]
+struct MetricsListQuery {
+    model: Option<String>,
+}
+
+async fn metrics_list(State(s): State<AppState>, Query(q): Query<MetricsListQuery>) -> Response {
+    Json(serde_json::json!({ "metrics": semantic::list(&s.models, q.model.as_deref()) }))
+        .into_response()
+}
+
+fn metric_body(
+    body: &serde_json::Value,
+) -> std::result::Result<(Option<String>, MetricQuery), Error> {
+    let mut b = body.clone();
+    let model = b
+        .as_object_mut()
+        .and_then(|o| o.remove("model"))
+        .and_then(|v| v.as_str().map(str::to_string));
+    Ok((model, MetricQuery::from_json(&b)?))
+}
+
+async fn metrics_explain(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<serde_json::Value>,
+) -> Response {
+    let corr = Correlation::new(
+        None,
+        headers.get("x-request-id").and_then(|v| v.to_str().ok()),
+    );
+    match metric_body(&body).and_then(|(m, q)| semantic::explain(&s.models, m.as_deref(), &q)) {
+        Ok((model, l)) => Json(serde_json::json!({"model": model, "sql": l.sql, "columns": l.columns, "branches": l.branches, "notes": l.notes})).into_response(),
+        Err(e) => Problem::new(e, &corr).into_response(),
+    }
+}
+
+async fn metrics_query(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<serde_json::Value>,
+) -> Response {
+    let (corr, cred) = match s.caller(&headers).await {
+        Ok(v) => v,
+        Err(p) => return p.into_response(),
+    };
+    let _slot = match s.slot(&corr).await {
+        Ok(p) => p,
+        Err(p) => return p.into_response(),
+    };
+    let (model, q) = match metric_body(&body) {
+        Ok(v) => v,
+        Err(e) => return Problem::new(e, &corr).into_response(),
+    };
+    match s
+        .lens
+        .metric(&s.models, model.as_deref(), &q, cred, corr.clone())
+        .await
+    {
+        Ok(a) => {
+            let body = serde_json::json!({
+                "columns": a.output.schema.fields().iter().map(|f| serde_json::json!({"name": f.name(), "type": f.data_type().to_string()})).collect::<Vec<_>>(),
+                "rows": rows_json(&a.output.schema, &a.output.batches),
+                "provenance": a.output.provenance,
+                "sql": a.lowered.sql,
+                "notes": a.lowered.notes,
+            });
+            with_correlation(Json(body).into_response(), &corr)
+        }
+        Err(e) => Problem::new(e, &corr).into_response(),
+    }
 }
 
 /// Serve until Ctrl-C.
@@ -111,6 +309,27 @@ pub async fn serve(cfg: Config) -> Result<()> {
     );
     eprintln!("   catalog  {catalog}");
     eprintln!("   identity {mode}");
+    let models = state
+        .models
+        .all()
+        .iter()
+        .map(|m| m.name.as_str())
+        .collect::<Vec<_>>();
+    eprintln!(
+        "   models   {}",
+        if models.is_empty() {
+            "none (set metrics.models)".to_string()
+        } else {
+            models.join(", ")
+        }
+    );
+    if state.mcp_enabled() {
+        eprintln!("   mcp      http://{addr}/mcp");
+    } else if cfg.mcp.enabled {
+        eprintln!(
+            "   mcp      off — needs --identity exchange or service (MCP forbids token passthrough)"
+        );
+    }
     let probe = state.clone();
     tokio::spawn(async move { probe_ready(probe).await });
     axum::serve(listener, router(state))

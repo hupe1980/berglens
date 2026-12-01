@@ -161,6 +161,37 @@ pub fn bytes(n: u64) -> String {
     }
 }
 
+/// Write the metric listing.
+pub fn write_metrics(
+    out: &mut dyn Write,
+    metrics: &[crate::semantic::MetricInfo],
+    format: Format,
+) -> Result<()> {
+    let io = |e: std::io::Error| Error::Engine(format!("writing output: {e}"));
+    if format == Format::Json {
+        for m in metrics {
+            writeln!(out, "{}", serde_json::to_string(m).unwrap()).map_err(io)?;
+        }
+        return Ok(());
+    }
+    if metrics.is_empty() {
+        writeln!(
+            out,
+            "(no metrics: point metrics.models or BERGLENS_MODELS at Ossie model files)"
+        )
+        .map_err(io)?;
+    }
+    let width = metrics.iter().map(|m| m.name.len()).max().unwrap_or(0);
+    for m in metrics {
+        let desc = m.description.clone().unwrap_or_default();
+        writeln!(out, "📊 {:<width$}  {desc}", m.name).map_err(io)?;
+        if !m.dimensions.is_empty() {
+            writeln!(out, "   {:<width$}  by {}", "", m.dimensions.join(", ")).map_err(io)?;
+        }
+    }
+    Ok(())
+}
+
 /// Write the table listing.
 pub fn write_tables(out: &mut dyn Write, tables: &[TableEntry], format: Format) -> Result<()> {
     let io = |e: std::io::Error| Error::Engine(format!("writing output: {e}"));

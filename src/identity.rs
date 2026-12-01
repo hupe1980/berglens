@@ -30,6 +30,8 @@ pub struct CatalogCredential {
     pub mode: IdentityMode,
     /// The caller's subject, for display (exchange mode).
     pub subject: Option<String>,
+    /// Scopes of the inbound token (exchange mode).
+    pub scopes: Vec<String>,
 }
 
 /// Algorithms an inbound token may be signed with. No `none`, no HMAC: an HMAC verifies with
@@ -89,6 +91,35 @@ struct TokenResponse {
 struct Claims {
     #[serde(default)]
     sub: Option<String>,
+    #[serde(default)]
+    scope: Option<String>,
+    #[serde(default)]
+    scp: Option<ScopeList>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ScopeList {
+    Text(String),
+    List(Vec<String>),
+}
+
+impl Claims {
+    fn scopes(&self) -> Vec<String> {
+        let mut v: Vec<String> = self
+            .scope
+            .as_deref()
+            .unwrap_or_default()
+            .split_whitespace()
+            .map(str::to_string)
+            .collect();
+        match &self.scp {
+            Some(ScopeList::Text(t)) => v.extend(t.split_whitespace().map(str::to_string)),
+            Some(ScopeList::List(l)) => v.extend(l.iter().cloned()),
+            None => {}
+        }
+        v
+    }
 }
 
 impl std::fmt::Debug for Identity {
@@ -175,6 +206,7 @@ impl Identity {
                 token: self.static_token.clone(),
                 mode: self.mode,
                 subject: None,
+                scopes: vec![],
             }),
             IdentityMode::Service => self.service(corr).await,
             IdentityMode::Exchange => match &self.static_token {
@@ -197,6 +229,7 @@ impl Identity {
                 token: bearer.map(Secret::new),
                 mode: self.mode,
                 subject: None,
+                scopes: vec![],
             }),
             IdentityMode::Service => self.service(corr).await,
             IdentityMode::Exchange => {
@@ -212,6 +245,7 @@ impl Identity {
                 token: Some(t.clone()),
                 mode: self.mode,
                 subject: None,
+                scopes: vec![],
             });
         }
         let mut cache = self.service_cache.lock().await;
@@ -222,6 +256,7 @@ impl Identity {
                 token: Some(t.clone()),
                 mode: self.mode,
                 subject: None,
+                scopes: vec![],
             });
         }
         let mut form = vec![("grant_type", "client_credentials".to_string())];
@@ -234,6 +269,7 @@ impl Identity {
             token: Some(token),
             mode: self.mode,
             subject: None,
+            scopes: vec![],
         })
     }
 
@@ -250,7 +286,7 @@ impl Identity {
     }
 
     async fn exchange(&self, inbound: &str, corr: &Correlation) -> Result<CatalogCredential> {
-        let subject = self.validate(inbound, corr).await?;
+        let (subject, scopes) = self.validate(inbound, corr).await?;
         let mut form = vec![
             (
                 "grant_type",
@@ -272,11 +308,16 @@ impl Identity {
             token: Some(Secret::new(resp.access_token)),
             mode: self.mode,
             subject,
+            scopes,
         })
     }
 
-    /// Validate an inbound token; returns its subject.
-    async fn validate(&self, token: &str, corr: &Correlation) -> Result<Option<String>> {
+    /// Validate an inbound token; returns its subject and scopes.
+    async fn validate(
+        &self,
+        token: &str,
+        corr: &Correlation,
+    ) -> Result<(Option<String>, Vec<String>)> {
         let unauthorized = |why: &str| Error::Unauthorized(format!("invalid token: {why}"));
         let header = jsonwebtoken::decode_header(token).map_err(|_| unauthorized("malformed"))?;
         if !ALLOWED.contains(&header.alg) {
@@ -302,7 +343,8 @@ impl Identity {
                 _ => "rejected",
             })
         })?;
-        Ok(data.claims.sub)
+        let scopes = data.claims.scopes();
+        Ok((data.claims.sub, scopes))
     }
 
     async fn key_for(

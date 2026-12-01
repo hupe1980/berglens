@@ -48,6 +48,14 @@ pub enum Error {
     /// Anything the query engine reports.
     #[error("{0}")]
     Engine(String),
+    /// A metric query violates Ossie's rules.
+    #[error("{code}: {message}")]
+    Metric {
+        /// Ossie error code (`E_…`).
+        code: &'static str,
+        /// Explanation and remedy.
+        message: String,
+    },
 }
 
 /// Which budget was exceeded.
@@ -101,6 +109,7 @@ impl Error {
             Self::Budget(BudgetExceeded::Memory(_)) => (413, "budget-exceeded"),
             Self::Upstream(_) => (502, "catalog-unavailable"),
             Self::Engine(_) => (500, "engine"),
+            Self::Metric { .. } => (422, "metric-query"),
         }
     }
 
@@ -116,6 +125,7 @@ impl Error {
             "forbidden" => "Access refused",
             "budget-exceeded" => "Budget exceeded",
             "catalog-unavailable" => "Catalog unavailable",
+            "metric-query" => "Invalid metric query",
             _ => "Query failed",
         }
     }

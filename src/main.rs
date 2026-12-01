@@ -45,6 +45,36 @@ enum Command {
         #[arg(long, value_enum, default_value_t = Format::Table)]
         format: Format,
     },
+    /// List the governed metrics and the dimensions each can be grouped by.
+    Metrics {
+        /// Only this model.
+        #[arg(long)]
+        model: Option<String>,
+        /// Output format (table or json).
+        #[arg(long, value_enum, default_value_t = Format::Table)]
+        format: Format,
+    },
+    /// Answer a metric question: `berglens metric orders.total_revenue --by customers.region`.
+    Metric {
+        /// Metrics (`dataset.metric` or a model metric).
+        #[arg(required = true)]
+        metrics: Vec<String>,
+        /// Dimensions to group by (`dataset.field`), repeatable.
+        #[arg(long = "by")]
+        by: Vec<String>,
+        /// Filter applied before aggregation, over one dataset's fields.
+        #[arg(long = "where")]
+        filter: Option<String>,
+        /// Model, when several are loaded.
+        #[arg(long)]
+        model: Option<String>,
+        /// Print the SQL the query lowers to and stop.
+        #[arg(long)]
+        explain: bool,
+        /// Output format.
+        #[arg(long, value_enum, default_value_t = Format::Table)]
+        format: Format,
+    },
     /// List the tables you can see; 🔒 marks restricted ones.
     Tables {
         /// Only this namespace (levels separated by dots).
@@ -115,6 +145,56 @@ async fn run(cli: Cli) -> Result<(), Error> {
                 &mut std::io::stdout().lock(),
                 &mut std::io::stderr().lock(),
                 &out,
+                format,
+                color,
+            )
+        }
+        Command::Metrics { model, format } => {
+            let models = berglens::semantic::Models::load(&cfg.metrics.models)?;
+            let list = berglens::semantic::list(&models, model.as_deref());
+            output::write_metrics(&mut std::io::stdout().lock(), &list, format)
+        }
+        Command::Metric {
+            metrics,
+            by,
+            filter,
+            model,
+            explain,
+            format,
+        } => {
+            use berglens::semantic::{MetricQuery, Models, lower::Entry};
+            let models = Models::load(&cfg.metrics.models)?;
+            let entry = |r: String| Entry {
+                reference: r,
+                alias: None,
+            };
+            let q = MetricQuery {
+                dimensions: by.into_iter().map(entry).collect(),
+                metrics: metrics.into_iter().map(entry).collect(),
+                filter,
+            };
+            if explain {
+                let (_, l) = berglens::semantic::explain(&models, model.as_deref(), &q)?;
+                println!("{}", l.sql);
+                for n in l.notes {
+                    eprintln!("note: {n}");
+                }
+                return Ok(());
+            }
+            let lens = Lens::new(&cfg)?;
+            let corr = Correlation::new(None, None);
+            let cred = lens.identity().for_cli(&corr).await?;
+            let a = lens
+                .metric(&models, model.as_deref(), &q, cred, corr)
+                .await?;
+            for n in &a.lowered.notes {
+                eprintln!("note: {n}");
+            }
+            let color = std::io::stdout().is_terminal();
+            output::write_query(
+                &mut std::io::stdout().lock(),
+                &mut std::io::stderr().lock(),
+                &a.output,
                 format,
                 color,
             )
