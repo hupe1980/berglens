@@ -25,6 +25,16 @@ pub struct Config {
     pub metrics: MetricsSettings,
     /// MCP endpoint.
     pub mcp: McpSettings,
+    /// Arrow Flight SQL endpoint.
+    pub flight: FlightSettings,
+}
+
+/// Arrow Flight SQL settings.
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields, default)]
+pub struct FlightSettings {
+    /// Listen address; unset = Flight SQL off.
+    pub listen: Option<SocketAddr>,
 }
 
 /// Where Ossie models come from.

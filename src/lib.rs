@@ -14,9 +14,11 @@
 
 #![forbid(unsafe_code)]
 
+pub mod budget;
 pub mod catalog;
 pub mod config;
 pub mod error;
+pub mod flight;
 pub mod identity;
 pub mod mcp;
 pub mod output;

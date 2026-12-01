@@ -13,6 +13,7 @@ ignore = [
     { id = "RUSTSEC-2024-0436", reason = "paste unmaintained; build-time proc-macro pulled in by parquet, no vulnerability" },
     { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained; no fixed version, no vulnerability; in the public API of arrow, datafusion and iceberg" },
     { id = "RUSTSEC-2026-0555", reason = "chrono-tz unmaintained; no fixed version, no vulnerability; pulled in by arrow-array and datafusion-functions" },
+    { id = "RUSTSEC-2024-0449", reason = "unsafe-libyaml unmaintained; build-time only (serde_yaml in the substrait crate's build script), not linked into berglens" },
     { id = "RUSTSEC-2026-0542", reason = "humantime unmaintained; no fixed version, no vulnerability; pulled in by object_store and used for duration parsing" },
 ]
 
@@ -32,6 +33,9 @@ allow = [
     "CC0-1.0",
     "BSL-1.0",
     "CDLA-Permissive-2.0",
+    # libbz2-rs-sys via DataFusion's default compression (enabled by datafusion-flight-sql-server):
+    # BSD-style and permissive.
+    "bzip2-1.0.6",
 ]
 confidence-threshold = 0.9
 

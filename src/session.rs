@@ -250,42 +250,81 @@ impl Lens {
     }
 
     async fn context(&self, session: Arc<CatalogSession>, sql: &str) -> Result<SessionContext> {
+        let lower = sql.to_ascii_lowercase();
+        let listing =
+            lower.contains("information_schema") || lower.trim_start().starts_with("show");
+        let state = self.state(session, listing, None).await?;
+        Ok(SessionContext::new_with_state(state))
+    }
+
+    /// The governed session state every query path shares: only the berglens catalog, restricted
+    /// scans, no object stores, a memory pool, and — for paths that do not run their own budget
+    /// loop — a root operator enforcing the deadline and row cap.
+    async fn state(
+        &self,
+        session: Arc<CatalogSession>,
+        listing: bool,
+        budget: Option<crate::budget::BudgetRule>,
+    ) -> Result<datafusion::execution::SessionState> {
         let runtime = RuntimeEnvBuilder::new()
             .with_memory_pool(Arc::new(FairSpillPool::new(self.budget.memory as usize)))
+            .with_object_store_registry(Arc::new(crate::budget::NoObjectStores))
             .build_arc()
             .map_err(|e| Error::Engine(e.to_string()))?;
         let config = SessionConfig::new()
             .with_information_schema(true)
             .with_create_default_catalog_and_schema(false)
             .with_default_catalog_and_schema(CATALOG_NAME, "default");
-        let state = SessionStateBuilder::new()
+        let mut builder = SessionStateBuilder::new()
             .with_config(config)
             .with_runtime_env(runtime)
-            .with_default_features()
-            .build();
-        let ctx = SessionContext::new_with_state(state);
+            .with_default_features();
+        if let Some(rule) = budget {
+            builder = builder.with_physical_optimizer_rule(Arc::new(rule));
+        }
+        let state = builder.build();
         let read = Arc::new(ReadContext {
             session: session.clone(),
             http: self.http.clone(),
             salt: new_salt(),
             allow_local_files: crate::config::is_loopback(self.catalog.base()),
         });
-        let lower = sql.to_ascii_lowercase();
-        let listing =
-            if lower.contains("information_schema") || lower.trim_start().starts_with("show") {
-                Some(list_all(&session).await?)
-            } else {
-                None
-            };
-        ctx.register_catalog(
-            CATALOG_NAME,
+        let listing = if listing {
+            Some(list_all(&session).await?)
+        } else {
+            None
+        };
+        state.catalog_list().register_catalog(
+            CATALOG_NAME.to_string(),
             Arc::new(LensCatalog {
                 read,
                 listing,
                 loaded: Default::default(),
             }),
         );
-        Ok(ctx)
+        Ok(state)
+    }
+
+    /// A governed session for one call of a protocol that executes plans itself (Flight SQL):
+    /// the caller's identity, restrictions, read-only planning by the caller, memory pool, and a
+    /// root operator failing past the deadline or row cap. The namespace listing is pre-fetched so
+    /// metadata calls see exactly what the caller can see.
+    pub async fn session_state(
+        &self,
+        credential: CatalogCredential,
+        corr: Correlation,
+    ) -> Result<datafusion::execution::SessionState> {
+        let deadline = Instant::now() + self.budget.timeout;
+        let session = Arc::new(self.catalog.session(credential, corr, deadline).await?);
+        self.state(
+            session,
+            true,
+            Some(crate::budget::BudgetRule {
+                deadline,
+                rows: self.budget.rows,
+            }),
+        )
+        .await
     }
 
     /// Every table the caller can see, with whether it is restricted.

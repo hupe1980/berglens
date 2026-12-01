@@ -88,12 +88,12 @@ impl AppState {
 
 /// Refuse to expose a lens on a public address without a deliberate identity choice.
 pub fn check_listen(cfg: &Config) -> Result<()> {
-    let ip = cfg.server.listen.ip();
-    if !ip.is_loopback() && cfg.identity.mode.is_none() {
-        return Err(Error::Config(format!(
-            "refusing to listen on {} without an identity mode: set --identity (direct, exchange or service) or identity.mode",
-            cfg.server.listen
-        )));
+    for addr in std::iter::once(cfg.server.listen).chain(cfg.flight.listen) {
+        if !addr.ip().is_loopback() && cfg.identity.mode.is_none() {
+            return Err(Error::Config(format!(
+                "refusing to listen on {addr} without an identity mode: set --identity (direct, exchange or service) or identity.mode"
+            )));
+        }
     }
     cfg.catalog_url()?;
     Ok(())
@@ -329,6 +329,16 @@ pub async fn serve(cfg: Config) -> Result<()> {
         eprintln!(
             "   mcp      off — needs --identity exchange or service (MCP forbids token passthrough)"
         );
+    }
+    if let Some(f) = cfg.flight.listen {
+        let lens = state.lens.clone();
+        let n = cfg.server.max_concurrent;
+        eprintln!("   flight   grpc://{f}  (Arrow Flight SQL)");
+        tokio::spawn(async move {
+            if let Err(e) = crate::flight::serve(lens, f, n).await {
+                tracing::error!("flight sql stopped: {e}");
+            }
+        });
     }
     let probe = state.clone();
     tokio::spawn(async move { probe_ready(probe).await });

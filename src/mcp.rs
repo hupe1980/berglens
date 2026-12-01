@@ -172,16 +172,21 @@ fn table(out: &QueryOutput, sql: Option<&str>) -> Value {
     v
 }
 
-fn split_query(args: &JsonObject) -> Result<(Option<String>, MetricQuery), CallToolResult> {
+fn split_query(args: &JsonObject) -> Result<(Option<String>, MetricQuery), Box<CallToolResult>> {
     let mut a = args.clone();
     let model = match a.remove("model") {
         None => None,
         Some(Value::String(s)) => Some(s),
-        Some(_) => return Err(failure("E_INVALID_QUERY", "model must be a string".into())),
+        Some(_) => {
+            return Err(Box::new(failure(
+                "E_INVALID_QUERY",
+                "model must be a string".into(),
+            )));
+        }
     };
     MetricQuery::from_json(&Value::Object(a))
         .map(|q| (model, q))
-        .map_err(|e| failure(e.code, e.message))
+        .map_err(|e| Box::new(failure(e.code, e.message)))
 }
 
 impl McpService {
@@ -216,7 +221,7 @@ impl McpService {
                 }
             }
             "explain" => match split_query(&args) {
-                Err(r) => r,
+                Err(r) => *r,
                 Ok((model, q)) => match semantic::explain(&s.models, model.as_deref(), &q) {
                     Ok((m, l)) => success(
                         json!({"model": m, "sql": l.sql, "columns": l.columns, "branches": l.branches, "notes": l.notes}),
@@ -225,7 +230,7 @@ impl McpService {
                 },
             },
             "query_metric" => match split_query(&args) {
-                Err(r) => r,
+                Err(r) => *r,
                 Ok((model, q)) => match s
                     .lens
                     .metric(&s.models, model.as_deref(), &q, c.credential, c.correlation)

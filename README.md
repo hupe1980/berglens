@@ -45,6 +45,7 @@ $ berglens query --catalog https://catalog.example/api/catalog \
   scope. Every tool call runs under the user's identity, within budgets, with provenance.
 - ⏱️ **Budgets.** Row, time and memory limits per query, with messages that say which one and how
   to raise it.
+- 🛰️ **Arrow Flight SQL** for ADBC, pandas, Polars and BI tools — per-call identity, same rules.
 - 🧱 **Standalone.** One binary, any Iceberg REST catalog, no other service. Deletes and deletion
   vectors applied; read-only SQL enforced.
 
@@ -117,6 +118,9 @@ allowed_hosts = ["lens.example.com"]       # Host names accepted on /mcp
 allowed_origins = []                       # browser origins accepted on /mcp
 public_url = "https://lens.example.com"
 
+[flight]
+listen = "127.0.0.1:32010"                 # Arrow Flight SQL; unset = off
+
 [metrics]
 models = ["models/"]                       # files, or directories scanned for *.ossie.yaml
 
@@ -137,6 +141,32 @@ sql = false                                # service mode: offer query_sql
 Exit codes: `0` ok · `1` query or catalog error · `2` configuration · `3` budget exceeded ·
 `4` access refused or a restriction cannot be applied.
 
+## 🛰️ Arrow Flight SQL (notebooks, pandas, Polars, BI)
+
+Turn it on with `[flight] listen = "127.0.0.1:32010"`. Each call carries `authorization: Bearer …`
+and gets its own governed session — same identity modes, restrictions, read-only SQL and budgets
+(a result larger than `budget.rows` fails the call; add `LIMIT`).
+
+```python
+import adbc_driver_flightsql.dbapi as flight_sql
+
+conn = flight_sql.connect(
+    "grpc://127.0.0.1:32010",
+    db_kwargs={"adbc.flight.sql.authorization_header": f"Bearer {token}"},
+)
+df = conn.cursor().execute("select region, sum(amount) from sales.orders group by 1").fetch_df()
+```
+
+## 📈 Grafana
+
+Use the [Infinity](https://grafana.com/grafana/plugins/yesoreyeram-infinity-datasource/) data source
+against the HTTP API — no plugin of our own, the caller's token decides what each panel can see:
+
+- **URL** `http://berglens:7070/v1/query`, **Method** `POST`, **Body** `{"sql": "select date_trunc('hour', ts) as time, count(*) as n from app.events group by 1 order by 1"}`
+- **Headers** `Authorization: Bearer ${__user.token}` (or a service token), **Root/Rows** `rows`, **Columns** from `columns`.
+
+A native Postgres-wire endpoint is on the roadmap.
+
 ## 🌐 HTTP API
 
 | | |
@@ -152,7 +182,7 @@ Errors are RFC 9457 `application/problem+json` with the request id.
 
 ## 🗺️ Roadmap
 
-Postgres wire and Arrow Flight SQL · data-contract (ODCS) quality checks with OpenLineage results ·
+Postgres wire · data-contract (ODCS) quality checks with OpenLineage results ·
 a two-page console (a question, a table) · Ossie Layer 2 (`AGG()` in SQL).
 
 ## License
