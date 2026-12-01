@@ -22,3 +22,35 @@ rustc-ice-*.txt
 #  and can be added to the global gitignore or merged into this file.  For a more nuclear
 #  option (not recommended) you can uncomment the following to ignore the entire idea folder.
 #.idea/
+
+# Custom
+.DS_Store
+
+# ── Internal notes and third-party specifications ────────────────────────────
+
+# Architecture notes. Not published with the crate and not part of the repository's
+# public surface: they cite decisions and risks by identifiers that mean nothing outside
+# the folder, and a `(D12)` leaking into a doc comment renders on docs.rs as a reference
+# to a document the reader cannot open.
+#
+# This covers `concepts/references/` as well: specifications and papers, which are
+# third-party copyrighted publications and so are not redistributed here. `REFERENCES.md`
+# indexes every one with its retrieval URL, so the folder can be rebuilt from scratch.
+/concepts/
+
+# ── Agent instructions and feature specifications ────────────────────────────
+
+# The round procedure and the `/speckit-*` skills. Internal for the same reason
+# `concepts/` is: they cite its `D` and `R` numbers and describe the private design
+# folder they operate on, none of which resolves for a reader of the published tree.
+/.claude/
+
+# Feature specifications and the Spec Kit machinery that produces them: one
+# `specs/NNN-slug/` per roadmap item and the constitution plans are checked against.
+# They cite `concepts/` numbers, so nothing published may cite a path in either.
+/specs/
+/.specify/
+
+# Bug reports and feature requests for upstream crates, drafted while building. Local
+# working notes until filed upstream; deleted once every item in one is resolved.
+/FEEDBACK_*.md

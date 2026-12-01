@@ -1,0 +1,19 @@
+[package]
+name = "berglens"
+version = "0.0.0"
+edition = "2024"
+authors = ["hupe1980"]
+description = "A read-only lens onto Apache Iceberg — metrics, data-contract quality, lineage and an MCP / Flight SQL query surface over any Iceberg REST catalog (placeholder)"
+readme = "README.md"
+keywords = ["iceberg", "datafusion", "metrics", "mcp", "lakehouse"]
+categories = ["database"]
+license = "Apache-2.0 OR MIT"
+repository = "https://github.com/hupe1980/berglens"
+rust-version = "1.95"
+include = ["/src/**", "/README.md", "/LICENSE-*", "/Cargo.toml"]
+
+[dependencies]
+iceberg = "0.11"
+iceberg-catalog-rest = "0.11"
+iceberg-storage-opendal = { version = "0.11", default-features = false, features = ["opendal-s3", "opendal-fs", "opendal-memory"] }
+datafusion = "54"
