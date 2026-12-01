@@ -1,9 +1,31 @@
 //! # berglens
 //!
-//! A read-only lens onto Apache Iceberg: governed metrics, data-contract quality checks,
-//! lineage and a query surface (MCP, Arrow Flight SQL) over any Iceberg REST catalog.
+//! A read-only lens onto Apache Iceberg. berglens answers SQL over any Iceberg REST catalog
+//! under the caller's own identity, and enforces the catalog's read restrictions — the
+//! required row filter and every column projection action of the REST specification —
+//! before any user expression can see a value. Nothing it does writes to a table.
 //!
-//! This release reserves the name. Nothing is implemented yet; follow
-//! <https://github.com/hupe1980/berglens> for the first working version.
+//! The pieces an embedder uses:
+//!
+//! - [`config::Config`] — layered configuration.
+//! - [`session::Lens`] — one catalog connection; [`session::Lens::query`] runs a statement for a
+//!   [`identity::CatalogCredential`] and returns rows plus [`provenance::Provenance`].
+//! - [`server`] — the HTTP service behind `berglens serve`.
 
 #![forbid(unsafe_code)]
+
+pub mod catalog;
+pub mod config;
+pub mod error;
+pub mod identity;
+pub mod output;
+pub mod provenance;
+pub mod restrict;
+pub mod scan;
+pub mod secret;
+pub mod server;
+pub mod session;
+pub mod storage;
+pub mod trace;
+
+pub use error::{Error, Result};

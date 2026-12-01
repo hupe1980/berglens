@@ -1,0 +1,131 @@
+//! The `berglens` command.
+
+use std::io::IsTerminal;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use berglens::config::{Config, IdentityMode, Overrides};
+use berglens::error::Error;
+use berglens::output::{self, Format};
+use berglens::session::Lens;
+use berglens::trace::Correlation;
+use clap::{Parser, Subcommand};
+
+/// A read-only lens onto Apache Iceberg.
+#[derive(Parser)]
+#[command(name = "berglens", version, about, long_about = None)]
+struct Cli {
+    /// Iceberg REST catalog URL (the part before /v1/). Env: BERGLENS_CATALOG.
+    #[arg(long, global = true)]
+    catalog: Option<String>,
+    /// Config file (default ./berglens.toml if present). Env: BERGLENS_CONFIG.
+    #[arg(long, global = true)]
+    config: Option<PathBuf>,
+    /// Identity mode: direct, exchange or service. Env: BERGLENS_IDENTITY.
+    #[arg(long, global = true, value_parser = parse_mode)]
+    identity: Option<IdentityMode>,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Run the HTTP service.
+    Serve {
+        /// Listen address.
+        #[arg(long)]
+        listen: Option<SocketAddr>,
+    },
+    /// Run one read-only SQL statement.
+    Query {
+        /// The statement.
+        sql: String,
+        /// Output format.
+        #[arg(long, value_enum, default_value_t = Format::Table)]
+        format: Format,
+    },
+    /// List the tables you can see; 🔒 marks restricted ones.
+    Tables {
+        /// Only this namespace (levels separated by dots).
+        namespace: Option<String>,
+        /// Output format (table or json).
+        #[arg(long, value_enum, default_value_t = Format::Table)]
+        format: Format,
+    },
+}
+
+fn parse_mode(s: &str) -> Result<IdentityMode, String> {
+    s.parse().map_err(|e: Error| e.to_string())
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_env("BERGLENS_LOG")
+                .unwrap_or_else(|_| "warn".into()),
+        )
+        .with_writer(std::io::stderr)
+        .init();
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    match rt.block_on(run(cli)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            let color = std::io::stderr().is_terminal();
+            if color {
+                eprintln!("\x1b[31merror:\x1b[0m {e}");
+            } else {
+                eprintln!("error: {e}");
+            }
+            ExitCode::from(e.exit_code())
+        }
+    }
+}
+
+async fn run(cli: Cli) -> Result<(), Error> {
+    let listen = match &cli.command {
+        Command::Serve { listen } => *listen,
+        _ => None,
+    };
+    let flags = Overrides {
+        catalog: cli.catalog.clone(),
+        identity: cli.identity,
+        listen,
+    };
+    let cfg = Config::load(cli.config.as_deref(), &flags)?;
+    match cli.command {
+        Command::Serve { .. } => berglens::server::serve(cfg).await,
+        Command::Query { sql, format } => {
+            let lens = Lens::new(&cfg)?;
+            let corr = Correlation::new(None, None);
+            let cred = lens.identity().for_cli(&corr).await?;
+            let out = lens.query(cred, corr, &sql).await?;
+            let color = std::io::stdout().is_terminal();
+            output::write_query(
+                &mut std::io::stdout().lock(),
+                &mut std::io::stderr().lock(),
+                &out,
+                format,
+                color,
+            )
+        }
+        Command::Tables { namespace, format } => {
+            let lens = Lens::new(&cfg)?;
+            let corr = Correlation::new(None, None);
+            let cred = lens.identity().for_cli(&corr).await?;
+            let ns = namespace.map(|n| n.split('.').map(str::to_string).collect());
+            let tables = lens.tables(cred, corr, ns).await?;
+            output::write_tables(&mut std::io::stdout().lock(), &tables, format)
+        }
+    }
+}

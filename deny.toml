@@ -1,0 +1,54 @@
+# cargo-deny: the dependency gate CI runs (`cargo deny check`).
+
+[graph]
+all-features = true
+
+[advisories]
+version = 2
+yanked = "deny"
+# Each ignore is a transitive advisory with no fixed version and no vulnerability in how berglens
+# uses the crate. Remove an entry as soon as upstream moves; cargo-deny warns when one no longer
+# matches.
+ignore = [
+    { id = "RUSTSEC-2024-0436", reason = "paste unmaintained; build-time proc-macro pulled in by parquet, no vulnerability" },
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained; no fixed version, no vulnerability; in the public API of arrow, datafusion and iceberg" },
+    { id = "RUSTSEC-2026-0555", reason = "chrono-tz unmaintained; no fixed version, no vulnerability; pulled in by arrow-array and datafusion-functions" },
+    { id = "RUSTSEC-2026-0542", reason = "humantime unmaintained; no fixed version, no vulnerability; pulled in by object_store and used for duration parsing" },
+]
+
+[licenses]
+version = 2
+# berglens is Apache-2.0 OR MIT; everything it links must be compatible with both.
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "MIT",
+    "MIT-0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+    "CC0-1.0",
+    "BSL-1.0",
+    "CDLA-Permissive-2.0",
+]
+confidence-threshold = 0.9
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+highlight = "all"
+# TLS is rustls throughout.
+deny = [
+    { name = "openssl" },
+    { name = "openssl-sys" },
+    { name = "native-tls" },
+]
+# The OpenDAL tree pulls overlapping versions of small crates on its own schedule.
+skip-tree = [{ name = "opendal" }]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

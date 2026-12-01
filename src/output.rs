@@ -1,0 +1,205 @@
+//! Rendering results for people (an aligned table and a short footer) and for pipes (JSON lines,
+//! CSV).
+
+use std::io::Write;
+
+use arrow::array::RecordBatch;
+use arrow::util::pretty::pretty_format_batches;
+
+use crate::error::{Error, Result};
+use crate::provenance::Provenance;
+use crate::session::{QueryOutput, TableEntry};
+
+/// Output format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum Format {
+    /// Aligned table with a provenance footer.
+    Table,
+    /// One JSON object per row; provenance on stderr.
+    Json,
+    /// CSV with a header; provenance on stderr.
+    Csv,
+}
+
+/// Write a query result.
+pub fn write_query(
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    q: &QueryOutput,
+    format: Format,
+    color: bool,
+) -> Result<()> {
+    let io = |e: std::io::Error| Error::Engine(format!("writing output: {e}"));
+    match format {
+        Format::Table => {
+            if q.batches.iter().all(|b| b.num_rows() == 0) {
+                let cols: Vec<&str> = q
+                    .schema
+                    .fields()
+                    .iter()
+                    .map(|f| f.name().as_str())
+                    .collect();
+                writeln!(out, "(no rows; columns: {})", cols.join(", ")).map_err(io)?;
+            } else {
+                let t =
+                    pretty_format_batches(&q.batches).map_err(|e| Error::Engine(e.to_string()))?;
+                writeln!(out, "{t}").map_err(io)?;
+            }
+            write!(out, "{}", footer(&q.provenance, color)).map_err(io)?;
+        }
+        Format::Json => {
+            let mut w = arrow::json::LineDelimitedWriter::new(&mut *out);
+            let refs: Vec<&RecordBatch> = q.batches.iter().collect();
+            w.write_batches(&refs)
+                .map_err(|e| Error::Engine(e.to_string()))?;
+            w.finish().map_err(|e| Error::Engine(e.to_string()))?;
+            write!(err, "{}", footer(&q.provenance, color)).map_err(io)?;
+        }
+        Format::Csv => {
+            let mut w = arrow::csv::WriterBuilder::new()
+                .with_header(true)
+                .build(&mut *out);
+            for b in &q.batches {
+                w.write(b).map_err(|e| Error::Engine(e.to_string()))?;
+            }
+            write!(err, "{}", footer(&q.provenance, color)).map_err(io)?;
+        }
+    }
+    Ok(())
+}
+
+/// The provenance footer: three short lines.
+pub fn footer(p: &Provenance, color: bool) -> String {
+    let dim = |s: &str| {
+        if color {
+            format!("\x1b[2m{s}\x1b[0m")
+        } else {
+            s.to_string()
+        }
+    };
+    let mut s = String::new();
+    let rows = if p.rows == 1 {
+        "1 row".to_string()
+    } else {
+        format!("{} rows", p.rows)
+    };
+    let trunc = if p.truncated {
+        format!(" (truncated at {} rows)", p.row_limit)
+    } else {
+        String::new()
+    };
+    let files = if p.files() == 1 {
+        "1 file".to_string()
+    } else {
+        format!("{} files", p.files())
+    };
+    s.push_str(&format!(
+        " {rows}{trunc} · {} ms · {files} · {} read\n",
+        p.elapsed_ms,
+        bytes(p.bytes())
+    ));
+    for t in &p.tables {
+        let snap = t
+            .snapshot_id
+            .map(|i| i.to_string())
+            .unwrap_or_else(|| "no snapshot".into());
+        let mut line = format!(" {} @ {snap}", t.table);
+        let r = &t.restrictions;
+        let mut parts = Vec::new();
+        if r.row_filter {
+            parts.push(if r.row_filter_columns.is_empty() {
+                "rows filtered".to_string()
+            } else {
+                format!("rows filtered on {}", r.row_filter_columns.join(", "))
+            });
+        }
+        for (c, a) in &r.masks {
+            parts.push(format!("{c} masked ({a})"));
+        }
+        if !parts.is_empty() {
+            line.push_str(&format!("   🔒 {}", parts.join(" · ")));
+        }
+        s.push_str(&line);
+        s.push('\n');
+    }
+    let who = match &p.subject {
+        Some(sub) => format!("identity {} ({sub})", p.identity),
+        None => format!("identity {}", p.identity),
+    };
+    let planning: Vec<&str> = p.tables.iter().map(|t| t.planning.as_str()).collect();
+    let planning = if planning.is_empty() {
+        String::new()
+    } else {
+        format!(" · planning {}", dedup(planning).join("/"))
+    };
+    s.push_str(&dim(&format!(
+        " {who}{planning} · request {}\n",
+        p.request_id
+    )));
+    s
+}
+
+fn dedup(mut v: Vec<&str>) -> Vec<&str> {
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
+/// Human byte count.
+pub fn bytes(n: u64) -> String {
+    const U: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut v = n as f64;
+    let mut i = 0;
+    while v >= 1024.0 && i < U.len() - 1 {
+        v /= 1024.0;
+        i += 1;
+    }
+    if i == 0 {
+        format!("{n} B")
+    } else {
+        format!("{v:.1} {}", U[i])
+    }
+}
+
+/// Write the table listing.
+pub fn write_tables(out: &mut dyn Write, tables: &[TableEntry], format: Format) -> Result<()> {
+    let io = |e: std::io::Error| Error::Engine(format!("writing output: {e}"));
+    match format {
+        Format::Json => {
+            for t in tables {
+                writeln!(out, "{}", serde_json::to_string(t).unwrap()).map_err(io)?;
+            }
+        }
+        _ => {
+            if tables.is_empty() {
+                writeln!(out, "(no tables visible)").map_err(io)?;
+            }
+            let width = tables
+                .iter()
+                .map(|t| t.namespace.join(".").len() + t.name.len() + 1)
+                .max()
+                .unwrap_or(0);
+            for t in tables {
+                let name = format!("{}.{}", t.namespace.join("."), t.name);
+                let mark = match t.restricted {
+                    Some(true) => "🔒 restricted",
+                    Some(false) => "",
+                    None => "? could not load",
+                };
+                writeln!(out, "{name:<width$}  {mark}").map_err(io)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn byte_units() {
+        assert_eq!(bytes(512), "512 B");
+        assert_eq!(bytes(1536), "1.5 KiB");
+    }
+}

@@ -1,0 +1,48 @@
+//! What a query actually did, collected from the executed plan.
+
+use serde::Serialize;
+
+use crate::scan::TableRead;
+
+/// Provenance of one query.
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct Provenance {
+    /// berglens's request id (joins to the catalog's audit trail).
+    pub request_id: String,
+    /// W3C trace id.
+    pub trace_id: String,
+    /// `direct`, `exchange` or `service`.
+    pub identity: String,
+    /// The caller's subject, when known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    /// Every table the executed plan scanned.
+    pub tables: Vec<TableRead>,
+    /// Rows returned.
+    pub rows: u64,
+    /// Whether the row limit cut the result.
+    pub truncated: bool,
+    /// The row limit in force.
+    pub row_limit: u64,
+    /// Wall-clock time.
+    pub elapsed_ms: u64,
+}
+
+impl Provenance {
+    /// Data files read across all scans.
+    pub fn files(&self) -> u64 {
+        self.tables.iter().map(|t| t.files).sum()
+    }
+
+    /// Bytes read across all scans.
+    pub fn bytes(&self) -> u64 {
+        self.tables.iter().map(|t| t.bytes).sum()
+    }
+
+    /// Whether any scanned table was restricted.
+    pub fn restricted(&self) -> bool {
+        self.tables
+            .iter()
+            .any(|t| t.restrictions.row_filter || !t.restrictions.masks.is_empty())
+    }
+}

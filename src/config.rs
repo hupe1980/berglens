@@ -1,0 +1,355 @@
+//! Configuration: built-in defaults < TOML file < `BERGLENS_*` environment < command-line flags.
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde::Deserialize;
+
+use crate::error::{Error, Result};
+use crate::secret::Secret;
+
+/// The whole configuration.
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields, default)]
+pub struct Config {
+    /// The Iceberg REST catalog.
+    pub catalog: CatalogSettings,
+    /// How callers are identified to the catalog.
+    pub identity: IdentitySettings,
+    /// Per-query limits.
+    pub budget: Budget,
+    /// `serve` settings.
+    pub server: ServerSettings,
+}
+
+/// The catalog to read.
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields, default)]
+pub struct CatalogSettings {
+    /// Base URL, e.g. `https://catalog.example/catalog` (the part before `/v1/`).
+    pub url: Option<String>,
+    /// Warehouse sent to `/v1/config`.
+    pub warehouse: Option<String>,
+}
+
+/// Identity mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum IdentityMode {
+    /// The caller presents a token for the catalog; it is forwarded unchanged.
+    Direct,
+    /// The caller presents a token for berglens; it is validated and exchanged (RFC 8693).
+    Exchange,
+    /// One configured credential for every request.
+    Service,
+}
+
+impl IdentityMode {
+    /// Lower-case name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Direct => "direct",
+            Self::Exchange => "exchange",
+            Self::Service => "service",
+        }
+    }
+}
+
+impl std::str::FromStr for IdentityMode {
+    type Err = Error;
+    fn from_str(s: &str) -> Result<Self> {
+        match s {
+            "direct" => Ok(Self::Direct),
+            "exchange" => Ok(Self::Exchange),
+            "service" => Ok(Self::Service),
+            other => Err(Error::Config(format!(
+                "identity mode must be direct, exchange or service, not {other:?}"
+            ))),
+        }
+    }
+}
+
+/// Identity settings. Secrets come from the environment or from `*_file` paths, never inline.
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields, default)]
+pub struct IdentitySettings {
+    /// `direct`, `exchange` or `service`. Unset: `direct`, and `serve` refuses non-loopback.
+    pub mode: Option<IdentityMode>,
+    /// File holding a static token (`direct` for the CLI, or `service`).
+    pub token_file: Option<PathBuf>,
+    /// OIDC issuer (exchange: validates inbound tokens; service: client credentials).
+    pub issuer: Option<String>,
+    /// Audience inbound tokens must carry (exchange).
+    pub audience: Option<String>,
+    /// berglens's own client id at the identity provider.
+    pub client_id: Option<String>,
+    /// File holding the client secret.
+    pub client_secret_file: Option<PathBuf>,
+    /// Token endpoint; discovered from the issuer when unset.
+    pub token_url: Option<String>,
+    /// What to ask for when exchanging or obtaining a catalog token.
+    pub exchange: ExchangeSettings,
+    #[serde(skip)]
+    /// Static token, from `BERGLENS_TOKEN` or `token_file`.
+    pub token: Option<Secret>,
+    #[serde(skip)]
+    /// Client secret, from `BERGLENS_CLIENT_SECRET` or `client_secret_file`.
+    pub client_secret: Option<Secret>,
+}
+
+/// Target of a token exchange or client-credentials request.
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields, default)]
+pub struct ExchangeSettings {
+    /// `audience` parameter (the catalog's audience).
+    pub audience: Option<String>,
+    /// `resource` parameter (RFC 8707).
+    pub resource: Option<String>,
+    /// `scope` parameter.
+    pub scope: Option<String>,
+}
+
+/// Per-query limits.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Budget {
+    /// Maximum rows returned; more are truncated.
+    pub rows: u64,
+    /// Wall-clock limit for the whole request.
+    #[serde(with = "humantime_serde_compat")]
+    pub timeout: Duration,
+    /// Memory limit in bytes (TOML: `"512MiB"`, `"2GiB"` or a number of bytes).
+    #[serde(deserialize_with = "de_bytes")]
+    pub memory: u64,
+}
+
+impl Default for Budget {
+    fn default() -> Self {
+        Self {
+            rows: 10_000,
+            timeout: Duration::from_secs(30),
+            memory: 512 * 1024 * 1024,
+        }
+    }
+}
+
+/// `serve` settings.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ServerSettings {
+    /// Listen address.
+    pub listen: SocketAddr,
+    /// Queries running at once; more wait.
+    pub max_concurrent: usize,
+}
+
+impl Default for ServerSettings {
+    fn default() -> Self {
+        Self {
+            listen: "127.0.0.1:7070".parse().unwrap(),
+            max_concurrent: 8,
+        }
+    }
+}
+
+/// Values that came from the command line; `None` leaves the lower layers alone.
+#[derive(Debug, Default, Clone)]
+pub struct Overrides {
+    /// `--catalog`
+    pub catalog: Option<String>,
+    /// `--identity`
+    pub identity: Option<IdentityMode>,
+    /// `--listen`
+    pub listen: Option<SocketAddr>,
+}
+
+impl Config {
+    /// Load: defaults, then `path` (or `./berglens.toml` if present), then the environment, then `flags`.
+    pub fn load(path: Option<&Path>, flags: &Overrides) -> Result<Self> {
+        let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+        let path = path
+            .map(Path::to_path_buf)
+            .or_else(|| env("BERGLENS_CONFIG").map(PathBuf::from))
+            .or_else(|| Some(PathBuf::from("berglens.toml")).filter(|p| p.exists()));
+        let mut cfg = match &path {
+            Some(p) => {
+                let text = std::fs::read_to_string(p)
+                    .map_err(|e| Error::Config(format!("cannot read {}: {e}", p.display())))?;
+                Self::from_toml(&text)
+                    .map_err(|e| Error::Config(format!("{}: {e}", p.display())))?
+            }
+            None => Self::default(),
+        };
+        if let Some(v) = env("BERGLENS_CATALOG") {
+            cfg.catalog.url = Some(v);
+        }
+        if let Some(v) = env("BERGLENS_WAREHOUSE") {
+            cfg.catalog.warehouse = Some(v);
+        }
+        if let Some(v) = env("BERGLENS_IDENTITY") {
+            cfg.identity.mode = Some(v.parse()?);
+        }
+        cfg.identity.token = match env("BERGLENS_TOKEN") {
+            Some(t) => Some(Secret::new(t)),
+            None => read_secret(cfg.identity.token_file.as_deref())?,
+        };
+        cfg.identity.client_secret = match env("BERGLENS_CLIENT_SECRET") {
+            Some(t) => Some(Secret::new(t)),
+            None => read_secret(cfg.identity.client_secret_file.as_deref())?,
+        };
+        if let Some(v) = &flags.catalog {
+            cfg.catalog.url = Some(v.clone());
+        }
+        if let Some(v) = flags.identity {
+            cfg.identity.mode = Some(v);
+        }
+        if let Some(v) = flags.listen {
+            cfg.server.listen = v;
+        }
+        Ok(cfg)
+    }
+
+    /// Parse a TOML document; unknown keys are errors that name the key.
+    pub fn from_toml(text: &str) -> std::result::Result<Self, String> {
+        toml::from_str(text).map_err(|e| e.message().to_string())
+    }
+
+    /// The catalog URL, validated (`https`, or `http` to a loopback host).
+    pub fn catalog_url(&self) -> Result<url::Url> {
+        let raw = self.catalog.url.as_deref().ok_or_else(|| {
+            Error::Config(
+                "no catalog configured: pass --catalog <url> or set BERGLENS_CATALOG".into(),
+            )
+        })?;
+        let url = url::Url::parse(raw.trim_end_matches('/'))
+            .map_err(|e| Error::Config(format!("catalog URL {raw:?} is not a URL: {e}")))?;
+        require_secure(&url, "catalog")?;
+        Ok(url)
+    }
+
+    /// The identity mode in force.
+    pub fn identity_mode(&self) -> IdentityMode {
+        self.identity.mode.unwrap_or(IdentityMode::Direct)
+    }
+}
+
+/// Refuse `http` unless the host is loopback; refuse anything but `http(s)`.
+pub fn require_secure(url: &url::Url, what: &str) -> Result<()> {
+    match url.scheme() {
+        "https" => Ok(()),
+        "http" if is_loopback(url) => Ok(()),
+        "http" => Err(Error::Config(format!(
+            "{what} URL uses http:// to a non-loopback host ({}); use https://",
+            url.host_str().unwrap_or("?")
+        ))),
+        s => Err(Error::Config(format!(
+            "{what} URL scheme {s:?} is not supported; use https://"
+        ))),
+    }
+}
+
+/// Whether a URL's host is a loopback address or `localhost`.
+pub fn is_loopback(url: &url::Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(d)) => d == "localhost",
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
+fn read_secret(path: Option<&Path>) -> Result<Option<Secret>> {
+    let Some(p) = path else { return Ok(None) };
+    let v = std::fs::read_to_string(p)
+        .map_err(|e| Error::Config(format!("cannot read secret file {}: {e}", p.display())))?;
+    Ok(Some(Secret::new(v.trim().to_string())))
+}
+
+fn de_bytes<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<u64, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum V {
+        N(u64),
+        S(String),
+    }
+    match V::deserialize(d)? {
+        V::N(n) => Ok(n),
+        V::S(s) => parse_bytes(&s).map_err(serde::de::Error::custom),
+    }
+}
+
+/// Parse `"512MiB"`, `"2GiB"`, `"1048576"`.
+pub fn parse_bytes(s: &str) -> std::result::Result<u64, String> {
+    let s = s.trim();
+    let split = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+    let (n, unit) = s.split_at(split);
+    let n: u64 = n
+        .parse()
+        .map_err(|_| format!("{s:?} is not a size like \"512MiB\""))?;
+    let mul = match unit.trim() {
+        "" | "B" => 1,
+        "KiB" => 1 << 10,
+        "MiB" => 1 << 20,
+        "GiB" => 1 << 30,
+        u => return Err(format!("unknown size unit {u:?}; use B, KiB, MiB or GiB")),
+    };
+    Ok(n * mul)
+}
+
+mod humantime_serde_compat {
+    use std::time::Duration;
+
+    use serde::Deserialize;
+
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Duration, D::Error> {
+        let s = String::deserialize(d)?;
+        humantime::parse_duration(&s).map_err(serde::de::Error::custom)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unknown_keys_are_named() {
+        let err = Config::from_toml("[catalog]\nurl = \"x\"\nwarehose = \"w\"").unwrap_err();
+        assert!(err.contains("warehose"), "{err}");
+    }
+
+    #[test]
+    fn budget_parses_sizes_and_durations() {
+        let c =
+            Config::from_toml("[budget]\nrows = 5\ntimeout = \"2s\"\nmemory = \"64MiB\"").unwrap();
+        assert_eq!(
+            (c.budget.rows, c.budget.timeout.as_secs(), c.budget.memory),
+            (5, 2, 64 << 20)
+        );
+    }
+
+    #[test]
+    fn http_only_to_loopback() {
+        assert!(
+            require_secure(
+                &url::Url::parse("http://127.0.0.1:8181").unwrap(),
+                "catalog"
+            )
+            .is_ok()
+        );
+        assert!(require_secure(&url::Url::parse("http://[::1]:8181").unwrap(), "catalog").is_ok());
+        let e = require_secure(
+            &url::Url::parse("http://catalog.example").unwrap(),
+            "catalog",
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("https"));
+        assert!(
+            require_secure(
+                &url::Url::parse("http://169.254.169.254/x").unwrap(),
+                "file"
+            )
+            .is_err()
+        );
+    }
+}

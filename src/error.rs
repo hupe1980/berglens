@@ -1,0 +1,166 @@
+//! Error kinds, exit codes and HTTP problem details.
+
+use std::time::Duration;
+
+/// Result alias.
+pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+/// Everything berglens can fail with, grouped by what the caller should do about it.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    /// Configuration or command-line usage is wrong.
+    #[error("{0}")]
+    Config(String),
+    /// The statement is not a read.
+    #[error("berglens is read-only: {0} is not allowed")]
+    ReadOnly(String),
+    /// The SQL is invalid, or names something that does not exist.
+    #[error("{0}")]
+    Sql(String),
+    /// A table does not exist or is not visible to the caller.
+    #[error("table {name} not found{suggestion}")]
+    TableNotFound {
+        /// The name as written.
+        name: String,
+        /// "; did you mean …?" or empty.
+        suggestion: String,
+    },
+    /// The catalog returned a restriction berglens cannot apply in full; the query is refused.
+    #[error("cannot apply the read restrictions on {table}: {reason}")]
+    Restriction {
+        /// Table identifier.
+        table: String,
+        /// What could not be applied.
+        reason: String,
+    },
+    /// The caller is not authenticated or not allowed.
+    #[error("{0}")]
+    Unauthorized(String),
+    /// The catalog refused access.
+    #[error("the catalog refused access to {0}")]
+    Forbidden(String),
+    /// A budget was exceeded.
+    #[error("{0}")]
+    Budget(BudgetExceeded),
+    /// The catalog, identity provider or object store failed.
+    #[error("{0}")]
+    Upstream(String),
+    /// Anything the query engine reports.
+    #[error("{0}")]
+    Engine(String),
+}
+
+/// Which budget was exceeded.
+#[derive(Debug, Clone)]
+pub enum BudgetExceeded {
+    /// Wall-clock limit for the whole request.
+    Time(Duration),
+    /// Memory limit for the query.
+    Memory(u64),
+}
+
+impl std::fmt::Display for BudgetExceeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Time(d) => write!(
+                f,
+                "query exceeded the time limit of {} (raise budget.timeout)",
+                humantime::format_duration(*d)
+            ),
+            Self::Memory(b) => write!(
+                f,
+                "query exceeded the memory limit of {} MiB (raise budget.memory)",
+                b / (1024 * 1024)
+            ),
+        }
+    }
+}
+
+impl Error {
+    /// Process exit code for the CLI.
+    pub fn exit_code(&self) -> u8 {
+        match self {
+            Self::Config(_) => 2,
+            Self::Budget(_) => 3,
+            Self::Restriction { .. } | Self::Unauthorized(_) | Self::Forbidden(_) => 4,
+            _ => 1,
+        }
+    }
+
+    /// HTTP status and problem type slug.
+    pub fn problem(&self) -> (u16, &'static str) {
+        match self {
+            Self::Config(_) => (400, "config"),
+            Self::ReadOnly(_) => (400, "read-only"),
+            Self::Sql(_) => (400, "sql"),
+            Self::TableNotFound { .. } => (404, "not-found"),
+            Self::Restriction { .. } => (422, "restriction-unapplicable"),
+            Self::Unauthorized(_) => (401, "unauthorized"),
+            Self::Forbidden(_) => (403, "forbidden"),
+            Self::Budget(BudgetExceeded::Time(_)) => (408, "budget-exceeded"),
+            Self::Budget(BudgetExceeded::Memory(_)) => (413, "budget-exceeded"),
+            Self::Upstream(_) => (502, "catalog-unavailable"),
+            Self::Engine(_) => (500, "engine"),
+        }
+    }
+
+    /// Short human title for the problem type.
+    pub fn title(&self) -> &'static str {
+        match self.problem().1 {
+            "config" => "Invalid configuration",
+            "read-only" => "Statement not allowed",
+            "sql" => "Invalid query",
+            "not-found" => "Table not found",
+            "restriction-unapplicable" => "Read restriction cannot be applied",
+            "unauthorized" => "Not authenticated",
+            "forbidden" => "Access refused",
+            "budget-exceeded" => "Budget exceeded",
+            "catalog-unavailable" => "Catalog unavailable",
+            _ => "Query failed",
+        }
+    }
+}
+
+impl From<datafusion::error::DataFusionError> for Error {
+    fn from(e: datafusion::error::DataFusionError) -> Self {
+        use datafusion::error::DataFusionError as D;
+        // An error raised inside our own scan crosses DataFusion as `External`; unwrap it so
+        // its kind (restriction, upstream, forbidden) survives.
+        match e {
+            D::External(inner) => match inner.downcast::<Error>() {
+                Ok(ours) => *ours,
+                Err(other) => Error::Engine(other.to_string()),
+            },
+            D::Context(_, inner) => Error::from(*inner),
+            D::Shared(inner) => match std::sync::Arc::try_unwrap(inner) {
+                Ok(e) => Error::from(e),
+                Err(arc) => Error::Engine(arc.to_string()),
+            },
+            D::ResourcesExhausted(_) => Error::Engine(e.to_string()),
+            D::SQL(..) | D::Plan(_) | D::SchemaError(..) => {
+                Error::Sql(strip_df_prefix(&e.to_string()))
+            }
+            other => Error::Engine(strip_df_prefix(&other.to_string())),
+        }
+    }
+}
+
+impl From<iceberg::Error> for Error {
+    fn from(e: iceberg::Error) -> Self {
+        Error::Upstream(e.to_string())
+    }
+}
+
+fn strip_df_prefix(s: &str) -> String {
+    for p in [
+        "Error during planning: ",
+        "SQL error: ",
+        "Schema error: ",
+        "Execution error: ",
+    ] {
+        if let Some(rest) = s.strip_prefix(p) {
+            return rest.to_string();
+        }
+    }
+    s.to_string()
+}

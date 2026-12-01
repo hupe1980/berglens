@@ -1,0 +1,698 @@
+//! Hermetic test fixtures: real Iceberg tables in a temp dir, served by an in-process stub REST
+//! catalog that also plays the identity provider and a pre-signing file server.
+#![allow(dead_code)]
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use arrow::array::{
+    ArrayRef, Date32Array, Float64Array, Int32Array, Int64Array, RecordBatch, StringArray,
+    StructArray, TimestampMicrosecondArray,
+};
+use arrow::datatypes::{DataType, Field, Schema as ArrowSchema, TimeUnit};
+use axum::body::Body;
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use berglens::config::{Config, IdentityMode};
+use berglens::secret::Secret;
+use futures::TryStreamExt;
+use iceberg::memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalogBuilder};
+use iceberg::spec::{DataFileFormat, NestedField, PrimitiveType, Schema, StructType, Type};
+use iceberg::transaction::{ApplyTransactionAction, Transaction};
+use iceberg::writer::base_writer::data_file_writer::DataFileWriterBuilder;
+use iceberg::writer::file_writer::ParquetWriterBuilder;
+use iceberg::writer::file_writer::location_generator::{
+    DefaultFileNameGenerator, DefaultLocationGenerator,
+};
+use iceberg::writer::file_writer::rolling_writer::RollingFileWriterBuilder;
+use iceberg::writer::{IcebergWriter, IcebergWriterBuilder};
+use iceberg::{Catalog, CatalogBuilder, NamespaceIdent, TableCreation, TableIdent};
+use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
+use parquet::file::properties::WriterProperties;
+use serde_json::{Value, json};
+
+pub const PEM: &str = include_str!("test_rsa.pem");
+pub const N: &str = include_str!("test_rsa.n");
+pub const ISSUER_PATH: &str = "/idp";
+pub const AUDIENCE: &str = "berglens";
+
+/// What the stub catalog does for a caller presenting a given token.
+#[derive(Clone, Debug, Default)]
+pub struct Policy {
+    /// `read-restrictions` JSON for every table (None: unrestricted).
+    pub restrictions: Option<Value>,
+    /// `server` to require server-side planning.
+    pub server_planning: bool,
+    /// Serve planned files as pre-signed http URLs instead of their paths.
+    pub presign: bool,
+    /// Storage-credential prefix returned with loads and plans; None = warehouse root.
+    pub cred_prefix: Option<String>,
+    /// Attach this position-delete file to every planned task: (path, size).
+    pub position_delete: Option<(String, u64)>,
+    /// Set `referenced-data-file` on that delete file to this location.
+    pub delete_references: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Recorded {
+    pub method: String,
+    pub path: String,
+    pub authorization: Option<String>,
+    pub request_id: Option<String>,
+    pub traceparent: Option<String>,
+}
+
+#[derive(Default)]
+pub struct StubState {
+    pub tables: HashMap<String, (Value, String)>, // "ns\u{1f}name" -> (metadata, location)
+    pub namespaces: Vec<Vec<String>>,
+    pub policies: HashMap<String, Policy>, // bearer token ("" = anonymous) -> policy
+    pub recorded: Vec<Recorded>,
+    pub delay: Option<Duration>,
+    pub loop_page_token: bool,
+    pub warehouse: String,
+    pub base: String,
+    pub exchanges: Vec<(String, String)>, // (subject_token, issued)
+}
+
+#[derive(Clone)]
+pub struct Stub(pub Arc<Mutex<StubState>>);
+
+pub struct Lake {
+    pub dir: tempfile::TempDir,
+    pub base: String,
+    pub stub: Stub,
+    pub catalog: Arc<dyn Catalog>,
+}
+
+pub fn orders_schema() -> Schema {
+    Schema::builder()
+        .with_fields(vec![
+            NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+            NestedField::optional(2, "region", Type::Primitive(PrimitiveType::String)).into(),
+            NestedField::optional(3, "email", Type::Primitive(PrimitiveType::String)).into(),
+            NestedField::optional(4, "card", Type::Primitive(PrimitiveType::String)).into(),
+            NestedField::optional(5, "amount", Type::Primitive(PrimitiveType::Double)).into(),
+            NestedField::optional(6, "ts", Type::Primitive(PrimitiveType::Timestamptz)).into(),
+            NestedField::optional(7, "day", Type::Primitive(PrimitiveType::Date)).into(),
+            NestedField::optional(8, "code", Type::Primitive(PrimitiveType::Int)).into(),
+            NestedField::optional(
+                9,
+                "customer",
+                Type::Struct(StructType::new(vec![
+                    NestedField::optional(10, "ssn", Type::Primitive(PrimitiveType::String)).into(),
+                ])),
+            )
+            .into(),
+        ])
+        .build()
+        .unwrap()
+}
+
+fn fid(f: Field, id: i32) -> Field {
+    f.with_metadata(HashMap::from([(
+        PARQUET_FIELD_ID_META_KEY.to_string(),
+        id.to_string(),
+    )]))
+}
+
+/// The ten rows of `sales.orders`: ids 1..=10, regions alternate EU/US, x = id.
+pub fn orders_batch() -> RecordBatch {
+    let ssn = fid(Field::new("ssn", DataType::Utf8, true), 10);
+    let schema = Arc::new(ArrowSchema::new(vec![
+        fid(Field::new("id", DataType::Int64, false), 1),
+        fid(Field::new("region", DataType::Utf8, true), 2),
+        fid(Field::new("email", DataType::Utf8, true), 3),
+        fid(Field::new("card", DataType::Utf8, true), 4),
+        fid(Field::new("amount", DataType::Float64, true), 5),
+        fid(
+            Field::new(
+                "ts",
+                DataType::Timestamp(TimeUnit::Microsecond, Some("+00:00".into())),
+                true,
+            ),
+            6,
+        ),
+        fid(Field::new("day", DataType::Date32, true), 7),
+        fid(Field::new("code", DataType::Int32, true), 8),
+        fid(
+            Field::new("customer", DataType::Struct(vec![ssn.clone()].into()), true),
+            9,
+        ),
+    ]));
+    let ids: Vec<i64> = (1..=10).collect();
+    let region: Vec<&str> = ids
+        .iter()
+        .map(|i| if i % 2 == 1 { "EU" } else { "US" })
+        .collect();
+    let email: Vec<String> = ids.iter().map(|i| format!("user{i}@example.org")).collect();
+    let cols: Vec<ArrayRef> = vec![
+        Arc::new(Int64Array::from(ids.clone())),
+        Arc::new(StringArray::from(region)),
+        Arc::new(StringArray::from(email)),
+        Arc::new(StringArray::from(vec!["4111-1111-1111-4444"; 10])),
+        Arc::new(Float64Array::from(
+            ids.iter().map(|i| *i as f64 * 10.0).collect::<Vec<_>>(),
+        )),
+        Arc::new(
+            TimestampMicrosecondArray::from(vec![1_721_052_000_000_000i64; 10])
+                .with_timezone("+00:00"),
+        ),
+        Arc::new(Date32Array::from(vec![19919; 10])),
+        Arc::new(Int32Array::from(
+            ids.iter().map(|i| *i as i32).collect::<Vec<_>>(),
+        )),
+        Arc::new(StructArray::from(vec![(
+            Arc::new(ssn),
+            Arc::new(StringArray::from(vec!["123-45-6789"; 10])) as ArrayRef,
+        )])),
+    ];
+    RecordBatch::try_new(schema, cols).unwrap()
+}
+
+impl Lake {
+    /// A warehouse with `sales.orders` (10 rows), `sales.empty` (no snapshot) and `a.b.t` (1 row).
+    pub async fn new() -> Lake {
+        let dir = tempfile::tempdir().unwrap();
+        let warehouse = format!("file://{}", dir.path().join("wh").display());
+        let catalog: Arc<dyn Catalog> = Arc::new(
+            MemoryCatalogBuilder::default()
+                .with_storage_factory(Arc::new(
+                    iceberg_storage_opendal::OpenDalResolvingStorageFactory::new(),
+                ))
+                .load(
+                    "memory",
+                    HashMap::from([(MEMORY_CATALOG_WAREHOUSE.to_string(), warehouse.clone())]),
+                )
+                .await
+                .unwrap(),
+        );
+        let sales = NamespaceIdent::new("sales".into());
+        catalog
+            .create_namespace(&sales, HashMap::new())
+            .await
+            .unwrap();
+        let ab = NamespaceIdent::from_strs(["a", "b"]).unwrap();
+        catalog
+            .create_namespace(&NamespaceIdent::new("a".into()), HashMap::new())
+            .await
+            .unwrap();
+        catalog.create_namespace(&ab, HashMap::new()).await.unwrap();
+        create_with_rows(
+            &catalog,
+            &sales,
+            "orders",
+            orders_schema(),
+            Some(orders_batch()),
+        )
+        .await;
+        create_with_rows(&catalog, &sales, "empty", orders_schema(), None).await;
+        let small = Schema::builder()
+            .with_fields(vec![
+                NestedField::required(1, "x", Type::Primitive(PrimitiveType::Int)).into(),
+            ])
+            .build()
+            .unwrap();
+        let b = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![fid(
+                Field::new("x", DataType::Int32, false),
+                1,
+            )])),
+            vec![Arc::new(Int32Array::from(vec![42]))],
+        )
+        .unwrap();
+        create_with_rows(&catalog, &ab, "t", small, Some(b)).await;
+
+        let mut st = StubState {
+            warehouse: warehouse.clone(),
+            ..Default::default()
+        };
+        st.namespaces = vec![
+            vec!["sales".into()],
+            vec!["a".into()],
+            vec!["a".into(), "b".into()],
+        ];
+        for (ns, name) in [
+            (vec!["sales"], "orders"),
+            (vec!["sales"], "empty"),
+            (vec!["a", "b"], "t"),
+        ] {
+            let ident = TableIdent::from_strs(ns.iter().copied().chain([name])).unwrap();
+            let t = catalog.load_table(&ident).await.unwrap();
+            let md = serde_json::to_value(t.metadata()).unwrap();
+            st.tables.insert(
+                format!("{}\u{1f}{name}", ns.join("\u{1f}")),
+                (md, t.metadata_location().unwrap_or_default().to_string()),
+            );
+        }
+        st.policies.insert(String::new(), Policy::default());
+        let stub = Stub(Arc::new(Mutex::new(st)));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        stub.0.lock().unwrap().base = base.clone();
+        let app = router(stub.clone());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        Lake {
+            dir,
+            base,
+            stub,
+            catalog,
+        }
+    }
+
+    pub fn policy(&self, token: &str, p: Policy) {
+        self.stub
+            .0
+            .lock()
+            .unwrap()
+            .policies
+            .insert(token.to_string(), p);
+    }
+
+    pub fn recorded(&self) -> Vec<Recorded> {
+        self.stub.0.lock().unwrap().recorded.clone()
+    }
+
+    pub fn issuer(&self) -> String {
+        format!("{}{ISSUER_PATH}", self.base)
+    }
+
+    /// A config pointing at the stub with `direct` identity and `token`.
+    pub fn config(&self, token: Option<&str>) -> Config {
+        let mut c = Config::default();
+        c.catalog.url = Some(self.base.clone());
+        c.identity.mode = Some(IdentityMode::Direct);
+        c.identity.token = token.map(Secret::new);
+        c
+    }
+
+    /// Location of the first data file of sales.orders.
+    pub async fn orders_data_file(&self) -> (String, u64) {
+        let t = self
+            .catalog
+            .load_table(&TableIdent::from_strs(["sales", "orders"]).unwrap())
+            .await
+            .unwrap();
+        let tasks: Vec<_> = t
+            .scan()
+            .build()
+            .unwrap()
+            .plan_files()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        (
+            tasks[0].data_file_path().to_string(),
+            tasks[0].file_size_in_bytes(),
+        )
+    }
+
+    /// Write a position-delete file deleting `positions` of `data_file`; returns (path, size).
+    pub fn write_position_deletes(&self, data_file: &str, positions: &[i64]) -> (String, u64) {
+        let path = self.dir.path().join("wh").join("pos-deletes.parquet");
+        let schema = Arc::new(ArrowSchema::new(vec![
+            fid(Field::new("file_path", DataType::Utf8, false), 2147483546),
+            fid(Field::new("pos", DataType::Int64, false), 2147483545),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringArray::from(vec![data_file; positions.len()])),
+                Arc::new(Int64Array::from(positions.to_vec())),
+            ],
+        )
+        .unwrap();
+        let f = std::fs::File::create(&path).unwrap();
+        let mut w = parquet::arrow::ArrowWriter::try_new(f, schema, None).unwrap();
+        w.write(&batch).unwrap();
+        w.close().unwrap();
+        let size = std::fs::metadata(&path).unwrap().len();
+        (format!("file://{}", path.display()), size)
+    }
+}
+
+async fn create_with_rows(
+    catalog: &Arc<dyn Catalog>,
+    ns: &NamespaceIdent,
+    name: &str,
+    schema: Schema,
+    batch: Option<RecordBatch>,
+) {
+    let creation = TableCreation::builder()
+        .name(name.to_string())
+        .schema(schema)
+        .build();
+    let table = catalog.create_table(ns, creation).await.unwrap();
+    let Some(batch) = batch else { return };
+    let loc = DefaultLocationGenerator::new(table.metadata()).unwrap();
+    let names = DefaultFileNameGenerator::new("data".to_string(), None, DataFileFormat::Parquet);
+    let pw = ParquetWriterBuilder::new(
+        WriterProperties::builder().build(),
+        table.metadata().current_schema().clone(),
+    );
+    let rolling = RollingFileWriterBuilder::new_with_default_file_size(
+        pw,
+        table.file_io().clone(),
+        loc,
+        names,
+    );
+    let mut w = DataFileWriterBuilder::new(rolling)
+        .build(None)
+        .await
+        .unwrap();
+    w.write(batch).await.unwrap();
+    let files = w.close().await.unwrap();
+    let tx = Transaction::new(&table);
+    let tx = tx.fast_append().add_data_files(files).apply(tx).unwrap();
+    tx.commit(catalog.as_ref()).await.unwrap();
+}
+
+/// A signed RS256 token from the stub issuer.
+pub fn token(issuer: &str, audience: &str, sub: &str, exp_offset: i64) -> String {
+    let now = chrono_now();
+    let claims =
+        json!({"iss": issuer, "aud": audience, "sub": sub, "exp": now + exp_offset, "iat": now});
+    let mut h = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
+    h.kid = Some("k1".into());
+    jsonwebtoken::encode(
+        &h,
+        &claims,
+        &jsonwebtoken::EncodingKey::from_rsa_pem(PEM.as_bytes()).unwrap(),
+    )
+    .unwrap()
+}
+
+pub fn chrono_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+}
+
+fn router(stub: Stub) -> Router {
+    Router::new()
+        .route("/v1/config", get(config))
+        .route("/v1/namespaces", get(namespaces))
+        .route("/v1/namespaces/{ns}/tables", get(tables))
+        .route("/v1/namespaces/{ns}/tables/{t}", get(load))
+        .route("/v1/namespaces/{ns}/tables/{t}/plan", post(plan))
+        .route("/files/{*path}", get(file))
+        .route("/idp/.well-known/openid-configuration", get(discovery))
+        .route("/idp/jwks", get(jwks))
+        .route("/idp/token", post(token_endpoint))
+        .with_state(stub)
+}
+
+impl Stub {
+    fn record(&self, method: &str, path: &str, h: &HeaderMap) {
+        let g = |k: &str| h.get(k).and_then(|v| v.to_str().ok()).map(str::to_string);
+        self.0.lock().unwrap().recorded.push(Recorded {
+            method: method.into(),
+            path: path.into(),
+            authorization: g("authorization"),
+            request_id: g("x-request-id"),
+            traceparent: g("traceparent"),
+        });
+    }
+
+    fn policy(&self, h: &HeaderMap) -> Result<Policy, Response> {
+        let tok = h
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .unwrap_or("");
+        self.0
+            .lock()
+            .unwrap()
+            .policies
+            .get(tok)
+            .cloned()
+            .ok_or_else(|| (StatusCode::UNAUTHORIZED, Json(json!({"error": {"message": "bad token", "type": "NotAuthorized", "code": 401}}))).into_response())
+    }
+
+    async fn delay(&self) {
+        let d = self.0.lock().unwrap().delay;
+        if let Some(d) = d {
+            tokio::time::sleep(d).await;
+        }
+    }
+}
+
+async fn config(State(s): State<Stub>, h: HeaderMap) -> Response {
+    s.record("GET", "/v1/config", &h);
+    s.delay().await;
+    if let Err(r) = s.policy(&h) {
+        return r;
+    }
+    Json(json!({"defaults": {}, "overrides": {}})).into_response()
+}
+
+async fn namespaces(
+    State(s): State<Stub>,
+    h: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    s.record("GET", "/v1/namespaces", &h);
+    if let Err(r) = s.policy(&h) {
+        return r;
+    }
+    let st = s.0.lock().unwrap();
+    let parent: Option<Vec<String>> = q
+        .get("parent")
+        .map(|p| p.split('\u{1f}').map(str::to_string).collect());
+    let list: Vec<&Vec<String>> = st
+        .namespaces
+        .iter()
+        .filter(|n| match &parent {
+            None => n.len() == 1,
+            Some(p) => n.len() == p.len() + 1 && n.starts_with(p),
+        })
+        .collect();
+    let mut body = json!({"namespaces": list});
+    if st.loop_page_token {
+        body["next-page-token"] = json!("again");
+    }
+    Json(body).into_response()
+}
+
+async fn tables(State(s): State<Stub>, h: HeaderMap, Path(ns): Path<String>) -> Response {
+    s.record("GET", &format!("/v1/namespaces/{ns}/tables"), &h);
+    if let Err(r) = s.policy(&h) {
+        return r;
+    }
+    let st = s.0.lock().unwrap();
+    let ids: Vec<Value> = st
+        .tables
+        .keys()
+        .filter_map(|k| {
+            let (n, t) = k.rsplit_once('\u{1f}')?;
+            (n == ns)
+                .then(|| json!({"namespace": n.split('\u{1f}').collect::<Vec<_>>(), "name": t}))
+        })
+        .collect();
+    Json(json!({"identifiers": ids})).into_response()
+}
+
+fn creds(st: &StubState, p: &Policy) -> Value {
+    json!([{"prefix": p.cred_prefix.clone().unwrap_or_else(|| st.warehouse.clone()), "config": {}}])
+}
+
+async fn load(
+    State(s): State<Stub>,
+    h: HeaderMap,
+    Path((ns, t)): Path<(String, String)>,
+) -> Response {
+    s.record("GET", &format!("/v1/namespaces/{ns}/tables/{t}"), &h);
+    s.delay().await;
+    let p = match s.policy(&h) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let st = s.0.lock().unwrap();
+    let Some((md, loc)) = st.tables.get(&format!("{ns}\u{1f}{t}")) else {
+        return (StatusCode::NOT_FOUND, Json(json!({"error": {"message": "no such table", "type": "NoSuchTableException", "code": 404}}))).into_response();
+    };
+    let mut body = json!({"metadata-location": loc, "metadata": md, "config": {}, "storage-credentials": creds(&st, &p)});
+    if p.server_planning {
+        body["config"]["scan-planning-mode"] = json!("server");
+    }
+    if let Some(r) = &p.restrictions {
+        body["read-restrictions"] = r.clone();
+    }
+    Json(body).into_response()
+}
+
+async fn plan(
+    State(s): State<Stub>,
+    h: HeaderMap,
+    Path((ns, t)): Path<(String, String)>,
+    Json(req): Json<Value>,
+) -> Response {
+    s.record("POST", &format!("/v1/namespaces/{ns}/tables/{t}/plan"), &h);
+    let p = match s.policy(&h) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let (md, base, warehouse) = {
+        let st = s.0.lock().unwrap();
+        let Some((md, _)) = st.tables.get(&format!("{ns}\u{1f}{t}")).cloned() else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        (md, st.base.clone(), st.warehouse.clone())
+    };
+    let metadata: iceberg::spec::TableMetadata = serde_json::from_value(md).unwrap();
+    let table = iceberg::table::Table::builder()
+        .metadata(Arc::new(metadata))
+        .identifier(TableIdent::from_strs(ns.split('\u{1f}').chain([t.as_str()])).unwrap())
+        .file_io(
+            iceberg::io::FileIOBuilder::new(Arc::new(
+                iceberg_storage_opendal::OpenDalResolvingStorageFactory::new(),
+            ))
+            .build(),
+        )
+        .runtime(iceberg::Runtime::current())
+        .readonly(true)
+        .build()
+        .unwrap();
+    let select: Vec<String> = req["select"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    let tasks: Vec<_> = table
+        .scan()
+        .select(select)
+        .build()
+        .unwrap()
+        .plan_files()
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    let to_url = |path: &str| -> String {
+        if p.presign {
+            format!(
+                "{base}/files/{}?X-Amz-Signature=SECRETSIG",
+                path.trim_start_matches("file://").trim_start_matches('/')
+            )
+        } else {
+            path.to_string()
+        }
+    };
+    let mut delete_files = vec![];
+    if let Some((dpath, dsize)) = &p.position_delete {
+        let mut d = json!({"content": "position-deletes", "file-path": to_url(dpath), "file-format": "parquet", "spec-id": 0, "partition": [], "file-size-in-bytes": dsize, "record-count": 1});
+        if let Some(r) = &p.delete_references {
+            d["referenced-data-file"] = json!(r);
+        }
+        delete_files.push(d);
+    }
+    let fst: Vec<Value> = tasks
+        .iter()
+        .map(|task| {
+            json!({
+                "data-file": {"content": "data", "file-path": to_url(task.data_file_path()), "file-format": "parquet", "spec-id": 0, "partition": [],
+                    "file-size-in-bytes": task.file_size_in_bytes(), "record-count": task.record_count().unwrap_or(0)},
+                "delete-file-references": if delete_files.is_empty() { vec![] } else { vec![0] },
+            })
+        })
+        .collect();
+    let _ = warehouse;
+    let st = s.0.lock().unwrap();
+    Json(json!({"status": "completed", "file-scan-tasks": fst, "delete-files": delete_files, "storage-credentials": creds(&st, &p)})).into_response()
+}
+
+async fn file(
+    Path(path): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+    h: HeaderMap,
+) -> Response {
+    if q.get("X-Amz-Signature").map(String::as_str) != Some("SECRETSIG") {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let bytes = match std::fs::read(format!("/{path}")) {
+        Ok(b) => b,
+        Err(_) => return StatusCode::NOT_FOUND.into_response(),
+    };
+    let total = bytes.len();
+    if let Some(r) = h
+        .get("range")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("bytes="))
+    {
+        let (a, b) = r.split_once('-').unwrap();
+        let a: usize = a.parse().unwrap();
+        let b: usize = b.parse::<usize>().unwrap().min(total - 1);
+        return Response::builder()
+            .status(StatusCode::PARTIAL_CONTENT)
+            .header("content-range", format!("bytes {a}-{b}/{total}"))
+            .body(Body::from(bytes[a..=b].to_vec()))
+            .unwrap();
+    }
+    Response::new(Body::from(bytes))
+}
+
+async fn discovery(State(s): State<Stub>) -> Json<Value> {
+    let base = s.0.lock().unwrap().base.clone();
+    Json(
+        json!({"issuer": format!("{base}{ISSUER_PATH}"), "jwks_uri": format!("{base}{ISSUER_PATH}/jwks"), "token_endpoint": format!("{base}{ISSUER_PATH}/token")}),
+    )
+}
+
+async fn jwks() -> Json<Value> {
+    Json(
+        json!({"keys": [{"kty": "RSA", "kid": "k1", "use": "sig", "alg": "RS256", "n": N.trim(), "e": "AQAB"}]}),
+    )
+}
+
+async fn token_endpoint(State(s): State<Stub>, h: HeaderMap, body: String) -> Response {
+    s.record("POST", "/idp/token", &h);
+    let form: HashMap<String, String> = url::form_urlencoded::parse(body.as_bytes())
+        .into_owned()
+        .collect();
+    let issued = match form.get("grant_type").map(String::as_str) {
+        Some("urn:ietf:params:oauth:grant-type:token-exchange") => {
+            let sub = form.get("subject_token").cloned().unwrap_or_default();
+            let claims: Value = sub
+                .split('.')
+                .nth(1)
+                .and_then(base64_decode)
+                .and_then(|b| serde_json::from_slice(&b).ok())
+                .unwrap_or(json!({}));
+            let issued = format!("exchanged-{}", claims["sub"].as_str().unwrap_or("?"));
+            s.0.lock().unwrap().exchanges.push((sub, issued.clone()));
+            issued
+        }
+        Some("client_credentials") => "service-token".to_string(),
+        _ => return StatusCode::BAD_REQUEST.into_response(),
+    };
+    Json(json!({"access_token": issued, "token_type": "Bearer", "expires_in": 300})).into_response()
+}
+
+fn base64_decode(s: &str) -> Option<Vec<u8>> {
+    const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = Vec::new();
+    let mut buf = 0u32;
+    let mut bits = 0;
+    for c in s.bytes() {
+        let v = A.iter().position(|x| *x == c)? as u32;
+        buf = (buf << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+            buf &= (1 << bits) - 1;
+        }
+    }
+    Some(out)
+}

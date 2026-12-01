@@ -1,0 +1,471 @@
+//! One statement, for one caller, inside one budget.
+//!
+//! [`Lens`] is long-lived and holds no caller state. Every [`Lens::query`] builds a fresh
+//! DataFusion session around a fresh [`CatalogSession`]: table loads, plans, credentials and
+//! results live exactly as long as the request, so nothing restricted for one identity can be
+//! served to another.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use arrow::array::RecordBatch;
+use arrow::datatypes::SchemaRef;
+use async_trait::async_trait;
+use datafusion::catalog::{CatalogProvider, SchemaProvider};
+use datafusion::datasource::TableProvider;
+use datafusion::execution::SessionStateBuilder;
+use datafusion::execution::memory_pool::FairSpillPool;
+use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+use datafusion::physical_plan::{ExecutionPlan, execute_stream};
+use datafusion::prelude::{SQLOptions, SessionConfig, SessionContext};
+use futures::StreamExt;
+
+use crate::catalog::{Catalog, CatalogSession};
+use crate::config::{Budget, Config};
+use crate::error::{BudgetExceeded, Error, Result};
+use crate::identity::{CatalogCredential, Identity};
+use crate::provenance::Provenance;
+use crate::restrict::actions::new_salt;
+use crate::scan::{IcebergTableProvider, ReadContext, table_reads};
+use crate::trace::Correlation;
+
+/// The DataFusion catalog name tables live under: `iceberg.<namespace>.<table>`, or just
+/// `<namespace>.<table>`.
+pub const CATALOG_NAME: &str = "iceberg";
+
+/// Rows, schema and provenance of one statement.
+#[derive(Debug)]
+pub struct QueryOutput {
+    /// Result schema.
+    pub schema: SchemaRef,
+    /// Result rows, at most the row limit.
+    pub batches: Vec<RecordBatch>,
+    /// What was read and under which identity.
+    pub provenance: Provenance,
+}
+
+/// A table visible to the caller.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct TableEntry {
+    /// Namespace levels.
+    pub namespace: Vec<String>,
+    /// Table name.
+    pub name: String,
+    /// Whether the catalog restricts it for this caller; `None` if it could not be loaded.
+    pub restricted: Option<bool>,
+}
+
+/// A catalog connection plus identity and budget. Cheap to share; holds no caller state.
+#[derive(Debug, Clone)]
+pub struct Lens {
+    catalog: Arc<Catalog>,
+    identity: Arc<Identity>,
+    budget: Budget,
+    http: reqwest::Client,
+}
+
+impl Lens {
+    /// Build from configuration.
+    pub fn new(cfg: &Config) -> Result<Self> {
+        let catalog = Arc::new(Catalog::new(
+            cfg.catalog_url()?,
+            cfg.catalog.warehouse.clone(),
+        )?);
+        let identity = Identity::new(cfg)?;
+        let http = reqwest::Client::builder()
+            .user_agent(concat!("berglens/", env!("CARGO_PKG_VERSION")))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|e| Error::Config(format!("HTTP client: {e}")))?;
+        Ok(Self {
+            catalog,
+            identity,
+            budget: cfg.budget.clone(),
+            http,
+        })
+    }
+
+    /// The identity resolver.
+    pub fn identity(&self) -> &Arc<Identity> {
+        &self.identity
+    }
+
+    /// The catalog.
+    pub fn catalog(&self) -> &Arc<Catalog> {
+        &self.catalog
+    }
+
+    /// The budget.
+    pub fn budget(&self) -> &Budget {
+        &self.budget
+    }
+
+    /// Run one read statement.
+    pub async fn query(
+        &self,
+        credential: CatalogCredential,
+        corr: Correlation,
+        sql: &str,
+    ) -> Result<QueryOutput> {
+        let started = Instant::now();
+        let deadline = started + self.budget.timeout;
+        let timeout = self.budget.timeout;
+        match tokio::time::timeout(timeout, self.run(credential, corr, sql, started, deadline))
+            .await
+        {
+            Ok(r) => r.map_err(|e| match e {
+                Error::Budget(BudgetExceeded::Time(_)) => {
+                    Error::Budget(BudgetExceeded::Time(timeout))
+                }
+                other => other,
+            }),
+            Err(_) => Err(Error::Budget(BudgetExceeded::Time(timeout))),
+        }
+    }
+
+    async fn run(
+        &self,
+        credential: CatalogCredential,
+        corr: Correlation,
+        sql: &str,
+        started: Instant,
+        deadline: Instant,
+    ) -> Result<QueryOutput> {
+        let identity = credential.mode.as_str().to_string();
+        let subject = credential.subject.clone();
+        let session = Arc::new(
+            self.catalog
+                .session(credential, corr.clone(), deadline)
+                .await?,
+        );
+        let ctx = self.context(session.clone(), sql).await?;
+        let options = SQLOptions::new()
+            .with_allow_ddl(false)
+            .with_allow_dml(false)
+            .with_allow_statements(false);
+        let df = match ctx.sql_with_options(sql, options).await {
+            Ok(df) => df,
+            Err(e) => return Err(self.explain_error(e.into(), &session).await),
+        };
+        let plan: Arc<dyn ExecutionPlan> = df
+            .create_physical_plan()
+            .await
+            .map_err(|e| self.map_err(e))?;
+        let schema = plan.schema();
+        let mut stream =
+            execute_stream(plan.clone(), ctx.task_ctx()).map_err(|e| self.map_err(e))?;
+        let limit = self.budget.rows;
+        let mut rows = 0u64;
+        let mut truncated = false;
+        let mut batches = Vec::new();
+        while let Some(b) = stream.next().await {
+            let b = b.map_err(|e| self.map_err(e))?;
+            let left = limit - rows;
+            if (b.num_rows() as u64) > left {
+                batches.push(b.slice(0, left as usize));
+                rows = limit;
+                truncated = true;
+                break;
+            }
+            rows += b.num_rows() as u64;
+            batches.push(b);
+        }
+        drop(stream);
+        let provenance = Provenance {
+            request_id: corr.request_id.clone(),
+            trace_id: corr.trace_id().to_string(),
+            identity,
+            subject,
+            tables: table_reads(&plan),
+            rows,
+            truncated,
+            row_limit: limit,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        };
+        Ok(QueryOutput {
+            schema,
+            batches,
+            provenance,
+        })
+    }
+
+    fn map_err(&self, e: datafusion::error::DataFusionError) -> Error {
+        if matches!(
+            e.find_root(),
+            datafusion::error::DataFusionError::ResourcesExhausted(_)
+        ) {
+            return Error::Budget(BudgetExceeded::Memory(self.budget.memory));
+        }
+        let msg = e.to_string();
+        match Error::from(e) {
+            Error::Sql(_) | Error::Engine(_) if is_read_only_refusal(&msg) => {
+                Error::ReadOnly(refused_kind(&msg))
+            }
+            other => other,
+        }
+    }
+
+    /// Turn "table not found" into a suggestion of visible names.
+    async fn explain_error(&self, e: Error, session: &CatalogSession) -> Error {
+        let msg = e.to_string();
+        if is_read_only_refusal(&msg) {
+            return Error::ReadOnly(refused_kind(&msg));
+        }
+        let Some(name) = missing_table(&msg) else {
+            return e;
+        };
+        let mut candidates = Vec::new();
+        if let Ok(nss) = session.list_namespaces().await {
+            for ns in nss.iter().take(50) {
+                if let Ok(ts) = session.list_tables(ns).await {
+                    candidates.extend(
+                        ts.into_iter()
+                            .map(|t| format!("{}.{}", t.namespace.join("."), t.name)),
+                    );
+                }
+            }
+        }
+        let short = name.trim_start_matches(&format!("{CATALOG_NAME}."));
+        let mut scored: Vec<(usize, String)> = candidates
+            .into_iter()
+            .map(|c| (edit_distance(short, &c), c))
+            .collect();
+        scored.sort();
+        let close: Vec<String> = scored
+            .into_iter()
+            .filter(|(d, _)| *d <= short.len().max(3) / 2 + 1)
+            .take(3)
+            .map(|(_, c)| c)
+            .collect();
+        let suggestion = if close.is_empty() {
+            String::new()
+        } else {
+            format!("; did you mean {}?", close.join(", "))
+        };
+        Error::TableNotFound {
+            name: short.to_string(),
+            suggestion,
+        }
+    }
+
+    async fn context(&self, session: Arc<CatalogSession>, sql: &str) -> Result<SessionContext> {
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::new(FairSpillPool::new(self.budget.memory as usize)))
+            .build_arc()
+            .map_err(|e| Error::Engine(e.to_string()))?;
+        let config = SessionConfig::new()
+            .with_information_schema(true)
+            .with_create_default_catalog_and_schema(false)
+            .with_default_catalog_and_schema(CATALOG_NAME, "default");
+        let state = SessionStateBuilder::new()
+            .with_config(config)
+            .with_runtime_env(runtime)
+            .with_default_features()
+            .build();
+        let ctx = SessionContext::new_with_state(state);
+        let read = Arc::new(ReadContext {
+            session: session.clone(),
+            http: self.http.clone(),
+            salt: new_salt(),
+            allow_local_files: crate::config::is_loopback(self.catalog.base()),
+        });
+        let lower = sql.to_ascii_lowercase();
+        let listing =
+            if lower.contains("information_schema") || lower.trim_start().starts_with("show") {
+                Some(list_all(&session).await?)
+            } else {
+                None
+            };
+        ctx.register_catalog(
+            CATALOG_NAME,
+            Arc::new(LensCatalog {
+                read,
+                listing,
+                loaded: Default::default(),
+            }),
+        );
+        Ok(ctx)
+    }
+
+    /// Every table the caller can see, with whether it is restricted.
+    pub async fn tables(
+        &self,
+        credential: CatalogCredential,
+        corr: Correlation,
+        namespace: Option<Vec<String>>,
+    ) -> Result<Vec<TableEntry>> {
+        let deadline = Instant::now() + self.budget.timeout;
+        let session = self.catalog.session(credential, corr, deadline).await?;
+        let nss = match namespace {
+            Some(ns) => vec![ns],
+            None => session.list_namespaces().await?,
+        };
+        let mut ids = Vec::new();
+        for ns in &nss {
+            ids.extend(session.list_tables(ns).await?);
+        }
+        let session = &session;
+        let out = futures::stream::iter(ids)
+            .map(|id| async move {
+                let restricted = match session.load_table(&id.namespace, &id.name).await {
+                    Ok(t) => Some(!t.restrictions.is_empty()),
+                    Err(Error::Restriction { .. }) => Some(true),
+                    Err(_) => None,
+                };
+                TableEntry {
+                    namespace: id.namespace,
+                    name: id.name,
+                    restricted,
+                }
+            })
+            .buffered(8)
+            .collect()
+            .await;
+        Ok(out)
+    }
+}
+
+async fn list_all(s: &CatalogSession) -> Result<HashMap<String, Vec<String>>> {
+    let mut out = HashMap::new();
+    for ns in s.list_namespaces().await? {
+        let tables = s.list_tables(&ns).await?;
+        out.insert(ns.join("."), tables.into_iter().map(|t| t.name).collect());
+    }
+    Ok(out)
+}
+
+fn is_read_only_refusal(msg: &str) -> bool {
+    [
+        "DDL not supported",
+        "DML not supported",
+        "Statement not supported",
+        "Unsupported logical plan: Copy",
+    ]
+    .iter()
+    .any(|p| msg.contains(p))
+}
+
+fn refused_kind(msg: &str) -> String {
+    for (needle, what) in [
+        ("DDL not supported", "DDL"),
+        ("DML not supported", "a data change"),
+        ("Statement not supported", "this statement"),
+    ] {
+        if msg.contains(needle) {
+            return what.into();
+        }
+    }
+    "this statement".into()
+}
+
+fn missing_table(msg: &str) -> Option<String> {
+    let i = msg.find("table '")?;
+    let rest = &msg[i + 7..];
+    let end = rest.find('\'')?;
+    msg[i..]
+        .contains("not found")
+        .then(|| rest[..end].to_string())
+}
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut cur = vec![i + 1; b.len() + 1];
+        for (j, cb) in b.iter().enumerate() {
+            cur[j + 1] = (prev[j] + usize::from(ca != *cb))
+                .min(prev[j + 1] + 1)
+                .min(cur[j] + 1);
+        }
+        prev = cur;
+    }
+    prev[b.len()]
+}
+
+/// Tables loaded in this request, keyed by (namespace, name).
+type Loaded = Arc<Mutex<HashMap<(String, String), Arc<dyn TableProvider>>>>;
+
+/// The catalog as DataFusion sees it for one request.
+#[derive(Debug)]
+struct LensCatalog {
+    read: Arc<ReadContext>,
+    listing: Option<HashMap<String, Vec<String>>>,
+    loaded: Loaded,
+}
+
+impl CatalogProvider for LensCatalog {
+    fn schema_names(&self) -> Vec<String> {
+        let mut v: Vec<String> = self
+            .listing
+            .as_ref()
+            .map(|l| l.keys().cloned().collect())
+            .unwrap_or_default();
+        v.sort();
+        v
+    }
+
+    fn schema(&self, name: &str) -> Option<Arc<dyn SchemaProvider>> {
+        Some(Arc::new(LensSchema {
+            namespace: name.split('.').map(str::to_string).collect(),
+            key: name.to_string(),
+            read: self.read.clone(),
+            tables: self.listing.as_ref().and_then(|l| l.get(name).cloned()),
+            loaded: self.loaded.clone(),
+        }))
+    }
+}
+
+#[derive(Debug)]
+struct LensSchema {
+    namespace: Vec<String>,
+    key: String,
+    read: Arc<ReadContext>,
+    tables: Option<Vec<String>>,
+    loaded: Loaded,
+}
+
+#[async_trait]
+impl SchemaProvider for LensSchema {
+    fn table_names(&self) -> Vec<String> {
+        self.tables.clone().unwrap_or_default()
+    }
+
+    async fn table(&self, name: &str) -> datafusion::error::Result<Option<Arc<dyn TableProvider>>> {
+        let key = (self.key.clone(), name.to_string());
+        if let Some(t) = self.loaded.lock().unwrap().get(&key) {
+            return Ok(Some(t.clone()));
+        }
+        let table = match self.read.session.load_table(&self.namespace, name).await {
+            Ok(t) => t,
+            Err(Error::TableNotFound { .. }) => return Ok(None),
+            Err(e) => return Err(datafusion::error::DataFusionError::External(Box::new(e))),
+        };
+        let provider: Arc<dyn TableProvider> = Arc::new(
+            IcebergTableProvider::try_new(table, self.read.clone())
+                .map_err(|e| datafusion::error::DataFusionError::External(Box::new(e)))?,
+        );
+        self.loaded.lock().unwrap().insert(key, provider.clone());
+        Ok(Some(provider))
+    }
+
+    fn table_exist(&self, name: &str) -> bool {
+        self.tables
+            .as_ref()
+            .is_some_and(|t| t.iter().any(|n| n == name))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn suggestions_by_edit_distance() {
+        assert_eq!(edit_distance("sales.ordrs", "sales.orders"), 1);
+        assert_eq!(
+            missing_table("Error during planning: table 'iceberg.sales.ordrs' not found"),
+            Some("iceberg.sales.ordrs".into())
+        );
+    }
+}
