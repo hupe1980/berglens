@@ -340,6 +340,26 @@ impl Lake {
         }
     }
 
+    /// Set a key of the current snapshot's summary as the catalog serves it (e.g. to claim delete
+    /// files, which iceberg-rust cannot commit).
+    pub fn set_summary(&self, ns: &str, table: &str, key: &str, value: &str) {
+        let mut st = self.stub.0.lock().unwrap();
+        let (md, _) = st.tables.get_mut(&format!("{ns}\u{1f}{table}")).unwrap();
+        let current = md["current-snapshot-id"].clone();
+        for snap in md["snapshots"].as_array_mut().unwrap() {
+            if snap["snapshot-id"] == current {
+                snap["summary"][key] = json!(value);
+            }
+        }
+    }
+
+    /// Edit the table metadata the catalog serves.
+    pub fn edit_metadata(&self, ns: &str, table: &str, f: impl FnOnce(&mut Value)) {
+        let mut st = self.stub.0.lock().unwrap();
+        let (md, _) = st.tables.get_mut(&format!("{ns}\u{1f}{table}")).unwrap();
+        f(md);
+    }
+
     pub fn policy(&self, token: &str, p: Policy) {
         self.stub
             .0
@@ -429,6 +449,7 @@ async fn create_events(catalog: &Arc<dyn Catalog>, ns: &NamespaceIdent) -> [i64;
             NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
             NestedField::optional(2, "kind", Type::Primitive(PrimitiveType::String)).into(),
             NestedField::optional(3, "day", Type::Primitive(PrimitiveType::Date)).into(),
+            NestedField::optional(4, "note", Type::Primitive(PrimitiveType::String)).into(),
         ])
         .build()
         .unwrap();
@@ -442,7 +463,14 @@ async fn create_events(catalog: &Arc<dyn Catalog>, ns: &NamespaceIdent) -> [i64;
         fid(Field::new("id", DataType::Int64, false), 1),
         fid(Field::new("kind", DataType::Utf8, true), 2),
         fid(Field::new("day", DataType::Date32, true), 3),
+        fid(Field::new("note", DataType::Utf8, true), 4),
     ]));
+    // `note` has nulls in every file: 2, 2 and 2.
+    let notes = [
+        [None, Some("x"), None],
+        [Some("y"), None, None],
+        [None, None, Some("z")],
+    ];
     let mut ids = [0; 3];
     for (i, kinds) in [["a", "b", "a"], ["b", "c", "b"], ["c", "a", "c"]]
         .iter()
@@ -458,6 +486,7 @@ async fn create_events(catalog: &Arc<dyn Catalog>, ns: &NamespaceIdent) -> [i64;
                 Arc::new(Date32Array::from_iter_values(
                     (0..3).map(|d| 20454 + i as i32 * 10 + d),
                 )),
+                Arc::new(StringArray::from(notes[i].to_vec())),
             ],
         )
         .unwrap();

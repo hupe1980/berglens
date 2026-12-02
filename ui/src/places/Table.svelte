@@ -41,10 +41,11 @@
     }
   }
 
-  // SQL over one ref: "namespace"."table@ref".
+  // SQL over one ref: "namespace"."table@ref", each part a quoted identifier.
+  const ident = (s: string) => `"${s.replaceAll('"', '""')}"`;
   const refQuery = (ref: string) => {
     const dot = name.lastIndexOf(".");
-    return `select * from ${name.slice(0, dot)}."${name.slice(dot + 1)}@${ref}" limit 100`;
+    return `select * from ${ident(name.slice(0, dot))}.${ident(`${name.slice(dot + 1)}@${ref}`)} limit 100`;
   };
   const failures = (rs: Report[]) => rs.flatMap((r) => r.results).filter((x) => x.blocking && (x.status === "failed" || x.status === "error")).length;
   const others = $derived((facts?.refs ?? []).filter((r) => r.name !== "main"));

@@ -30,7 +30,7 @@ Files named `*.odcs.yaml` under `quality.contracts` are loaded. The table is the
 
 | Rule | How it is checked |
 |---|---|
-| `required: true` on a property | no NULLs |
+| `required: true` on a property | no NULLs (from file statistics when exact) |
 | `unique: true` on a property | no duplicates |
 | `nullValues`, `missingValues` | count (or `unit: percent`) of NULL / listed missing values |
 | `invalidValues` | values outside `validValues`, or not matching `pattern` |
@@ -47,6 +47,9 @@ Comparisons: `mustBe`, `mustNotBe`, `mustBeGreaterThan`, `mustBeGreaterOrEqualTo
 
 Every rule reads the same snapshot: the one the report names. Row counts come from that
 snapshot's metadata only when they are exact: no delete files and no restrictions on the caller.
+NULL counts (`nullValues`, `required`) come from the null counts Iceberg writers record for each
+file, under the same conditions, when the table is planned by berglens and every file has a count
+for the column. A contract of required key columns then reads no data file at all.
 Every result says whether it came from `metadata` or a `scan`.
 
 ## Freshness, update frequency and retention
@@ -63,13 +66,16 @@ slaProperties:
 
 | Property | Measures | Source |
 |---|---|---|
-| `latency` (`freshness`, `ly`) | now − the newest `element`; without an element, now − the snapshot's commit | scan / metadata |
-| `frequency` (`fy`) | now − the snapshot's commit | metadata |
+| `latency` (`freshness`, `ly`) | now − the newest `element`; without an element, now − the last commit that added data | scan / metadata |
+| `frequency` (`fy`) | now − the last commit that added data | metadata |
 | `retention` (`re`) | now − the oldest `element` (an element is required) | scan |
 
 Units: `s`, `min`, `h`, `d`, `w`, `mo` (30 days), `y` (365 days), and their spelled-out forms.
 `element` is `object.column`, or just the column in a one-object contract; it may be a date or a
-timestamp. The age is reported in the SLA's unit (`3.2 d`). An unknown unit, a missing value or an
+timestamp. "A commit that added data" is an `append` or `overwrite` in the snapshot's history, so
+compactions and deletes do not make a stale table look fresh. The age is reported in the SLA's unit
+(`3.2 d`). If the element is masked for you, or NULL in every row, its age cannot be measured, and
+the result is an error. An unknown unit, a missing value or an
 element berglens cannot resolve is an error. Other SLA properties, such as availability, are not
 about the data, so berglens does not check them.
 
@@ -120,6 +126,8 @@ curl "$LENS/v1/quality/verdict?table=sales.events&ref=audit"
 
 `ref` is a branch, tag or snapshot id (`POST /v1/quality/check` takes `{"table", "ref"}`). The
 ref is resolved once, and every rule reads that snapshot, even if the branch moves during the run.
+A `type: sql` rule must name its table as `{object}` to be checked on a ref. A query that names the
+table directly would read `main`, so on a ref it is an error.
 The report names the ref and the snapshot. An unknown ref is an error, never a fallback to `main`.
 On the [table page](@/docs/ui.md), each branch and tag has its own **Check**.
 

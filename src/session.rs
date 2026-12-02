@@ -66,6 +66,24 @@ pub struct Lens {
 }
 
 impl Lens {
+    /// Storage access for reading a table's own metadata files (manifests). Never ambient
+    /// credentials for a locked-down table; local files only with a loopback catalog.
+    pub(crate) fn file_io(&self, t: &crate::catalog::LoadedTable) -> iceberg::io::FileIO {
+        crate::storage::file_io(
+            &t.properties,
+            &t.storage_credentials,
+            t.locked_down(),
+            crate::config::is_loopback(self.catalog.base()),
+            Default::default(),
+            self.http.clone(),
+        )
+    }
+
+    /// The request time limit.
+    pub(crate) fn timeout(&self) -> std::time::Duration {
+        self.budget.timeout
+    }
+
     /// Build from configuration.
     pub fn new(cfg: &Config) -> Result<Self> {
         let catalog = Arc::new(Catalog::new(
@@ -490,7 +508,16 @@ impl SchemaProvider for LensSchema {
         }
         let ext = |e: Error| datafusion::error::DataFusionError::External(Box::new(e));
         // `orders@audit` reads a branch, tag or snapshot id — unless a table has that literal name.
-        let (table, at) = match self.read.session.load_table(&self.namespace, name).await {
+        // `t@snapshot-id=<id>` is always a snapshot: no table of that literal name is looked up.
+        let literal = if name.contains("@snapshot-id=") {
+            Err(Error::TableNotFound {
+                name: name.into(),
+                suggestion: String::new(),
+            })
+        } else {
+            self.read.session.load_table(&self.namespace, name).await
+        };
+        let (table, at) = match literal {
             Ok(t) => (t, None),
             Err(Error::TableNotFound { .. }) => {
                 let Some((base, at)) = name

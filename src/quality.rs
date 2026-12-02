@@ -16,7 +16,7 @@ use serde_json::Value;
 
 use iceberg::spec::SnapshotRef;
 
-use crate::catalog::LoadedTable;
+use crate::catalog::{LoadedTable, Planning};
 use crate::error::{Error, Result};
 use crate::identity::CatalogCredential;
 use crate::semantic::expr::{quoted, string_literal};
@@ -598,7 +598,13 @@ fn literal(v: &Value) -> Option<String> {
     }
 }
 
-fn compile(rule: &Rule, table: &str, column: Option<&str>, object: &SchemaObject) -> Plan {
+fn compile(
+    rule: &Rule,
+    table: &str,
+    column: Option<&str>,
+    object: &SchemaObject,
+    on_ref: bool,
+) -> Plan {
     let col = column.map(|c| quoted(c).to_string());
     let kind = rule.kind.as_deref().unwrap_or(if rule.metric.is_some() {
         "library"
@@ -635,6 +641,14 @@ fn compile(rule: &Rule, table: &str, column: Option<&str>, object: &SchemaObject
             let Some(q) = &rule.query else {
                 return Plan::Invalid("sql rule without query".into());
             };
+            // On a ref, a query that names the table itself would read main and report it as the
+            // ref: only the placeholder reaches the checked snapshot.
+            if on_ref && !q.contains("{object}") && !q.contains("{table}") {
+                return Plan::Invalid(
+                    "on a ref, a sql rule must name its table as {object} so it reads that snapshot"
+                        .into(),
+                );
+            }
             let mut sql = q.replace("{object}", table).replace("{table}", table);
             if let Some(c) = &col {
                 sql = sql.replace("{property}", c).replace("{column}", c);
@@ -735,10 +749,60 @@ fn compile(rule: &Rule, table: &str, column: Option<&str>, object: &SchemaObject
     }
 }
 
-/// `"iceberg"."ns"."table"`, or `"…"."table@<id>"` pinned to a snapshot.
+/// Null counts of one snapshot from its manifests: per field id, the sum over live data files and
+/// how many files recorded one.
+#[derive(Debug, Default)]
+struct NullStats {
+    files: usize,
+    rows: u64,
+    nulls: HashMap<i32, (u64, usize)>,
+}
+
+impl NullStats {
+    /// `nulls` or `nulls / rows · 100` for a field — only when every file counted it.
+    fn measure(&self, field: i32, percent: bool) -> Option<f64> {
+        let &(n, files) =
+            self.nulls
+                .get(&field)
+                .or(if self.files == 0 { Some(&(0, 0)) } else { None })?;
+        if files != self.files {
+            return None;
+        }
+        Some(if !percent {
+            n as f64
+        } else if self.rows == 0 {
+            0.0
+        } else {
+            n as f64 * 100.0 / self.rows as f64
+        })
+    }
+}
+
+/// When data last arrived: the newest `append` or `overwrite` in the snapshot's ancestry, so a
+/// compaction or a delete does not make a stale table look fresh. Milliseconds since the epoch.
+fn last_data_commit(t: &LoadedTable, s: &SnapshotRef) -> std::result::Result<i64, String> {
+    use iceberg::spec::Operation;
+    let mut cur = s.clone();
+    loop {
+        if matches!(
+            cur.summary().operation,
+            Operation::Append | Operation::Overwrite
+        ) {
+            return Ok(cur.timestamp_ms());
+        }
+        cur = cur
+            .parent_snapshot_id()
+            .and_then(|p| t.metadata.snapshot_by_id(p))
+            .cloned()
+            .ok_or("no commit that added data is left in the table's history")?;
+    }
+}
+
+/// `"iceberg"."ns"."table"`, or `"…"."table@snapshot-id=<id>"` pinned to a snapshot (never a ref
+/// or a table that happens to be named like one).
 fn pinned(ns: &[String], tbl: &str, snapshot: Option<i64>) -> String {
     let name = match snapshot {
-        Some(id) => format!("{tbl}@{id}"),
+        Some(id) => format!("{tbl}@snapshot-id={id}"),
         None => tbl.to_string(),
     };
     format!(
@@ -922,6 +986,8 @@ impl Lens {
                 ));
             }
         }
+        // Manifest null counts, read at most once per report.
+        let mut nulls: Option<Option<NullStats>> = None;
         for (rule, column, prop) in rules {
             let metric = rule
                 .metric
@@ -954,8 +1020,36 @@ impl Lens {
                 continue;
             }
             let percent = rule.unit.as_deref() == Some("percent");
+            // nullValues on a top-level primitive column: from manifest statistics when exact.
+            if library
+                && metric == "nullValues"
+                && let (Some(col), Ok((t, Some(snap)))) = (&column, &loaded)
+                && let Some(field) = snap.schema(&t.metadata).ok().and_then(|sc| {
+                    sc.field_by_name(col)
+                        .filter(|f| f.field_type.is_primitive())
+                        .map(|f| f.id)
+                })
+            {
+                if nulls.is_none() {
+                    nulls = Some(self.null_stats(t, snap).await);
+                }
+                if let Some(v) = nulls
+                    .as_ref()
+                    .and_then(|n| n.as_ref()?.measure(field, percent))
+                {
+                    res.source = "metadata";
+                    res.actual = Some(v);
+                    res.status = if ok(v) {
+                        Status::Passed
+                    } else {
+                        Status::Failed
+                    };
+                    results.push(res);
+                    continue;
+                }
+            }
             let measured: std::result::Result<f64, String> =
-                match compile(&rule, &table_ref, column.as_deref(), o) {
+                match compile(&rule, &table_ref, column.as_deref(), o, reference.is_some()) {
                     Plan::Skip(m) => {
                         res.status = Status::Skipped;
                         res.blocking = false;
@@ -1136,25 +1230,38 @@ impl Lens {
             (Timeliness::Retention, None) => Err(
                 "retention needs an element: the date or timestamp column whose oldest value is measured".into(),
             ),
-            (Timeliness::Frequency, _) | (Timeliness::Latency, None) => snap
-                .as_ref()
-                .map(|s| Some(now - s.timestamp_ms() as f64 / 1000.0))
-                .ok_or_else(|| "the table has no snapshot yet".into()),
+            (Timeliness::Frequency, _) | (Timeliness::Latency, None) => match (loaded, snap) {
+                (Ok((t, _)), Some(s)) => last_data_commit(t, s).map(|ms| Some(now - ms as f64 / 1000.0)),
+                _ => Err("the table has no snapshot yet".into()),
+            },
             (_, Some(col)) => {
                 res.source = "scan";
+                let masked = loaded.as_ref().ok().and_then(|(t, _)| {
+                    t.restrictions.summary().masks.into_iter().find(|(c, _)| *c == col)
+                });
+                if let Some((_, action)) = masked {
+                    res.message = Some(format!(
+                        "{col} is masked for you ({action}): its age cannot be measured"
+                    ));
+                    return res;
+                }
                 let agg = if kind == Timeliness::Latency { "MAX" } else { "MIN" };
+                let c = quoted(&col);
                 let sql = format!(
-                    "SELECT CAST(to_unixtime({agg}({})) AS DOUBLE) FROM {table_ref}",
-                    quoted(&col)
+                    "SELECT COUNT(*), COUNT({c}), CAST(to_unixtime({agg}({c})) AS DOUBLE) FROM {table_ref}"
                 );
                 self.query(cred.clone(), corr.clone(), &sql)
                     .await
                     .map_err(|e| e.to_string())
-                    .and_then(|out| opt_number(&out, 0))
-                    .and_then(|v| match v {
-                        Some(t) => Ok(Some(now - t)),
-                        None if kind == Timeliness::Retention => Ok(None),
-                        None => Err(format!("{col} has no values: no age to measure")),
+                    .and_then(|out| {
+                        let rows = first_number(&out, 0)?;
+                        let values = first_number(&out, 1)?;
+                        match opt_number(&out, 2)? {
+                            Some(t) if values > 0.0 => Ok(Some(now - t)),
+                            _ if rows == 0.0 && kind == Timeliness::Retention => Ok(None),
+                            _ if rows == 0.0 => Err("the table has no rows: no age to measure".into()),
+                            _ => Err(format!("{col} is NULL in every row: no age to measure")),
+                        }
                     })
             }
         };
@@ -1174,6 +1281,53 @@ impl Lens {
             Err(m) => res.message = Some(m),
         }
         res
+    }
+
+    /// Null counts from the snapshot's manifests, when they are exact for this caller: no
+    /// restrictions, client planning (berglens may read the table's metadata files), no delete
+    /// files. Any failure — unreadable or encrypted manifests, the time limit — means `None`, and
+    /// the rule scans instead.
+    async fn null_stats(&self, t: &LoadedTable, s: &SnapshotRef) -> Option<NullStats> {
+        let deletes = s.summary().additional_properties.get("total-delete-files");
+        if !t.restrictions.is_empty()
+            || t.planning != Planning::Client
+            || deletes.is_some_and(|v| v != "0")
+        {
+            return None;
+        }
+        use iceberg::spec::{DataContentType, Manifest, ManifestContentType, ManifestList};
+        let io = self.file_io(t);
+        let read = async {
+            let bytes = io.new_input(s.manifest_list()).ok()?.read().await.ok()?;
+            let list =
+                ManifestList::parse_with_version(&bytes, t.metadata.format_version()).ok()?;
+            let mut st = NullStats::default();
+            for mf in list.entries() {
+                if mf.content != ManifestContentType::Data {
+                    continue;
+                }
+                let bytes = io.new_input(&mf.manifest_path).ok()?.read().await.ok()?;
+                let m = Manifest::parse_avro(&bytes).ok()?;
+                for e in m.entries() {
+                    if !e.is_alive() || e.content_type() != DataContentType::Data {
+                        continue;
+                    }
+                    let f = e.data_file();
+                    st.files += 1;
+                    st.rows += f.record_count();
+                    for (id, n) in f.null_value_counts() {
+                        let c = st.nulls.entry(*id).or_default();
+                        c.0 += n;
+                        c.1 += 1;
+                    }
+                }
+            }
+            Some(st)
+        };
+        tokio::time::timeout(self.timeout(), read)
+            .await
+            .ok()
+            .flatten()
     }
 
     /// The row-count change from the snapshot's parent, or `None` for a first snapshot. Counts
@@ -1243,6 +1397,24 @@ mod tests {
         let (t, f) = Rule::default().expectation(false);
         assert!(t == "> 0" && f(5.0));
         assert!(!blocking(Some("Warning")) && blocking(Some("error")) && blocking(None));
+    }
+
+    #[test]
+    fn manifest_null_counts_only_when_every_file_has_one() {
+        let st = NullStats {
+            files: 2,
+            rows: 8,
+            nulls: HashMap::from([(1, (2, 2)), (2, (1, 1))]),
+        };
+        assert_eq!(st.measure(1, false), Some(2.0));
+        assert_eq!(st.measure(1, true), Some(25.0));
+        assert_eq!(st.measure(2, false), None, "one file without a count: scan");
+        assert_eq!(st.measure(3, false), None, "no counts at all: scan");
+        assert_eq!(
+            NullStats::default().measure(1, true),
+            Some(0.0),
+            "no files, no rows"
+        );
     }
 
     #[test]

@@ -101,7 +101,8 @@ fn flip(op: Operator) -> Option<Operator> {
 fn column<'a>(e: &Expr, schema: &'a Schema) -> Option<(String, &'a DataType)> {
     let Expr::Column(c) = e else { return None };
     let f = schema.field_with_name(&c.name).ok()?;
-    Some((c.name.clone(), f.data_type()))
+    // Iceberg predicates bind to primitive fields only.
+    (!f.data_type().is_nested()).then(|| (c.name.clone(), f.data_type()))
 }
 
 fn literal(e: &Expr) -> Option<&ScalarValue> {
@@ -144,6 +145,8 @@ fn datum(v: &ScalarValue, ty: &DataType) -> Option<Datum> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+
     use arrow::datatypes::Field;
     use datafusion::prelude::{col, lit};
 
@@ -153,6 +156,16 @@ mod tests {
             Field::new("n", DataType::Int32, true),
             Field::new("kind", DataType::Utf8, true),
             Field::new("amount", DataType::Float64, true),
+            Field::new(
+                "tags",
+                DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))),
+                true,
+            ),
+            Field::new(
+                "s",
+                DataType::Struct(vec![Field::new("x", DataType::Int32, true)].into()),
+                true,
+            ),
         ])
     }
 
@@ -183,6 +196,8 @@ mod tests {
             col("id").eq(col("n")),                               // column vs column
             col("kind").eq(lit("a")).and(col("id").eq(col("n"))), // one side not convertible
             col("missing").eq(lit(1i64)),
+            col("tags").is_not_null(), // nested: no Iceberg accessor
+            col("s").is_null(),
         ] {
             assert!(to_predicate(&e, &s).is_none(), "{e}");
         }

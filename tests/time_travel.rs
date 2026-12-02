@@ -344,3 +344,126 @@ async fn write_audit_publish_verdict() {
     assert_eq!(r["reports"][0]["ref"], "v1", "{r}");
     assert_eq!(r["reports"][0]["publishable"], true, "{r}");
 }
+
+/// `IS [NOT] NULL` on a nested column is evaluated above the scan, never sent to Iceberg.
+#[tokio::test]
+async fn nested_columns_are_not_pruned_on() {
+    let lake = Lake::new().await;
+    let out = run(
+        &lake,
+        None,
+        "select count(*) from sales.orders where customer is not null and id > 0",
+    )
+    .await
+    .unwrap();
+    assert_eq!(count(&out), 10);
+}
+
+/// A column Iceberg's reader may fill in for files that do not store it (an identity partition
+/// source, a v3 initial default) is never pruned on.
+#[tokio::test]
+async fn columns_filled_in_by_the_reader_are_not_pruned_on() {
+    let lake = Lake::new().await;
+    lake.edit_metadata("sales", "events", |md| {
+        md["partition-specs"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"spec-id": 1, "fields": [{"source-id": 2, "field-id": 1000, "name": "kind", "transform": "identity"}]}));
+    });
+    let plan = run(
+        &lake,
+        None,
+        "explain select * from sales.events where kind = 'b'",
+    )
+    .await
+    .unwrap();
+    assert!(!rows(&plan).contains("pruned"), "{}", rows(&plan));
+    let out = run(&lake, None, "select * from sales.events where kind = 'b'")
+        .await
+        .unwrap();
+    assert_eq!(out.provenance.rows, 3);
+    let plan = run(
+        &lake,
+        None,
+        "explain select * from sales.events where id > 4",
+    )
+    .await
+    .unwrap();
+    assert!(rows(&plan).contains("pruned"), "other columns still prune");
+}
+
+/// A ref named like a snapshot id cannot redirect a pinned check: every rule reads the snapshot
+/// the report names.
+#[tokio::test]
+async fn a_ref_named_like_a_snapshot_id_cannot_redirect_a_check() {
+    let lake = Lake::new().await;
+    let mut main = 0;
+    lake.edit_metadata("sales", "events", |md| {
+        main = md["current-snapshot-id"].as_i64().unwrap();
+        let v1 = md["refs"]["v1"]["snapshot-id"].clone();
+        md["refs"][main.to_string()] = json!({"snapshot-id": v1, "type": "tag"});
+    });
+    let c = wap_config(&lake);
+    let lens = Lens::new(&c).unwrap();
+    let corr = Correlation::new(None, None);
+    let cred = lens.identity().for_cli(&corr).await.unwrap();
+    let contracts = Contracts::load(&c.quality.contracts).unwrap();
+    let r = lens
+        .check(&contracts, None, None, None, cred, corr)
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(r.snapshot_id, Some(main));
+    let max = r
+        .results
+        .iter()
+        .find(|x| x.rule == "events.max_id")
+        .unwrap();
+    assert_eq!(max.actual, Some(6.0), "main's rows, not the tag's");
+    // Users may name the snapshot explicitly, too.
+    let out = run(
+        &lake,
+        None,
+        &format!(r#"select max(id) from sales."events@snapshot-id={main}""#),
+    )
+    .await
+    .unwrap();
+    assert_eq!(count(&out), 6);
+}
+
+/// On a ref, a SQL rule that names its table directly would read main: it is an error.
+#[tokio::test]
+async fn sql_rules_must_use_the_placeholder_on_a_ref() {
+    let lake = Lake::new().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("c.odcs.yaml");
+    std::fs::write(
+        &path,
+        r#"
+apiVersion: v3.2.0
+kind: DataContract
+id: direct
+servers:
+  - {server: lake, type: iceberg, namespace: sales}
+schema:
+  - name: events
+    quality:
+      - {id: direct, type: sql, query: "SELECT MAX(id) FROM sales.events", mustBeLessOrEqualTo: 6}
+"#,
+    )
+    .unwrap();
+    let mut c = lake.config(None);
+    c.quality.contracts = vec![path];
+    let lens = Lens::new(&c).unwrap();
+    let contracts = Contracts::load(&c.quality.contracts).unwrap();
+    for (at, status) in [(None, Status::Passed), (Some("audit"), Status::Error)] {
+        let corr = Correlation::new(None, None);
+        let cred = lens.identity().for_cli(&corr).await.unwrap();
+        let r = lens
+            .check(&contracts, None, None, at, cred, corr)
+            .await
+            .unwrap()
+            .remove(0);
+        assert_eq!(r.results[0].status, status, "{at:?}: {:?}", r.results[0]);
+    }
+}

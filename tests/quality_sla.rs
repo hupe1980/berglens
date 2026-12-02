@@ -257,3 +257,50 @@ async fn scheduler_rechecks_freshness_every_interval() {
     let n = std::fs::read_to_string(&jsonl).unwrap().lines().count();
     assert!(n >= 3, "one run per tick, not one per snapshot: {n}");
 }
+
+/// Freshness counts commits that added data, not compactions.
+#[tokio::test]
+async fn maintenance_commits_are_not_fresh_data() {
+    let lake = Lake::new().await;
+    lake.edit_metadata("sales", "events", |md| {
+        let v1 = md["refs"]["v1"]["snapshot-id"].clone();
+        for s in md["snapshots"].as_array_mut().unwrap() {
+            if s["snapshot-id"] == v1 {
+                s["summary"]["operation"] = json!("replace");
+            }
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let c = config(&lake, &dir, CONTRACT);
+    let r = check(&c, None, Some("v1")).await;
+    let commit = by_rule(&r[0])["fresh.commit"];
+    assert_eq!(commit.status, Status::Error, "{commit:?}");
+    assert!(commit.message.as_ref().unwrap().contains("added data"));
+    // main's own commit is an append: fresh.
+    assert_eq!(
+        by_rule(&check(&c, None, None).await[0])["fresh.commit"].status,
+        Status::Passed
+    );
+}
+
+/// A masked column's age is not measured from masked values.
+#[tokio::test]
+async fn masked_columns_have_no_age() {
+    let lake = Lake::new().await;
+    lake.policy(
+        "analyst",
+        Policy {
+            restrictions: Some(json!({"required-column-projections": [{"field-id": 3, "action": "replace-with-null"}]})),
+            only_table: Some("events".into()),
+            ..Default::default()
+        },
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let c = config(&lake, &dir, CONTRACT);
+    let r = check(&c, Some("analyst"), None).await;
+    let r = by_rule(&r[0]);
+    for id in ["fresh.data", "kept", "kept.strict"] {
+        assert_eq!(r[id].status, Status::Error, "{id}: {:?}", r[id]);
+        assert!(r[id].message.as_ref().unwrap().contains("masked"), "{id}");
+    }
+}

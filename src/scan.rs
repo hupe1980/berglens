@@ -90,8 +90,40 @@ pub struct IcebergTableProvider {
     table: Arc<LoadedTable>,
     ctx: Arc<ReadContext>,
     schema: SchemaRef,
+    /// The columns a filter may be pruned on (see [`prunable_columns`]).
+    prune_schema: SchemaRef,
     snapshot_id: Option<i64>,
     reference: Option<String>,
+}
+
+/// The columns whose absence from a data file really means NULL: Iceberg's reader fills in
+/// identity-partition values and v3 `initial-default`s for columns a file does not store, but
+/// its row filter would treat them as NULL and drop rows SQL keeps. Nested columns have no
+/// predicate accessor. Only the remaining top-level primitive columns are pruned on.
+fn prunable_columns(
+    md: &iceberg::spec::TableMetadata,
+    schema: &iceberg::spec::Schema,
+    arrow: &arrow::datatypes::Schema,
+) -> SchemaRef {
+    let identity: std::collections::HashSet<i32> = md
+        .partition_specs_iter()
+        .flat_map(|s| s.fields().iter())
+        .filter(|f| f.transform == iceberg::spec::Transform::Identity)
+        .map(|f| f.source_id)
+        .collect();
+    let keep: Vec<arrow::datatypes::FieldRef> = arrow
+        .fields()
+        .iter()
+        .filter(|f| {
+            schema.field_by_name(f.name()).is_some_and(|nf| {
+                nf.field_type.is_primitive()
+                    && nf.initial_default.is_none()
+                    && !identity.contains(&nf.id)
+            })
+        })
+        .cloned()
+        .collect();
+    Arc::new(arrow::datatypes::Schema::new(keep))
 }
 
 impl IcebergTableProvider {
@@ -100,11 +132,24 @@ impl IcebergTableProvider {
     /// The schema is the snapshot's own. Restrictions are applied whatever the snapshot; a
     /// restricted table is refused when the snapshot's schema is not the current one, because the
     /// catalog wrote its restrictions against the current column names.
+    ///
+    /// `snapshot-id=<id>` names a snapshot and nothing else; a bare `<id>` is a ref of that name
+    /// first, then a snapshot id.
     pub fn at(table: LoadedTable, ctx: Arc<ReadContext>, at: &str) -> Result<Self, Error> {
         let md = &table.metadata;
-        let (snap, reference) = match md.snapshot_for_ref(at) {
+        let explicit = at.strip_prefix("snapshot-id=");
+        let by_ref = match explicit {
+            Some(_) => None,
+            None => md.snapshot_for_ref(at),
+        };
+        let (snap, reference) = match by_ref {
             Some(s) => (s, Some(at.to_string())),
-            None => match at.parse::<i64>().ok().and_then(|id| md.snapshot_by_id(id)) {
+            None => match explicit
+                .unwrap_or(at)
+                .parse::<i64>()
+                .ok()
+                .and_then(|id| md.snapshot_by_id(id))
+            {
                 Some(s) => (s, None),
                 None => {
                     // TableMetadata keeps its refs private; the error path can afford JSON.
@@ -143,6 +188,7 @@ impl IcebergTableProvider {
         Ok(Self {
             snapshot_id: Some(snap.snapshot_id()),
             reference,
+            prune_schema: prunable_columns(md, &schema, &arrow),
             table: Arc::new(table),
             ctx,
             schema: Arc::new(arrow),
@@ -159,6 +205,11 @@ impl IcebergTableProvider {
         let schema = iceberg::arrow::schema_to_arrow_schema(table.metadata.current_schema())
             .map_err(|e| Error::Upstream(format!("schema of {}: {e}", table.display_name())))?;
         Ok(Self {
+            prune_schema: prunable_columns(
+                &table.metadata,
+                table.metadata.current_schema(),
+                &schema,
+            ),
             snapshot_id: table.metadata.current_snapshot().map(|s| s.snapshot_id()),
             reference: None,
             table: Arc::new(table),
@@ -189,7 +240,7 @@ impl TableProvider for IcebergTableProvider {
         Ok(filters
             .iter()
             .map(|f| {
-                if prunable && pushdown::to_predicate(f, &self.schema).is_some() {
+                if prunable && pushdown::to_predicate(f, &self.prune_schema).is_some() {
                     TableProviderFilterPushDown::Inexact
                 } else {
                     TableProviderFilterPushDown::Unsupported
@@ -260,7 +311,7 @@ impl TableProvider for IcebergTableProvider {
         let prune = if self.prunable() {
             filters
                 .iter()
-                .filter_map(|f| pushdown::to_predicate(f, &self.schema))
+                .filter_map(|f| pushdown::to_predicate(f, &self.prune_schema))
                 .reduce(|a, b| a.and(b))
         } else {
             None

@@ -16,10 +16,11 @@ since `@` is not part of a plain identifier:
 ```sql
 select count(*) from sales."orders@audit";              -- a branch (write-audit-publish)
 select * from sales."orders@v2026-11" where id < 100;    -- a tag
-select * from sales."orders@6512379044412345678";        -- a snapshot id
+select * from sales."orders@6512379044412345678";        -- a ref of that name, else a snapshot id
+select * from sales."orders@snapshot-id=6512379044412345678";  -- a snapshot id, always
 ```
 
-A table whose name really contains `@` still wins. An unknown ref fails and lists the table's refs.
+A table whose name really contains `@` still wins, except with `snapshot-id=`. An unknown ref fails and lists the table's refs.
 The snapshot is read with its own schema. **Your restrictions apply to every snapshot**; on a
 restricted table, a snapshot with an older schema is refused, because the catalog's restrictions
 name the current columns. Provenance names the ref.
@@ -27,10 +28,11 @@ name the current columns. Provenance names the ref.
 ## Pruning
 
 On a table with no restrictions for you, berglens turns your filters into an Iceberg predicate, so
-planning skips files and row groups that cannot match: a column compared with a literal of exactly
+planning skips files and row groups that cannot match: a top-level column compared with a literal of exactly
 its type (integers, strings, booleans, dates, timestamps), `IN`, `IS [NOT] NULL`, `LIKE 'prefix%'`,
 combined with `AND`, `OR`, `NOT`. Each filter still runs on every row read, so pruning only skips
-data the filter would drop anyway. `EXPLAIN` shows `pruned` on such a scan, and `files` in the
+data the filter would drop anyway. Columns that a file may not store are never pruned on, because
+the reader fills them in: identity-partition sources and columns with an initial default. `EXPLAIN` shows `pruned` on such a scan, and `files` in the
 provenance shows the saving.
 
 A restricted table is never pruned: your filter must not run before the catalog's row filter
