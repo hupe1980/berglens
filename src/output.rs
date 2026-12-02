@@ -241,6 +241,59 @@ pub fn verified_line(v: &crate::semantic::Verified) -> String {
     s
 }
 
+/// Write the data products: one block each, its ports and their tables.
+pub fn write_products(
+    out: &mut dyn Write,
+    products: &crate::products::Products,
+    contracts: &crate::quality::Contracts,
+    format: Format,
+) -> Result<()> {
+    let io = |e: std::io::Error| Error::Engine(format!("writing output: {e}"));
+    if format == Format::Json {
+        for p in products.all() {
+            let v = serde_json::json!({"product": p, "owners": p.owners(), "output_ports": p.resolve(contracts)});
+            writeln!(out, "{v}").map_err(io)?;
+        }
+        return Ok(());
+    }
+    if products.is_empty() {
+        writeln!(
+            out,
+            "(no data products: point quality.products or BERGLENS_PRODUCTS at ODPS files)"
+        )
+        .map_err(io)?;
+    }
+    for p in products.all() {
+        let mut head = format!("📦 {} ({})", p.name.as_deref().unwrap_or(&p.id), p.id);
+        for x in [&p.status, &p.domain].into_iter().flatten() {
+            head.push_str(&format!(" · {x}"));
+        }
+        let owners = p.owners();
+        if !owners.is_empty() {
+            head.push_str(&format!(" · owner {}", owners.join(", ")));
+        }
+        writeln!(out, "{head}").map_err(io)?;
+        if let Some(purpose) = p.description.as_ref().and_then(|d| d.purpose.as_ref()) {
+            writeln!(out, "   {purpose}").map_err(io)?;
+        }
+        for r in p.resolve(contracts) {
+            let contract = match (&r.port.contract_id, r.contract_loaded) {
+                (Some(id), true) => id.clone(),
+                (Some(id), false) => format!("{id} (contract not loaded)"),
+                (None, _) => "no contract".into(),
+            };
+            let tables = if r.tables.is_empty() {
+                String::new()
+            } else {
+                format!(" → {}", r.tables.join(", "))
+            };
+            writeln!(out, "   ↳ {} · {contract}{tables}", r.port.name).map_err(io)?;
+        }
+        writeln!(out).map_err(io)?;
+    }
+    Ok(())
+}
+
 /// Write the table listing.
 pub fn write_tables(out: &mut dyn Write, tables: &[TableEntry], format: Format) -> Result<()> {
     let io = |e: std::io::Error| Error::Engine(format!("writing output: {e}"));

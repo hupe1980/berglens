@@ -1,7 +1,8 @@
 //! The MCP endpoint: governed metrics for agents.
 //!
 //! Each configured server ([`crate::config::McpServer`]) offers some of the read-only tools —
-//! `list_metrics`, `search`, `explain`, `query_metric` (group `metrics`), `check_table` (`check`) and
+//! `list_metrics`, `search`, `explain`, `query_metric`, `list_products`, `describe_product` (group
+//! `metrics`), `check_table` (`check`) and
 //! `query_sql` (`sql`) — bound to its models and table patterns, and lists only the tools and tables
 //! the caller's credential can reach. The endpoint is stateless: an axum layer in front of it
 //! authenticates every HTTP request and places the caller in the request extensions, which rmcp
@@ -66,28 +67,11 @@ impl McpService {
         }
     }
 
-    /// Of `tables` (`ns.table`), those the caller's credential loads — eight at a time.
+    /// Of `tables` (`ns.table`), those the caller's credential loads.
     async fn loadable(&self, c: &McpCaller, tables: Vec<String>) -> Vec<String> {
-        let mut out = Vec::new();
-        for chunk in tables.chunks(8) {
-            let loads = futures::future::join_all(chunk.iter().map(|t| {
-                let (ns, name) = t.rsplit_once('.').unwrap_or(("", t));
-                let ns: Vec<String> = ns.split('.').map(str::to_string).collect();
-                let lens = &self.state.lens;
-                let (cred, corr) = (c.credential.clone(), c.correlation.clone());
-                let name = name.to_string();
-                async move { lens.load_table(cred, corr, &ns, &name).await.is_ok() }
-            }))
-            .await;
-            out.extend(
-                chunk
-                    .iter()
-                    .zip(loads)
-                    .filter(|(_, ok)| *ok)
-                    .map(|(t, _)| t.clone()),
-            );
-        }
-        out
+        self.state
+            .loadable(&c.credential, &c.correlation, tables)
+            .await
     }
 
     /// Whether the caller can load at least one dataset of the server's models.
@@ -164,7 +148,7 @@ fn table_schema() -> Value {
 
 /// The tools a caller sees: metric tools when a model is reachable, `check_table` over exactly the
 /// tables they may check, `query_sql` when theirs.
-fn tools(metrics: bool, checkable: &[String], sql: bool) -> Vec<Tool> {
+fn tools(metrics: bool, products: bool, checkable: &[String], sql: bool) -> Vec<Tool> {
     let ro = ToolAnnotations::from_raw(None, Some(true), Some(false), Some(true), Some(false));
     let mut v = Vec::new();
     if metrics {
@@ -197,6 +181,24 @@ fn tools(metrics: bool, checkable: &[String], sql: bool) -> Vec<Tool> {
         )
         .with_raw_output_schema(obj(table_schema()))
         .with_annotations(ro.clone()),
+        ]);
+    }
+    if products {
+        v.extend([
+            Tool::new(
+                "list_products",
+                "List the data products: what each offers, who owns it, how to get help, and the tables behind its output ports (only tables you can read). Start here when the question is about a domain rather than a metric.",
+                obj(json!({"type": "object", "properties": {}, "additionalProperties": false})),
+            )
+            .with_raw_output_schema(obj(json!({"type": "object", "properties": {"products": {"type": "array"}}, "required": ["products"]})))
+            .with_annotations(ro.clone()),
+            Tool::new(
+                "describe_product",
+                "Everything about one data product: purpose, limitations, usage, team and owners, support channels, input ports, and output ports with their contracts and tables. Use check_table on its tables to see whether they can be trusted right now.",
+                obj(json!({"type": "object", "properties": {"id": {"type": "string", "description": "product id from list_products"}}, "required": ["id"], "additionalProperties": false})),
+            )
+            .with_raw_output_schema(obj(json!({"type": "object", "properties": {"id": {"type": "string"}, "output_ports": {"type": "array"}}, "required": ["id"]})))
+            .with_annotations(ro.clone()),
         ]);
     }
     if !checkable.is_empty() {
@@ -307,6 +309,7 @@ impl McpService {
         };
         let group = match name {
             "check_table" => ToolGroup::Check,
+            "list_products" | "describe_product" => ToolGroup::Metrics,
             "query_sql" => ToolGroup::Sql,
             _ => ToolGroup::Metrics,
         };
@@ -368,6 +371,34 @@ impl McpService {
                     Err(e) => from_error(e),
                 },
             },
+            "list_products" => success(json!({
+                "products": s.products_json(&c.credential, &c.correlation, None).await,
+            })),
+            "describe_product" => {
+                let Some(id) = args.get("id").and_then(Value::as_str) else {
+                    return failure("invalid-arguments", "describe_product needs an id".into());
+                };
+                match s
+                    .products_json(&c.credential, &c.correlation, Some(id))
+                    .await
+                    .pop()
+                {
+                    Some(p) => success(p),
+                    None => {
+                        let ids: Vec<String> = s
+                            .products
+                            .get()
+                            .all()
+                            .iter()
+                            .map(|p| p.id.clone())
+                            .collect();
+                        failure(
+                            "not-found",
+                            format!("no data product {id}; products: {}", ids.join(", ")),
+                        )
+                    }
+                }
+            }
             "query_sql" => {
                 if !c.sql {
                     return failure(
@@ -487,8 +518,9 @@ impl ServerHandler for McpService {
         } else {
             vec![]
         };
+        let products = self.server.has(ToolGroup::Metrics) && !self.state.products.get().is_empty();
         Ok(ListToolsResult::with_all_items(tools(
-            metrics, &checkable, c.sql,
+            metrics, products, &checkable, c.sql,
         )))
     }
 

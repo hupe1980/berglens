@@ -15,7 +15,9 @@ weight = 3
 - Arrow Flight SQL; Grafana through the HTTP API.
 - ODCS data-contract checks, freshness/frequency/retention SLAs, row-count change from the parent
   snapshot, verdict API, write-audit-publish checks on branches, scheduler, OpenLineage events.
-- The web UI: Ask, Tables, a table's page, Health.
+- ODPS 1.1 data products: owners, ports, tables, checks; MCP `list_products` and `describe_product`.
+- MCP servers defined in config, each tool bound to models or tables; live reload of definitions.
+- The web UI: Ask, Tables, a table's page, Products, Health.
 
 ## Not by design
 

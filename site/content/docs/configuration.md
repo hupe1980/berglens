@@ -52,6 +52,7 @@ listen = "127.0.0.1:32010"                    # unset: off
 
 [quality]
 contracts = ["contracts/"]                    # *.odcs.yaml
+products = ["products/"]                      # *.odps.yaml (ODPS data products)
 interval = "15m"                              # serve, service identity: changed tables and freshness SLAs
 
 [lineage]
@@ -66,7 +67,7 @@ namespace = "berglens"
 | `BERGLENS_TOKEN` | catalog token (`direct`), static service token, or the token to exchange (CLI) |
 | `BERGLENS_IDENTITY` | identity mode |
 | `BERGLENS_CLIENT_SECRET` | client secret for `exchange` / `service` |
-| `BERGLENS_MODELS`, `BERGLENS_CONTRACTS` | path lists (`:`-separated) |
+| `BERGLENS_MODELS`, `BERGLENS_CONTRACTS`, `BERGLENS_PRODUCTS` | path lists (`:`-separated) |
 | `BERGLENS_LINEAGE_TOKEN` | bearer token for the lineage receiver |
 | `BERGLENS_LOG` | log filter, e.g. `info` |
 
@@ -80,6 +81,7 @@ Exit codes: `0` ok · `1` query or catalog error, or blocking checks failed · `
 | `POST /v1/query` `{"sql"}` | `{columns, rows, provenance}` |
 | `GET /v1/tables`, `GET /v1/tables/{namespace}/{table}` | visible tables; one table's facts |
 | `GET /v1/metrics`, `POST /v1/metrics/query`, `POST /v1/metrics/explain` | metrics |
+| `GET /v1/products`, `GET /v1/products/{id}` | data products, with only the tables you can read |
 | `POST /v1/quality/check` `{contract?, table?, ref?}`, `GET /v1/quality/verdict?table=&ref=` | data contracts; `ref` checks a branch, tag or snapshot |
 | `/mcp`, `/.well-known/oauth-protected-resource` | MCP |
 | `/ui/` | the UI |

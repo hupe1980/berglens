@@ -63,6 +63,7 @@
         <span class="chip">{facts.format_version.toLowerCase()}</span>
         <span class="chip">{facts.planning} planning</span>
         {#if facts.owner}<span class="chip"><Symbol name="person" size={12} />{facts.owner}</span>{/if}
+        {#each facts.products ?? [] as p}<a class="chip product" href={`#/products?id=${encodeURIComponent(p.id)}`}><Symbol name="catalog" size={12} />{p.name}</a>{/each}
       </p>
     {/if}
   </header>
@@ -252,6 +253,10 @@
     background: var(--fill);
     color: var(--text-2);
     font-size: 12px;
+  }
+  a.product {
+    color: var(--accent-ink);
+    text-decoration: none;
   }
   .grid {
     display: grid;

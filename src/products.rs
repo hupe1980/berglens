@@ -1,0 +1,303 @@
+//! Data products (ODPS 1.1): what a team offers, who owns it, and the tables behind its output
+//! ports.
+//!
+//! A product names ODCS contracts by `contractId` on its ports; a contract's schema objects are
+//! the tables. berglens shows the product text to everyone and table names only to callers whose
+//! credential can load the table.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{Error, Result};
+use crate::quality::Contracts;
+
+/// An ODPS data product: the parts berglens shows. Unknown keys are ignored.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Product {
+    /// `v1.1.0`, `v1.0.0`, …
+    #[serde(default)]
+    pub api_version: Option<String>,
+    /// `DataProduct`.
+    pub kind: String,
+    /// Unique id.
+    pub id: String,
+    /// Display name.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Version.
+    #[serde(default)]
+    pub version: Option<String>,
+    /// `proposed`, `draft`, `active`, `deprecated`, `retired`, …
+    #[serde(default)]
+    pub status: Option<String>,
+    /// Business domain.
+    #[serde(default)]
+    pub domain: Option<String>,
+    /// `sourceAligned`, `aggregate`, `consumerAligned`, …
+    #[serde(default, rename = "type")]
+    pub kind_of: Option<String>,
+    /// Purpose, limitations, usage.
+    #[serde(default)]
+    pub description: Option<Description>,
+    /// Tags.
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// The team.
+    #[serde(default)]
+    pub team: Option<Team>,
+    /// Where to get help.
+    #[serde(default)]
+    pub support: Vec<Support>,
+    /// What the product consumes.
+    #[serde(default)]
+    pub input_ports: Vec<Port>,
+    /// What the product offers.
+    #[serde(default)]
+    pub output_ports: Vec<Port>,
+}
+
+/// `description`.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct Description {
+    /// Why it exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purpose: Option<String>,
+    /// What it is not good for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limitations: Option<String>,
+    /// How to use it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<String>,
+}
+
+/// `team`.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct Team {
+    /// Team name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Members.
+    #[serde(default)]
+    pub members: Vec<Member>,
+}
+
+/// A team member.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct Member {
+    /// Required by ODPS.
+    pub username: String,
+    /// Display name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// `owner`, `data steward`, …
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+}
+
+/// A support channel.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct Support {
+    /// Channel name.
+    pub channel: String,
+    /// Where it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// `email`, `slack`, `teams`, `ticket`, …
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
+}
+
+/// An input or output port.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Port {
+    /// Port name.
+    pub name: String,
+    /// Description (output ports).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// `tables`, …
+    #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// Version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// The ODCS contract it offers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contract_id: Option<String>,
+}
+
+impl Product {
+    /// Team members with role `owner`, else the team's name.
+    pub fn owners(&self) -> Vec<String> {
+        let Some(team) = &self.team else {
+            return vec![];
+        };
+        let owners: Vec<String> = team
+            .members
+            .iter()
+            .filter(|m| {
+                m.role
+                    .as_deref()
+                    .is_some_and(|r| r.eq_ignore_ascii_case("owner"))
+            })
+            .map(|m| m.name.clone().unwrap_or_else(|| m.username.clone()))
+            .collect();
+        if owners.is_empty() {
+            team.name.iter().cloned().collect()
+        } else {
+            owners
+        }
+    }
+
+    /// Each output port with its contract (when loaded) and the contract's tables (`ns.table`).
+    pub fn resolve(&self, contracts: &Contracts) -> Vec<ResolvedPort> {
+        self.output_ports
+            .iter()
+            .map(|p| {
+                let contract = p
+                    .contract_id
+                    .as_deref()
+                    .and_then(|id| contracts.all().iter().find(|c| c.id.as_deref() == Some(id)));
+                let tables = match (contract, p.contract_id.as_deref()) {
+                    (Some(_), Some(id)) => {
+                        let mut t: Vec<String> = contracts
+                            .targets(Some(id), None)
+                            .into_iter()
+                            .map(|(_, _, ns, tbl)| format!("{}.{tbl}", ns.join(".")))
+                            .collect();
+                        t.dedup();
+                        t
+                    }
+                    _ => vec![],
+                };
+                ResolvedPort {
+                    port: p.clone(),
+                    contract_loaded: contract.is_some(),
+                    contract_version: contract.and_then(|c| c.version.clone()),
+                    tables,
+                }
+            })
+            .collect()
+    }
+
+    /// Every table behind its output ports.
+    pub fn tables(&self, contracts: &Contracts) -> Vec<String> {
+        let mut t: Vec<String> = self
+            .resolve(contracts)
+            .into_iter()
+            .flat_map(|p| p.tables)
+            .collect();
+        t.sort();
+        t.dedup();
+        t
+    }
+}
+
+/// An output port, resolved against the loaded contracts.
+#[derive(Debug, Clone, Serialize)]
+pub struct ResolvedPort {
+    /// The port as written.
+    #[serde(flatten)]
+    pub port: Port,
+    /// Whether its contract is loaded.
+    pub contract_loaded: bool,
+    /// The loaded contract's version.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub contract_version: Option<String>,
+    /// Its tables (callers see only those they can load).
+    pub tables: Vec<String>,
+}
+
+/// Loaded products.
+#[derive(Debug, Clone, Default)]
+pub struct Products {
+    products: Vec<Product>,
+}
+
+impl Products {
+    /// Load ODPS files: each file path as given, and `*.odps.{yaml,yml}` under directories.
+    pub fn load(paths: &[PathBuf]) -> Result<Self> {
+        let mut files = Vec::new();
+        for p in paths {
+            collect(p, &mut files)?;
+        }
+        files.sort();
+        let mut products = Vec::new();
+        let mut ids = HashSet::new();
+        for f in files {
+            let text = std::fs::read_to_string(&f)
+                .map_err(|e| Error::Config(format!("{}: {e}", f.display())))?;
+            let p: Product = serde_saphyr::from_str(&text)
+                .map_err(|e| Error::Config(format!("{}: {e}", f.display())))?;
+            if p.kind != "DataProduct" {
+                return Err(Error::Config(format!(
+                    "{}: kind is {:?}, not DataProduct",
+                    f.display(),
+                    p.kind
+                )));
+            }
+            if !ids.insert(p.id.clone()) {
+                return Err(Error::Config(format!(
+                    "{}: product {} is defined twice",
+                    f.display(),
+                    p.id
+                )));
+            }
+            products.push(p);
+        }
+        Ok(Self { products })
+    }
+
+    /// All products.
+    pub fn all(&self) -> &[Product] {
+        &self.products
+    }
+
+    /// One product by id.
+    pub fn get(&self, id: &str) -> Option<&Product> {
+        self.products.iter().find(|p| p.id == id)
+    }
+
+    /// Products whose output ports offer `table` (`ns.table`).
+    pub fn offering<'a>(&'a self, table: &str, contracts: &Contracts) -> Vec<&'a Product> {
+        self.products
+            .iter()
+            .filter(|p| p.tables(contracts).iter().any(|t| t == table))
+            .collect()
+    }
+
+    /// Whether none are loaded.
+    pub fn is_empty(&self) -> bool {
+        self.products.is_empty()
+    }
+}
+
+fn collect(p: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+    let meta = std::fs::metadata(p)
+        .map_err(|e| Error::Config(format!("product path {}: {e}", p.display())))?;
+    if meta.is_dir() {
+        for e in std::fs::read_dir(p)
+            .map_err(|e| Error::Config(format!("{}: {e}", p.display())))?
+            .flatten()
+        {
+            let path = e.path();
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if path.is_dir() {
+                collect(&path, out)?;
+            } else if name.ends_with(".odps.yaml") || name.ends_with(".odps.yml") {
+                out.push(path);
+            }
+        }
+    } else {
+        out.push(p.to_path_buf());
+    }
+    Ok(())
+}

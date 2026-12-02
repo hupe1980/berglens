@@ -62,7 +62,7 @@ pages = ["sql", "metrics", "mcp", "flight-grafana"]
 
 [[extra.nav]]
 title = "Govern"
-pages = ["restrictions", "identity", "quality"]
+pages = ["restrictions", "identity", "quality", "products"]
 
 [[extra.nav]]
 title = "Run it"

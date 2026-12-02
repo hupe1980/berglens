@@ -1,20 +1,22 @@
 <script lang="ts">
   // The shell: a glass sidebar with the places, a toolbar saying who you are, and the place itself.
-  // Routes live in the hash (#/ask?q=…, #/tables, #/health, #/table/<namespace.table>) so a question is a link.
+  // Routes live in the hash (#/ask?q=…, #/tables, #/products?id=…, #/health, #/table/<namespace.table>) so a question is a link.
   import Symbol from "./components/Symbol.svelte";
   import Ask from "./places/Ask.svelte";
   import Tables from "./places/Tables.svelte";
   import Table from "./places/Table.svelte";
   import Health from "./places/Health.svelte";
+  import Products from "./places/Products.svelte";
   import { whenUnauthorized } from "./lib/api";
   import { credential, forget, remember } from "./lib/session";
 
-  type Route = { place: "ask"; q: string } | { place: "tables" } | { place: "health" } | { place: "table"; name: string };
+  type Route = { place: "ask"; q: string } | { place: "tables" } | { place: "health" } | { place: "products"; focus: string } | { place: "table"; name: string };
 
   function parseHash(h: string): Route {
     if (h.startsWith("#/table/")) return { place: "table", name: decodeURIComponent(h.slice(8)) };
     if (h.startsWith("#/tables")) return { place: "tables" };
     if (h.startsWith("#/health")) return { place: "health" };
+    if (h.startsWith("#/products")) return { place: "products", focus: new URLSearchParams(h.split("?")[1] ?? "").get("id") ?? "" };
     const q = new URLSearchParams(h.split("?")[1] ?? "").get("q") ?? "";
     return { place: "ask", q };
   }
@@ -62,6 +64,7 @@
   const places = [
     { id: "ask", label: "Ask", icon: "ask", href: "#/ask" },
     { id: "tables", label: "Tables", icon: "table", href: "#/tables" },
+    { id: "products", label: "Products", icon: "catalog", href: "#/products" },
     { id: "health", label: "Health", icon: "shield-check", href: "#/health" },
   ] as const;
   const current = $derived(route.place === "table" ? "tables" : route.place);
@@ -84,7 +87,7 @@
 
   <div class="main">
     <header class="toolbar glass">
-      <h2 class="where">{route.place === "table" ? route.name : route.place === "tables" ? "Tables" : route.place === "health" ? "Health" : "Ask"}</h2>
+      <h2 class="where">{route.place === "table" ? route.name : route.place === "tables" ? "Tables" : route.place === "health" ? "Health" : route.place === "products" ? "Products" : "Ask"}</h2>
       <button class="btn plain" onclick={() => (sheet = !sheet)} aria-expanded={sheet} aria-controls="token-sheet">
         <Symbol name={signedIn ? "person" : "key"} size={15} />{signedIn ? "Signed in" : "Token"}
       </button>
@@ -111,6 +114,8 @@
           <Tables />
         {:else if route.place === "health"}
           <Health />
+        {:else if route.place === "products"}
+          <Products focus={route.focus} />
         {:else}
           <Table name={route.name} />
         {/if}

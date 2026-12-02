@@ -51,9 +51,11 @@ pub struct AppState {
     pub models: Arc<Live<Models>>,
     /// Loaded data contracts (reloaded on change).
     pub contracts: Arc<Live<crate::quality::Contracts>>,
+    /// Loaded data products (reloaded on change).
+    pub products: Arc<Live<crate::products::Products>>,
     /// The MCP servers.
     pub mcp_servers: Arc<Vec<Arc<crate::config::McpServer>>>,
-    sources: Arc<(Vec<std::path::PathBuf>, Vec<std::path::PathBuf>)>,
+    sources: Arc<[Vec<std::path::PathBuf>; 3]>,
     /// Lineage sinks.
     pub sinks: Arc<crate::lineage::Sinks>,
     mcp: McpSettings,
@@ -86,8 +88,15 @@ impl AppState {
             contracts: Arc::new(Live::new(crate::quality::Contracts::load(
                 &cfg.quality.contracts,
             )?)),
+            products: Arc::new(Live::new(crate::products::Products::load(
+                &cfg.quality.products,
+            )?)),
             mcp_servers: Arc::new(servers.into_iter().map(Arc::new).collect()),
-            sources: Arc::new((cfg.metrics.models.clone(), cfg.quality.contracts.clone())),
+            sources: Arc::new([
+                cfg.metrics.models.clone(),
+                cfg.quality.contracts.clone(),
+                cfg.quality.products.clone(),
+            ]),
             sinks: Arc::new(crate::lineage::Sinks::new(&cfg.lineage)?),
             mcp: cfg.mcp.clone(),
             server: cfg.server.clone(),
@@ -119,6 +128,95 @@ impl AppState {
         }
     }
 
+    /// Of `tables` (`ns.table`), those `credential` can load — eight at a time. Used wherever a
+    /// listing would otherwise name a table the caller's catalog hides from them.
+    pub async fn loadable(
+        &self,
+        credential: &CatalogCredential,
+        corr: &Correlation,
+        tables: Vec<String>,
+    ) -> Vec<String> {
+        let mut out = Vec::new();
+        for chunk in tables.chunks(8) {
+            let loads = futures::future::join_all(chunk.iter().map(|t| {
+                let (ns, name) = t.rsplit_once('.').unwrap_or(("", t));
+                let ns: Vec<String> = ns.split('.').map(str::to_string).collect();
+                let (cred, corr) = (credential.clone(), corr.clone());
+                let name = name.to_string();
+                async move { self.lens.load_table(cred, corr, &ns, &name).await.is_ok() }
+            }))
+            .await;
+            out.extend(
+                chunk
+                    .iter()
+                    .zip(loads)
+                    .filter(|(_, ok)| *ok)
+                    .map(|(t, _)| t.clone()),
+            );
+        }
+        out
+    }
+
+    /// A product as shown: its text, owners and output ports, with only `visible` tables.
+    pub fn product_json(
+        &self,
+        p: &crate::products::Product,
+        visible: &std::collections::HashSet<String>,
+    ) -> serde_json::Value {
+        let contracts = self.contracts.get();
+        let ports: Vec<serde_json::Value> = p
+            .resolve(&contracts)
+            .into_iter()
+            .map(|mut r| {
+                r.tables.retain(|t| visible.contains(t));
+                serde_json::json!(r)
+            })
+            .collect();
+        serde_json::json!({
+            "id": p.id,
+            "name": p.name.clone().unwrap_or_else(|| p.id.clone()),
+            "version": p.version,
+            "status": p.status,
+            "domain": p.domain,
+            "type": p.kind_of,
+            "description": p.description,
+            "tags": p.tags,
+            "owners": p.owners(),
+            "team": p.team,
+            "support": p.support,
+            "input_ports": p.input_ports,
+            "output_ports": ports,
+        })
+    }
+
+    /// Products as `product_json`, tables filtered by what `credential` can load.
+    pub async fn products_json(
+        &self,
+        credential: &CatalogCredential,
+        corr: &Correlation,
+        only: Option<&str>,
+    ) -> Vec<serde_json::Value> {
+        let products = self.products.get();
+        let contracts = self.contracts.get();
+        let chosen: Vec<&crate::products::Product> = products
+            .all()
+            .iter()
+            .filter(|p| only.is_none_or(|id| p.id == id))
+            .collect();
+        let mut tables: Vec<String> = chosen.iter().flat_map(|p| p.tables(&contracts)).collect();
+        tables.sort();
+        tables.dedup();
+        let visible: std::collections::HashSet<String> = self
+            .loadable(credential, corr, tables)
+            .await
+            .into_iter()
+            .collect();
+        chosen
+            .iter()
+            .map(|p| self.product_json(p, &visible))
+            .collect()
+    }
+
     /// Wait for a query slot, within the time budget.
     pub async fn slot(
         &self,
@@ -135,8 +233,8 @@ impl AppState {
     }
 }
 
-/// Reload models and contracts when their files change, polling every `every`. Both load or
-/// neither is swapped: a broken edit keeps the previous definitions and is logged.
+/// Reload models, contracts and products when their files change, polling every `every`. All load
+/// or none is swapped: a broken edit keeps the previous definitions and is logged.
 pub async fn watch_definitions(s: AppState, every: std::time::Duration) {
     let stamp = |paths: &[std::path::PathBuf]| -> Vec<(std::path::PathBuf, Option<std::time::SystemTime>, u64)> {
         let mut out = Vec::new();
@@ -151,12 +249,12 @@ pub async fn watch_definitions(s: AppState, every: std::time::Duration) {
         out.sort();
         out
     };
-    let (models, contracts) = (&s.sources.0, &s.sources.1);
-    let mut last = (stamp(models), stamp(contracts));
+    let [models, contracts, products] = &*s.sources;
+    let mut last = (stamp(models), stamp(contracts), stamp(products));
     let mut tick = tokio::time::interval(every);
     loop {
         tick.tick().await;
-        let now = (stamp(models), stamp(contracts));
+        let now = (stamp(models), stamp(contracts), stamp(products));
         if now == last {
             continue;
         }
@@ -164,14 +262,16 @@ pub async fn watch_definitions(s: AppState, every: std::time::Duration) {
         match (
             Models::load(models),
             crate::quality::Contracts::load(contracts),
+            crate::products::Products::load(products),
         ) {
-            (Ok(m), Ok(c)) => {
+            (Ok(m), Ok(c), Ok(p)) => {
                 s.models.set(m);
                 s.contracts.set(c);
+                s.products.set(p);
                 tracing::info!("definitions reloaded");
-                eprintln!("   reloaded models and contracts");
+                eprintln!("   reloaded models, contracts and products");
             }
-            (Err(e), _) | (_, Err(e)) => {
+            (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
                 tracing::warn!("definitions not reloaded: {e}");
                 eprintln!("   not reloaded, keeping the previous definitions: {e}");
             }
@@ -204,7 +304,9 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/metrics/query", post(metrics_query))
         .route("/v1/metrics/explain", post(metrics_explain))
         .route("/v1/quality/check", post(quality_check))
-        .route("/v1/quality/verdict", get(quality_verdict));
+        .route("/v1/quality/verdict", get(quality_verdict))
+        .route("/v1/products", get(products_list))
+        .route("/v1/products/{id}", get(product_one));
     if state.mcp_enabled() {
         use rmcp::transport::streamable_http_server::session::never::NeverSessionManager;
         use rmcp::transport::streamable_http_server::{
@@ -364,6 +466,40 @@ async fn mcp_auth(
     next.run(req).await
 }
 
+/// Every data product, with the tables behind its ports that the caller can load.
+async fn products_list(State(s): State<AppState>, headers: HeaderMap) -> Response {
+    let (corr, cred) = match s.caller(&headers).await {
+        Ok(v) => v,
+        Err(p) => return p.into_response(),
+    };
+    let products = s.products_json(&cred, &corr, None).await;
+    with_correlation(
+        Json(serde_json::json!({ "products": products })).into_response(),
+        &corr,
+    )
+}
+
+/// One data product.
+async fn product_one(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Response {
+    let (corr, cred) = match s.caller(&headers).await {
+        Ok(v) => v,
+        Err(p) => return p.into_response(),
+    };
+    match s.products_json(&cred, &corr, Some(&id)).await.pop() {
+        Some(p) => with_correlation(Json(p).into_response(), &corr),
+        None => {
+            let mut r =
+                Problem::new(Error::Config(format!("no data product {id}")), &corr).into_response();
+            *r.status_mut() = StatusCode::NOT_FOUND;
+            r
+        }
+    }
+}
+
 /// Everything the table page shows, loaded under the caller's identity.
 async fn table_facts(
     State(s): State<AppState>,
@@ -449,6 +585,13 @@ async fn table_facts(
         })
         .collect();
     let lineage = recent_lineage(&s, &full, 10);
+    let products: Vec<serde_json::Value> = s
+        .products
+        .get()
+        .offering(&full, &s.contracts.get())
+        .into_iter()
+        .map(|p| serde_json::json!({"id": p.id, "name": p.name.clone().unwrap_or_else(|| p.id.clone())}))
+        .collect();
     let body = serde_json::json!({
         "table": full,
         "namespace": t.namespace,
@@ -470,6 +613,7 @@ async fn table_facts(
         "contracts": contracts,
         "metrics": metrics,
         "lineage": lineage,
+        "products": products,
         "erasures": {"tracked": false},
     });
     with_correlation(Json(body).into_response(), &corr)

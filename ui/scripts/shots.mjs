@@ -49,6 +49,7 @@ const shots = [
   { name: "tables", hash: "#/tables", ready: "a[href^='#/table/']" },
   { name: "table", hash: "#/table/sales.orders", ready: "[aria-labelledby=t-schema]", click: "button.btn:not(.plain)", after: ".verdict" },
   { name: "health", hash: "#/health", ready: ".rows" },
+  { name: "products", hash: "#/products", ready: ".product", click: ".product .check", after: ".tables .state" },
   { name: "table-refs", hash: "#/table/sales.events", ready: "[aria-labelledby=t-refs]", click: "button[aria-label='Run contract checks on audit']", after: ".verdict" },
 ];
 

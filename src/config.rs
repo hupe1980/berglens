@@ -39,6 +39,8 @@ pub struct Config {
 pub struct QualitySettings {
     /// ODCS files, or directories scanned for `*.odcs.{yaml,yml}`.
     pub contracts: Vec<PathBuf>,
+    /// ODPS data products, or directories scanned for `*.odps.{yaml,yml}`.
+    pub products: Vec<PathBuf>,
     /// Re-check, at this interval, tables whose snapshot changed and tables with a freshness SLA
     /// (service identity only).
     #[serde(default, with = "opt_duration")]
@@ -421,6 +423,9 @@ impl Config {
         }
         if let Some(v) = env("BERGLENS_CONTRACTS") {
             cfg.quality.contracts = std::env::split_paths(&v).collect();
+        }
+        if let Some(v) = env("BERGLENS_PRODUCTS") {
+            cfg.quality.products = std::env::split_paths(&v).collect();
         }
         if let Some(v) = env("BERGLENS_MODELS") {
             cfg.metrics.models = std::env::split_paths(&v).collect();

@@ -90,6 +90,12 @@ enum Command {
         #[arg(long, value_enum, default_value_t = Format::Table)]
         format: Format,
     },
+    /// List the data products (ODPS): owners, purpose and the tables behind their output ports.
+    Products {
+        /// Output format (table or json).
+        #[arg(long, value_enum, default_value_t = Format::Table)]
+        format: Format,
+    },
     /// List the tables you can see; 🔒 marks restricted ones.
     Tables {
         /// Only this namespace (levels separated by dots).
@@ -263,6 +269,11 @@ async fn run(cli: Cli) -> Result<(), Error> {
             } else {
                 Ok(())
             }
+        }
+        Command::Products { format } => {
+            let products = berglens::products::Products::load(&cfg.quality.products)?;
+            let contracts = berglens::quality::Contracts::load(&cfg.quality.contracts)?;
+            output::write_products(&mut std::io::stdout().lock(), &products, &contracts, format)
         }
         Command::Tables { namespace, format } => {
             let lens = Lens::new(&cfg)?;

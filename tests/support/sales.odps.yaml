@@ -1,0 +1,26 @@
+apiVersion: v1.1.0
+kind: DataProduct
+id: sales
+name: Sales
+version: v1.0.0
+status: active
+domain: commerce
+type: sourceAligned
+description:
+  purpose: Orders and order events as the shop records them, checked against their contracts.
+  limitations: EU orders only before 2026-03.
+  usage: Join events to orders on id.
+tags: [sales, orders]
+team:
+  name: Sales data
+  members:
+    - {username: ann, name: Ann, role: owner}
+    - {username: bob, role: data steward}
+support:
+  - {channel: "#sales-data", url: "https://chat.example/sales-data", tool: slack}
+inputPorts:
+  - {name: shop-feed, version: 1.0.0, contractId: shop-feed-contract}
+outputPorts:
+  - {name: orders, description: One row per order, type: tables, version: 1.2.0, contractId: orders-contract}
+  - {name: events, description: Order events, staged on branch audit, type: tables, version: 1.0.0, contractId: events-contract}
+  - {name: archive, type: tables, contractId: archive-contract}

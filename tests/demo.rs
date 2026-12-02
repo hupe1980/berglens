@@ -35,6 +35,8 @@ async fn demo_server() {
         )
         .into(),
     ];
+    c.quality.products =
+        vec![concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/sales.odps.yaml").into()];
     c.lineage.jsonl = Some(dir.path().join("lineage.jsonl"));
     let state = AppState::new(&c).unwrap();
     // One recorded run so the table page has lineage to show.

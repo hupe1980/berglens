@@ -170,7 +170,36 @@ export interface TableFacts {
   contracts: { id: string; version?: string; object: string; rules: number }[];
   metrics: string[];
   lineage: { time: string; type: string; job: string; run: string; version?: string; passed: number; failed: number }[];
+  /** Data products that offer this table. */
+  products?: { id: string; name: string }[];
   erasures: { tracked: boolean };
 }
 
 export const isRestricted = (r: Restrictions) => r.row_filter || r.masks.length > 0;
+
+/** An ODPS data product as berglens shows it: tables only where you can read them. */
+export interface Product {
+  id: string;
+  name: string;
+  version?: string;
+  status?: string;
+  domain?: string;
+  type?: string;
+  description?: { purpose?: string; limitations?: string; usage?: string };
+  tags: string[];
+  owners: string[];
+  team?: { name?: string; members: { username: string; name?: string; role?: string }[] };
+  support: { channel: string; url?: string; tool?: string }[];
+  input_ports: { name: string; version?: string; contractId?: string }[];
+  output_ports: ProductPort[];
+}
+export interface ProductPort {
+  name: string;
+  description?: string;
+  type?: string;
+  version?: string;
+  contractId?: string;
+  contract_loaded: boolean;
+  contract_version?: string;
+  tables: string[];
+}

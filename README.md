@@ -41,6 +41,9 @@ what it read. It never writes your tables.
   OpenLineage event.
 - ⏳ **Branches, tags, time travel.** `select … from sales."orders@audit"` reads any ref or snapshot
   under the same restrictions. On unrestricted tables, filters prune files before they are read.
+- 📦 **Data products.** ODPS products with their owner, purpose, support channels, and the tables
+  behind each output port, checked against their contracts. For people in the UI, for agents over
+  MCP.
 - 🛰️ **Arrow Flight SQL** for ADBC, pandas, Polars and BI tools. One binary, any REST catalog.
 
 [![An analyst's answer: only EU rows, emails masked, cards showing the last four digits](https://raw.githubusercontent.com/hupe1980/berglens/main/site/static/screenshots/ask-restricted.webp)](https://raw.githubusercontent.com/hupe1980/berglens/main/site/static/screenshots/ask-restricted.webp)
@@ -57,7 +60,7 @@ export BERGLENS_TOKEN=…                                      # your token for 
 
 berglens tables                                              # 🔒 marks restricted tables
 berglens query "select region, count(*) from sales.orders group by region"
-berglens serve && open http://127.0.0.1:7070/ui/            # the UI: Ask, Tables, Health
+berglens serve && open http://127.0.0.1:7070/ui/            # the UI: Ask, Tables, Products, Health
 ```
 
 ```text
@@ -99,6 +102,7 @@ For an agent, run `berglens serve --identity exchange` and point the MCP client 
 | [MCP](https://hupe1980.github.io/berglens/docs/mcp/) | tools, scopes, connecting an agent |
 | [SQL and provenance](https://hupe1980.github.io/berglens/docs/sql/) | branches, tags, time travel, pruning, budgets |
 | [Data contracts](https://hupe1980.github.io/berglens/docs/quality/) | rules, verdict API, write-audit-publish, OpenLineage |
+| [Data products](https://hupe1980.github.io/berglens/docs/products/) | ODPS products, owners, ports and their tables |
 | [Flight SQL and Grafana](https://hupe1980.github.io/berglens/docs/flight-grafana/) | ADBC, pandas, dashboards |
 | [Configuration](https://hupe1980.github.io/berglens/docs/configuration/) | every setting, the HTTP API, exit codes |
 | [Security model](https://hupe1980.github.io/berglens/docs/security/) | what is guaranteed, and how |
