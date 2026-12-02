@@ -209,7 +209,8 @@ fn tools(metrics: bool, products: bool, checkable: &[String], sql: bool) -> Vec<
                 "Can this table be trusted right now? Runs its data contract — rules, freshness, volume change — and returns publishable plus every result with actual and expected values. Call it before relying on a table; pass ref (a branch, tag or snapshot id) to judge a staged write before it is published.",
                 obj(json!({"type": "object", "properties": {
                     "table": {"type": "string", "enum": checkable, "description": "namespace.table"},
-                    "ref": {"type": "string", "description": "branch, tag or snapshot id; the current snapshot when omitted"}
+                    "ref": {"type": "string", "description": "branch, tag or snapshot id; the current snapshot when omitted"},
+                    "last_publishable": {"type": "boolean", "description": "instead: find the newest snapshot of main that passes, to read it as namespace.\"table@snapshot-id=<id>\""}
                 }, "required": ["table"], "additionalProperties": false})),
             )
             .with_raw_output_schema(obj(json!({"type": "object", "properties": {
@@ -437,6 +438,7 @@ impl McpService {
                     );
                 };
                 let reference = args.get("ref").and_then(Value::as_str);
+                let last = args.get("last_publishable").and_then(Value::as_bool) == Some(true);
                 if !self.server.covers(table) {
                     return failure(
                         "forbidden",
@@ -457,6 +459,29 @@ impl McpService {
                             )
                         },
                     );
+                }
+                if last {
+                    // History: answered, never reported.
+                    return match s
+                        .lens
+                        .last_publishable(
+                            &s.defs.get().contracts,
+                            table,
+                            20,
+                            c.credential,
+                            c.correlation,
+                        )
+                        .await
+                    {
+                        Ok(v) => {
+                            let mut j = json!(v);
+                            if let Some(id) = v.snapshot_id {
+                                j["read_as"] = json!(crate::output::pinned_name(table, id));
+                            }
+                            success(j)
+                        }
+                        Err(e) => from_error(e),
+                    };
                 }
                 match s
                     .lens

@@ -205,3 +205,13 @@ export interface ProductPort {
   contract_version?: string;
   tables: string[];
 }
+
+/** The newest snapshot of main that passes the table's contracts. */
+export interface LastPublishable {
+  table: string;
+  snapshot_id: string | null;
+  committed_at?: string;
+  behind: number;
+  checked: number;
+  restricted: boolean;
+}

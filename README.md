@@ -83,6 +83,7 @@ export BERGLENS_CONTRACTS=contracts/    # ODCS contracts: *.odcs.yaml
 berglens metric total_revenue --by customers.region --where "customers.segment = 'SMB'"
 berglens check                          # exit 1 when a blocking rule fails
 berglens check --ref audit              # the staged branch, before it is published
+berglens check --table sales.events --last-publishable   # main is broken: what to read instead
 ```
 
 For an agent, run `berglens serve --identity exchange` and point the MCP client at

@@ -17,7 +17,7 @@ berglens itself calls no language model.
 | `search` | verified questions first (with the query that answers them), then metrics and fields by name, description or synonym, and dimension values containing the text ("Germany") |
 | `explain` | the SQL a metric question becomes, and any assumptions — without running it |
 | `query_metric` | rows and provenance for `{dimensions, metrics, filter}` |
-| `check_table` | can this table be trusted right now? Its contract's verdict — rules, freshness, volume change — on the current snapshot or a `ref` (listed when [contracts](@/docs/quality.md) are loaded) |
+| `check_table` | can this table be trusted right now? Its contract's verdict — rules, freshness, volume change — on the current snapshot or a `ref`; with `last_publishable: true`, the newest snapshot of main that passes and how to read it (listed when [contracts](@/docs/quality.md) are loaded) |
 | `query_sql` | one read-only SQL statement — **only** with scope `berglens:sql` |
 
 All tools are read-only, declare input and output schemas, and return structured results. Errors are

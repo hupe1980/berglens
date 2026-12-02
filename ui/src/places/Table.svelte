@@ -2,7 +2,7 @@
   // A table: its contract, owner, quality results, lineage, policy, retention — and what is not tracked.
   import Symbol from "../components/Symbol.svelte";
   import Rules from "../components/Rules.svelte";
-  import { ApiError, get, isRestricted, post, type Report, type TableFacts } from "../lib/api";
+  import { ApiError, get, isRestricted, post, type LastPublishable, type Report, type TableFacts } from "../lib/api";
   import { bytes, duration, num, plural } from "../lib/format";
 
   let { name }: { name: string } = $props();
@@ -12,6 +12,26 @@
   let checking = $state<string | null>(null); // the ref being checked ("" = current snapshot)
   let checkFailure = $state<string | null>(null);
   let refVerdicts = $state<Record<string, Report[]>>({});
+  let last = $state<LastPublishable | null>(null);
+  let finding = $state(false);
+
+  // The newest snapshot of main that passes: what to read while main is broken.
+  async function findLast() {
+    if (!facts) return;
+    finding = true;
+    checkFailure = null;
+    try {
+      last = await get<LastPublishable>(`/v1/quality/last-publishable?table=${encodeURIComponent(facts.table)}`);
+    } catch (e) {
+      checkFailure = e instanceof ApiError ? e.message : String(e);
+    } finally {
+      finding = false;
+    }
+  }
+  const snapshotQuery = (id: string) => {
+    const dot = name.lastIndexOf(".");
+    return `select * from ${ident(name.slice(0, dot))}.${ident(`${name.slice(dot + 1)}@snapshot-id=${id}`)} limit 100`;
+  };
 
   $effect(() => {
     const dot = name.lastIndexOf(".");
@@ -172,7 +192,23 @@
           <ul>
             {#each facts.contracts as c}<li><span class="mono">{c.id}</span>{#if c.version}<span class="chip">v{c.version}</span>{/if}<span class="muted">{plural(c.rules, "rule")}</span></li>{/each}
           </ul>
-          <button class="btn" onclick={() => check()} disabled={checking !== null}><Symbol name="check" size={14} />{checking === "" ? "Checking…" : "Run checks"}</button>
+          <div class="actions-row">
+            <button class="btn" onclick={() => check()} disabled={checking !== null}><Symbol name="check" size={14} />{checking === "" ? "Checking…" : "Run checks"}</button>
+            <button class="btn" onclick={findLast} disabled={finding} title="Walk main back to the newest snapshot that passes"><Symbol name="restore" size={14} />{finding ? "Looking…" : "Last publishable"}</button>
+          </div>
+          {#if last}
+            <p class="verdict" aria-live="polite">
+              {#if last.snapshot_id}
+                <span class="state allowed"><Symbol name="check" size={12} />{last.behind === 0 ? "main is publishable" : `last publishable: ${last.behind} ${last.behind === 1 ? "snapshot" : "snapshots"} behind main`}</span>
+                <span class="muted small mono">{last.snapshot_id}</span>
+                {#if last.committed_at}<span class="muted small">{new Date(last.committed_at).toLocaleString()}</span>{/if}
+                {#if last.behind > 0}<a class="small" href={`#/ask?q=${encodeURIComponent(snapshotQuery(last.snapshot_id))}`}>Query it</a>{/if}
+              {:else}
+                <span class="state denied"><Symbol name="xmark" size={12} />none of the last {last.checked} snapshots passes</span>
+              {/if}
+              {#if last.restricted}<span class="chip"><Symbol name="lock" size={12} />your rows</span>{/if}
+            </p>
+          {/if}
           {#if checkFailure}<p class="state denied" role="alert"><Symbol name="warning" size={12} />{checkFailure}</p>{/if}
           {#each reports ?? [] as r}
             <p class="verdict">
@@ -325,6 +361,11 @@
   }
   a:hover {
     text-decoration: underline;
+  }
+  .actions-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--s2);
   }
   .actions {
     display: flex;

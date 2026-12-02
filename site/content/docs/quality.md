@@ -124,12 +124,36 @@ curl "$LENS/v1/quality/verdict?table=sales.events&ref=audit"
    ❌ events.max_id               sql             9 (expected ≤ 6)
 ```
 
-`ref` is a branch, tag or snapshot id (`POST /v1/quality/check` takes `{"table", "ref"}`). The
+`ref` is a branch, tag or snapshot id (`snapshot-id=<id>` is always an id) (`POST /v1/quality/check` takes `{"table", "ref"}`). The
 ref is resolved once, and every rule reads that snapshot, even if the branch moves during the run.
 A `type: sql` rule must name its table as `{object}` to be checked on a ref. A query that names the
 table directly would read `main`, so on a ref it is an error.
 The report names the ref and the snapshot. An unknown ref is an error, never a fallback to `main`.
 On the [table page](@/docs/ui.md), each branch and tag has its own **Check**.
+
+## The last publishable snapshot
+
+Not every table has a write-audit-publish branch. When a write goes straight to `main` and fails,
+readers need to know which snapshot was the last one that passed:
+
+```bash
+berglens check --table sales.events --last-publishable
+```
+
+```text
+✅ sales.events @ 3284720416937932575 is the last publishable snapshot — 1 snapshot behind main, committed 2026-12-02T07:34:48Z
+   read it: select … from sales."events@snapshot-id=3284720416937932575"
+```
+
+berglens walks `main` back from its current snapshot, checks each against the table's contracts,
+and stops at the first that passes: at most 20 snapshots (`depth`, up to 50), within one
+request's time budget. `GET /v1/quality/last-publishable?table=` returns
+`{snapshot_id, committed_at, behind, checked, restricted}`, MCP `check_table` takes
+`last_publishable: true` (and answers with `read_as`), and the table page has a **Last
+publishable** button. The CLI exits 1 when no checked snapshot passes. These checks describe
+history, so they send no notices and no lineage events, and they leave the
+[publishable gauge](@/docs/operating.md) alone. A maintenance job can point a `verified` tag at
+the answer.
 
 ## Telling the owner
 

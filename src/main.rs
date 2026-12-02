@@ -86,6 +86,9 @@ enum Command {
         /// Check a branch, tag or snapshot id instead of the current snapshot (write-audit-publish).
         #[arg(long = "ref", value_name = "REF")]
         reference: Option<String>,
+        /// Find the newest snapshot of main that passes (needs --table); exit 1 when none does.
+        #[arg(long, requires = "table", conflicts_with = "reference")]
+        last_publishable: bool,
         /// Output format (table or json).
         #[arg(long, value_enum, default_value_t = Format::Table)]
         format: Format,
@@ -225,10 +228,61 @@ async fn run(cli: Cli) -> Result<(), Error> {
             )
         }
         Command::Check {
+            contract: _,
+            table: Some(table),
+            last_publishable: true,
+            format,
+            ..
+        } => {
+            let contracts = berglens::quality::Contracts::load(&cfg.quality.contracts)?;
+            let lens = Lens::new(&cfg)?;
+            let corr = Correlation::new(None, None);
+            let cred = lens.identity().for_cli(&corr).await?;
+            let v = lens
+                .last_publishable(&contracts, &table, 20, cred, corr)
+                .await?;
+            if format == Format::Json {
+                println!("{}", serde_json::to_string(&v).unwrap());
+            } else {
+                match v.snapshot_id {
+                    Some(id) => {
+                        let behind = match v.behind {
+                            0 => "main itself".to_string(),
+                            1 => "1 snapshot behind main".to_string(),
+                            n => format!("{n} snapshots behind main"),
+                        };
+                        println!(
+                            "✅ {} @ {id} is the last publishable snapshot — {behind}, committed {}",
+                            v.table,
+                            v.committed_at.as_deref().unwrap_or("?")
+                        );
+                        if v.behind > 0 {
+                            println!(
+                                "   read it: select … from {}",
+                                berglens::output::pinned_name(&v.table, id)
+                            );
+                        }
+                    }
+                    None => println!(
+                        "❌ none of the last {} snapshots of {} passes its contract",
+                        v.checked, v.table
+                    ),
+                }
+                if v.restricted {
+                    println!("   🔒 checked over your restricted view");
+                }
+            }
+            if v.snapshot_id.is_none() {
+                return Err(Error::ChecksFailed(1));
+            }
+            Ok(())
+        }
+        Command::Check {
             contract,
             table,
             reference,
             format,
+            ..
         } => {
             let contracts = berglens::quality::Contracts::load(&cfg.quality.contracts)?;
             let sinks = berglens::lineage::Sinks::new(&cfg.lineage)?;

@@ -384,6 +384,25 @@ pub struct TableReport {
     pub describes_table: bool,
 }
 
+/// The newest snapshot of `main` that passed its contracts.
+#[derive(Debug, Clone, Serialize)]
+pub struct LastPublishable {
+    /// `namespace.table`.
+    pub table: String,
+    /// The snapshot, or `None` when none of the checked ones passed (a string in JSON).
+    #[serde(serialize_with = "crate::provenance::id_as_string")]
+    pub snapshot_id: Option<i64>,
+    /// When it was committed (RFC 3339).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub committed_at: Option<String>,
+    /// Newer snapshots of `main` that are not publishable.
+    pub behind: usize,
+    /// Snapshots checked.
+    pub checked: usize,
+    /// Whether the checks ran over a restricted view.
+    pub restricted: bool,
+}
+
 /// Loaded contracts.
 #[derive(Debug, Clone, Default)]
 pub struct Contracts {
@@ -861,6 +880,71 @@ fn opt_number(
 }
 
 impl Lens {
+    /// Walk `main` back from its current snapshot and return the newest one every matching contract
+    /// passes: at most `depth` (≤ 50) snapshots, within the request's time budget overall. The
+    /// checks are not reported anywhere — they describe history.
+    pub async fn last_publishable(
+        &self,
+        contracts: &Contracts,
+        table: &str,
+        depth: usize,
+        credential: CatalogCredential,
+        corr: Correlation,
+    ) -> Result<LastPublishable> {
+        if contracts.targets(None, Some(table)).is_empty() {
+            return Err(Error::Config(format!(
+                "no data contract covers {table}: there is nothing to pass"
+            )));
+        }
+        let (ns, name) = table
+            .rsplit_once('.')
+            .ok_or_else(|| Error::Config(format!("{table}: use namespace.table")))?;
+        let ns: Vec<String> = ns.split('.').map(str::to_string).collect();
+        let loaded = self
+            .load_table(credential.clone(), corr.clone(), &ns, name)
+            .await?;
+        let deadline = Instant::now() + self.timeout();
+        let mut out = LastPublishable {
+            table: table.to_string(),
+            snapshot_id: None,
+            committed_at: None,
+            behind: 0,
+            checked: 0,
+            restricted: !loaded.restrictions.is_empty(),
+        };
+        let mut next = loaded.metadata.current_snapshot().cloned();
+        while let Some(snap) = next {
+            if out.checked >= depth.clamp(1, 50) || Instant::now() >= deadline {
+                break;
+            }
+            let at = format!("snapshot-id={}", snap.snapshot_id());
+            let reports = self
+                .check(
+                    contracts,
+                    None,
+                    Some(table),
+                    Some(&at),
+                    credential.clone(),
+                    corr.clone(),
+                )
+                .await?;
+            out.checked += 1;
+            if reports.iter().all(|r| r.publishable) {
+                out.snapshot_id = Some(snap.snapshot_id());
+                out.committed_at = jiff::Timestamp::from_millisecond(snap.timestamp_ms())
+                    .ok()
+                    .map(|t| t.to_string());
+                return Ok(out);
+            }
+            out.behind += 1;
+            next = snap
+                .parent_snapshot_id()
+                .and_then(|p| loaded.metadata.snapshot_by_id(p))
+                .cloned();
+        }
+        Ok(out)
+    }
+
     /// Run the checks of the matching contract objects under `credential`, at the table's current
     /// snapshot or at `reference` (a branch, tag or snapshot id).
     pub async fn check(
@@ -915,15 +999,19 @@ impl Lens {
                 let snap = match reference {
                     None => t.metadata.current_snapshot().cloned(),
                     Some(r) => Some(
-                        t.metadata
-                            .snapshot_for_ref(r)
-                            .or_else(|| r.parse().ok().and_then(|id| t.metadata.snapshot_by_id(id)))
-                            .cloned()
-                            .ok_or_else(|| {
-                                Error::Sql(format!(
-                                    "{display} has no branch, tag or snapshot '{r}'"
-                                ))
-                            })?,
+                        match r.strip_prefix("snapshot-id=") {
+                            // An explicit snapshot id is never a ref.
+                            Some(id) => {
+                                id.parse().ok().and_then(|id| t.metadata.snapshot_by_id(id))
+                            }
+                            None => t.metadata.snapshot_for_ref(r).or_else(|| {
+                                r.parse().ok().and_then(|id| t.metadata.snapshot_by_id(id))
+                            }),
+                        }
+                        .cloned()
+                        .ok_or_else(|| {
+                            Error::Sql(format!("{display} has no branch, tag or snapshot '{r}'"))
+                        })?,
                     ),
                 };
                 Ok((t, snap))

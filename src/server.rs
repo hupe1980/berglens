@@ -335,6 +335,10 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/metrics/explain", post(metrics_explain))
         .route("/v1/quality/check", post(quality_check))
         .route("/v1/quality/verdict", get(quality_verdict))
+        .route(
+            "/v1/quality/last-publishable",
+            get(quality_last_publishable),
+        )
         .route("/v1/products", get(products_list))
         .route("/v1/products/{id}", get(product_one));
     if state.mcp_enabled() {
@@ -505,6 +509,43 @@ async fn mcp_auth(
         sql,
     });
     next.run(req).await
+}
+
+#[derive(Deserialize)]
+struct LastPublishableQuery {
+    table: String,
+    depth: Option<usize>,
+}
+
+/// The newest snapshot of `main` that passes the table's contracts. Not reported: history.
+async fn quality_last_publishable(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<LastPublishableQuery>,
+) -> Response {
+    let (corr, cred) = match s.caller(&headers).await {
+        Ok(v) => v,
+        Err(p) => return p.into_response(),
+    };
+    let _slot = match s.slot(&corr).await {
+        Ok(p) => p,
+        Err(p) => return p.into_response(),
+    };
+    let defs = s.defs.get();
+    match s
+        .lens
+        .last_publishable(
+            &defs.contracts,
+            &q.table,
+            q.depth.unwrap_or(20),
+            cred,
+            corr.clone(),
+        )
+        .await
+    {
+        Ok(v) => with_correlation(Json(v).into_response(), &corr),
+        Err(e) => Problem::new(e, &corr).into_response(),
+    }
 }
 
 /// Every data product, with the tables behind its ports that the caller can load.

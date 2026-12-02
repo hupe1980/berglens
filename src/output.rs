@@ -149,6 +149,14 @@ fn dedup(mut v: Vec<&str>) -> Vec<&str> {
     v
 }
 
+/// `ns."table@snapshot-id=<id>"`: how to read one snapshot in SQL.
+pub fn pinned_name(table: &str, snapshot_id: i64) -> String {
+    match table.rsplit_once('.') {
+        Some((ns, t)) => format!("{ns}.\"{t}@snapshot-id={snapshot_id}\""),
+        None => format!("\"{table}@snapshot-id={snapshot_id}\""),
+    }
+}
+
 /// Human byte count.
 pub fn bytes(n: u64) -> String {
     const U: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
