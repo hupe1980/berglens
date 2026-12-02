@@ -38,15 +38,53 @@ from your contracts, not from the agent, so it needs no SQL scope.
 ```
 
 MCP needs `exchange` or `service` identity: the protocol forbids passing a client's token through, so
-in `direct` mode there is no `/mcp`. Unauthenticated requests get `401` with a `WWW-Authenticate`
-header pointing at `/.well-known/oauth-protected-resource` (RFC 9728), which tells the client where
-to sign in.
+in `direct` mode there is no MCP. Unauthenticated requests get `401` with a `WWW-Authenticate`
+header pointing at the server's protected-resource metadata (RFC 9728), which tells the client
+where to sign in.
 
-## SQL is opt-in
+## Servers: a few tools each
 
-Raw SQL lets an agent bypass the model's definitions. `query_sql` is therefore neither listed nor
-callable unless the user's token carries `berglens:sql` (in `service` mode: `mcp.sql = true`). The
-check runs on every call, not only when listing tools.
+One `/mcp` that offers every tool to every agent is rarely what you want. Configure servers instead.
+Each is served at `/mcp/<name>` and binds a few tools to the objects they may touch:
+
+```toml
+[[mcp.servers]]
+name = "finance"                 # https://lens.example.com/mcp/finance
+tools = ["metrics"]              # list_metrics, search, explain, query_metric
+models = ["shop"]                # only this model's metrics
+
+[[mcp.servers]]
+name = "ops"
+tools = ["check", "sql"]         # check_table, query_sql
+tables = ["sales.*"]             # checks and SQL stay inside these tables
+scope = "berglens:ops"           # tokens must carry this scope
+rows = 1000                      # row cap below budget.rows
+```
+
+| Group | Tools | Bound by |
+|---|---|---|
+| `metrics` | `list_metrics`, `search`, `explain`, `query_metric` | `models` |
+| `check` | `check_table` | `tables` |
+| `sql` | `query_sql` (also needs `berglens:sql` on exchange tokens) | `tables`, checked against the tables the query actually read |
+
+**Every caller sees only what works for them.** `tools/list` lists the metric tools only if the
+caller can load one of the server's datasets. `check_table` appears only if they can load a covered
+table, and its `table` argument is an enum of exactly those tables, so a table they cannot see is
+not even named. Calls are checked the same way. A `query_sql` that reads a table outside the
+server's patterns, even through a join, fails without returning rows.
+
+Each server is its own OAuth protected resource. Its metadata is at
+`/.well-known/oauth-protected-resource/mcp/<name>`, and a token without the server's `scope` gets
+`403` with `WWW-Authenticate: … error="insufficient_scope"`. Raw SQL belongs on a server of its own:
+SQL beside a semantic layer lets an agent go around it.
+
+Without `[[mcp.servers]]`, one server at `/mcp` offers `metrics` and `check`, plus `query_sql` to
+exchange tokens carrying `berglens:sql`. In `service` mode, SQL comes only from a server that lists
+`sql`.
+
+**Edits go live without a restart.** Model and contract files are re-read when they change. An edit
+that does not load (a YAML error, a verified query that no longer compiles) is reported and the
+previous definitions stay in service. Changes to the servers themselves need a restart.
 
 ## Browsers
 

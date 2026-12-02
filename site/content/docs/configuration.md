@@ -38,7 +38,14 @@ models = ["models/"]                          # *.ossie.yaml
 
 [mcp]
 enabled = true
-sql = false                                   # service mode: offer query_sql
+
+[[mcp.servers]]                               # none: one server at /mcp
+name = "ops"                                  # served at /mcp/ops
+tools = ["check", "sql"]                      # metrics, check, sql
+tables = ["sales.*"]                          # check_table and query_sql stay inside
+models = []                                   # metric tools: these models (empty: all)
+scope = "berglens:ops"                        # required token scope (exchange)
+rows = 1000                                   # row cap below budget.rows
 
 [flight]
 listen = "127.0.0.1:32010"                    # unset: off

@@ -1,9 +1,11 @@
 //! The MCP endpoint: governed metrics for agents.
 //!
-//! Read-only tools — `list_metrics`, `search`, `explain`, `query_metric`, `check_table` when data
-//! contracts are loaded and, with the SQL scope, `query_sql`. The endpoint is stateless: an axum layer in front of it authenticates every
-//! HTTP request and places the caller in the request extensions, which rmcp hands to the handler.
-//! Nothing about a caller outlives its request.
+//! Each configured server ([`crate::config::McpServer`]) offers some of the read-only tools —
+//! `list_metrics`, `search`, `explain`, `query_metric` (group `metrics`), `check_table` (`check`) and
+//! `query_sql` (`sql`) — bound to its models and table patterns, and lists only the tools and tables
+//! the caller's credential can reach. The endpoint is stateless: an axum layer in front of it
+//! authenticates every HTTP request and places the caller in the request extensions, which rmcp
+//! hands to the handler. Nothing about a caller outlives its request.
 
 use std::sync::Arc;
 
@@ -16,6 +18,7 @@ use rmcp::model::{
 use rmcp::service::{RequestContext, RoleServer};
 use serde_json::{Value, json};
 
+use crate::config::{McpServer, ToolGroup};
 use crate::error::Error;
 use crate::identity::CatalogCredential;
 use crate::semantic::{self, MetricQuery};
@@ -37,16 +40,88 @@ pub struct McpCaller {
     pub sql: bool,
 }
 
-/// The MCP service; one per HTTP request (stateless).
+/// The MCP service of one server; one per HTTP request (stateless).
 #[derive(Clone)]
 pub struct McpService {
     state: AppState,
+    server: Arc<McpServer>,
 }
 
 impl McpService {
-    /// A service over the shared state.
-    pub fn new(state: AppState) -> Self {
-        Self { state }
+    /// A service for `server` over the shared state.
+    pub fn new(state: AppState, server: Arc<McpServer>) -> Self {
+        Self { state, server }
+    }
+
+    /// The server's models (all when it names none).
+    fn models(&self) -> semantic::Models {
+        self.state.models.get().subset(&self.server.models)
+    }
+
+    /// The lens with the server's row cap.
+    fn lens(&self) -> crate::session::Lens {
+        match self.server.rows {
+            Some(r) => self.state.lens.with_rows(r),
+            None => self.state.lens.clone(),
+        }
+    }
+
+    /// Of `tables` (`ns.table`), those the caller's credential loads — eight at a time.
+    async fn loadable(&self, c: &McpCaller, tables: Vec<String>) -> Vec<String> {
+        let mut out = Vec::new();
+        for chunk in tables.chunks(8) {
+            let loads = futures::future::join_all(chunk.iter().map(|t| {
+                let (ns, name) = t.rsplit_once('.').unwrap_or(("", t));
+                let ns: Vec<String> = ns.split('.').map(str::to_string).collect();
+                let lens = &self.state.lens;
+                let (cred, corr) = (c.credential.clone(), c.correlation.clone());
+                let name = name.to_string();
+                async move { lens.load_table(cred, corr, &ns, &name).await.is_ok() }
+            }))
+            .await;
+            out.extend(
+                chunk
+                    .iter()
+                    .zip(loads)
+                    .filter(|(_, ok)| *ok)
+                    .map(|(t, _)| t.clone()),
+            );
+        }
+        out
+    }
+
+    /// Whether the caller can load at least one dataset of the server's models.
+    async fn metrics_reachable(&self, c: &McpCaller) -> bool {
+        let mut sources: Vec<String> = self
+            .models()
+            .all()
+            .iter()
+            .flat_map(|m| m.datasets.iter().map(|d| d.source.clone()))
+            .collect();
+        sources.sort();
+        sources.dedup();
+        for chunk in sources.chunks(8) {
+            if !self.loadable(c, chunk.to_vec()).await.is_empty() {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Contract-covered tables inside the server's patterns that the caller can load.
+    async fn checkable(&self, c: &McpCaller) -> Vec<String> {
+        let mut tables: Vec<String> = self
+            .state
+            .contracts
+            .get()
+            .targets(None, None)
+            .into_iter()
+            .map(|(_, _, ns, tbl)| format!("{}.{tbl}", ns.join(".")))
+            .filter(|t| self.server.covers(t))
+            .collect();
+        tables.sort();
+        tables.dedup();
+        self.loadable(c, tables).await
     }
 }
 
@@ -87,9 +162,13 @@ fn table_schema() -> Value {
     })
 }
 
-fn tools(sql: bool, contracts: bool) -> Vec<Tool> {
+/// The tools a caller sees: metric tools when a model is reachable, `check_table` over exactly the
+/// tables they may check, `query_sql` when theirs.
+fn tools(metrics: bool, checkable: &[String], sql: bool) -> Vec<Tool> {
     let ro = ToolAnnotations::from_raw(None, Some(true), Some(false), Some(true), Some(false));
-    let mut v = vec![
+    let mut v = Vec::new();
+    if metrics {
+        v.extend([
         Tool::new(
             "list_metrics",
             "List the governed metrics, the dimensions each can be grouped by, and the verified queries — questions an owner checked, with the query that answers them. Start here; prefer a verified query when one fits.",
@@ -118,14 +197,15 @@ fn tools(sql: bool, contracts: bool) -> Vec<Tool> {
         )
         .with_raw_output_schema(obj(table_schema()))
         .with_annotations(ro.clone()),
-    ];
-    if contracts {
+        ]);
+    }
+    if !checkable.is_empty() {
         v.push(
             Tool::new(
                 "check_table",
                 "Can this table be trusted right now? Runs its data contract — rules, freshness, volume change — and returns publishable plus every result with actual and expected values. Call it before relying on a table; pass ref (a branch, tag or snapshot id) to judge a staged write before it is published.",
                 obj(json!({"type": "object", "properties": {
-                    "table": {"type": "string", "description": "namespace.table"},
+                    "table": {"type": "string", "enum": checkable, "description": "namespace.table"},
                     "ref": {"type": "string", "description": "branch, tag or snapshot id; the current snapshot when omitted"}
                 }, "required": ["table"], "additionalProperties": false})),
             )
@@ -225,12 +305,25 @@ impl McpService {
             Ok(p) => p,
             Err(p) => return from_error(Error::Upstream(p.error().to_string())),
         };
+        let group = match name {
+            "check_table" => ToolGroup::Check,
+            "query_sql" => ToolGroup::Sql,
+            _ => ToolGroup::Metrics,
+        };
+        if !self.server.has(group) {
+            return failure(
+                "unknown-tool",
+                format!("no tool named {name} on this server"),
+            );
+        }
+        let models = self.models();
+        let lens = self.lens();
         match name {
             "list_metrics" => {
                 let model = args.get("model").and_then(Value::as_str);
                 success(json!({
-                    "metrics": semantic::list(&s.models, model),
-                    "verified_queries": semantic::verified_queries(&s.models, model),
+                    "metrics": semantic::list(&models, model),
+                    "verified_queries": semantic::verified_queries(&models, model),
                 }))
             }
             "search" => {
@@ -239,8 +332,8 @@ impl McpService {
                 };
                 let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(10) as usize;
                 match semantic::search::search(
-                    &s.lens,
-                    &s.models,
+                    &lens,
+                    &models,
                     q,
                     limit,
                     c.credential,
@@ -254,18 +347,17 @@ impl McpService {
             }
             "explain" => match split_query(&args) {
                 Err(r) => *r,
-                Ok((model, q)) => match semantic::explain(&s.models, model.as_deref(), &q) {
+                Ok((model, q)) => match semantic::explain(&models, model.as_deref(), &q) {
                     Ok((m, l)) => success(
-                        json!({"model": m, "sql": l.sql, "columns": l.columns, "branches": l.branches, "notes": l.notes, "verified": semantic::verified(&s.models, Some(&m), &q)}),
+                        json!({"model": m, "sql": l.sql, "columns": l.columns, "branches": l.branches, "notes": l.notes, "verified": semantic::verified(&models, Some(&m), &q)}),
                     ),
                     Err(e) => from_error(e),
                 },
             },
             "query_metric" => match split_query(&args) {
                 Err(r) => *r,
-                Ok((model, q)) => match s
-                    .lens
-                    .metric(&s.models, model.as_deref(), &q, c.credential, c.correlation)
+                Ok((model, q)) => match lens
+                    .metric(&models, model.as_deref(), &q, c.credential, c.correlation)
                     .await
                 {
                     Ok(a) => {
@@ -286,8 +378,29 @@ impl McpService {
                 let Some(sql) = args.get("sql").and_then(Value::as_str) else {
                     return failure("invalid-arguments", "query_sql needs a sql string".into());
                 };
-                match s.lens.query(c.credential, c.correlation, sql).await {
-                    Ok(out) => success(table(&out, None)),
+                match lens.query(c.credential, c.correlation, sql).await {
+                    Ok(out) => {
+                        // The tables the executed plan read must all be this server's.
+                        let outside: Vec<&str> = out
+                            .provenance
+                            .tables
+                            .iter()
+                            .map(|t| t.table.as_str())
+                            .filter(|t| !self.server.covers(t))
+                            .collect();
+                        if outside.is_empty() {
+                            success(table(&out, None))
+                        } else {
+                            failure(
+                                "forbidden",
+                                format!(
+                                    "this server's SQL reads only {}; the query read {}",
+                                    self.server.tables.join(", "),
+                                    outside.join(", ")
+                                ),
+                            )
+                        }
+                    }
                     Err(e) => from_error(e),
                 }
             }
@@ -299,19 +412,25 @@ impl McpService {
                     );
                 };
                 let reference = args.get("ref").and_then(Value::as_str);
-                if s.contracts.targets(None, Some(table)).is_empty() {
+                if !self.server.covers(table) {
+                    return failure(
+                        "forbidden",
+                        format!("this server checks only {}", self.server.tables.join(", ")),
+                    );
+                }
+                if s.contracts.get().targets(None, Some(table)).is_empty() {
                     return failure(
                         "no-contract",
                         format!(
                             "no data contract covers {table}; contracts cover: {}",
-                            covered(&s.contracts)
+                            covered(&s.contracts.get())
                         ),
                     );
                 }
                 match s
                     .lens
                     .check(
-                        &s.contracts,
+                        &s.contracts.get(),
                         None,
                         Some(table),
                         reference,
@@ -359,9 +478,18 @@ impl ServerHandler for McpService {
         _request: Option<PaginatedRequestParams>,
         context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, rmcp::ErrorData> {
-        let sql = caller(&context).is_some_and(|c| c.sql);
-        let contracts = !self.state.contracts.is_empty();
-        Ok(ListToolsResult::with_all_items(tools(sql, contracts)))
+        let Some(c) = caller(&context) else {
+            return Err(rmcp::ErrorData::invalid_request("not authenticated", None));
+        };
+        let metrics = self.server.has(ToolGroup::Metrics) && self.metrics_reachable(&c).await;
+        let checkable = if self.server.has(ToolGroup::Check) {
+            self.checkable(&c).await
+        } else {
+            vec![]
+        };
+        Ok(ListToolsResult::with_all_items(tools(
+            metrics, &checkable, c.sql,
+        )))
     }
 
     async fn call_tool(

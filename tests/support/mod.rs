@@ -57,6 +57,8 @@ pub struct Policy {
     pub position_delete: Option<(String, u64)>,
     /// Set `referenced-data-file` on that delete file to this location.
     pub delete_references: Option<String>,
+    /// Tables (`ns.table`) the catalog says do not exist for this caller.
+    pub hidden: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -735,7 +737,11 @@ async fn load(
         Err(r) => return r,
     };
     let st = s.0.lock().unwrap();
-    let Some((md, loc)) = st.tables.get(&format!("{ns}\u{1f}{t}")) else {
+    let hidden = p
+        .hidden
+        .iter()
+        .any(|h| *h == format!("{}.{t}", ns.replace('\u{1f}', ".")));
+    let Some((md, loc)) = st.tables.get(&format!("{ns}\u{1f}{t}")).filter(|_| !hidden) else {
         return (StatusCode::NOT_FOUND, Json(json!({"error": {"message": "no such table", "type": "NoSuchTableException", "code": 404}}))).into_response();
     };
     let mut body = json!({"metadata-location": loc, "metadata": md, "config": {}, "storage-credentials": creds(&st, &p)});

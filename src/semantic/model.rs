@@ -506,6 +506,22 @@ impl Models {
         Self { models }
     }
 
+    /// Only the named models (all of them when `names` is empty).
+    pub fn subset(&self, names: &[String]) -> Self {
+        if names.is_empty() {
+            return self.clone();
+        }
+        let wanted: HashSet<String> = names.iter().map(|n| norm(n)).collect();
+        Self {
+            models: self
+                .models
+                .iter()
+                .filter(|m| wanted.contains(&norm(&m.name)))
+                .cloned()
+                .collect(),
+        }
+    }
+
     /// All models.
     pub fn all(&self) -> &[Model] {
         &self.models

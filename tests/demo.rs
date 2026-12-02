@@ -46,7 +46,7 @@ async fn demo_server() {
         .await
         .unwrap();
     let reports = lens
-        .check(&state.contracts, None, None, None, cred, corr)
+        .check(&state.contracts.get(), None, None, None, cred, corr)
         .await
         .unwrap();
     state.sinks.emit(&reports, "demo").await;

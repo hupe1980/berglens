@@ -91,18 +91,158 @@ pub struct MetricsSettings {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct McpSettings {
-    /// Serve `/mcp` (needs `exchange` or `service` identity).
+    /// Serve MCP (needs `exchange` or `service` identity).
     pub enabled: bool,
-    /// In `service` mode, offer `query_sql` (in `exchange` mode the `berglens:sql` scope decides).
-    pub sql: bool,
+    /// The servers; none means one server at `/mcp` (see [`McpServer::default_for`]).
+    pub servers: Vec<McpServer>,
 }
 
 impl Default for McpSettings {
     fn default() -> Self {
         Self {
             enabled: true,
-            sql: false,
+            servers: vec![],
         }
+    }
+}
+
+/// A group of MCP tools.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ToolGroup {
+    /// `list_metrics`, `search`, `explain`, `query_metric`.
+    Metrics,
+    /// `check_table`.
+    Check,
+    /// `query_sql` (exchange tokens also need `berglens:sql`).
+    Sql,
+}
+
+/// One MCP server: a few tools bound to governed objects, at `/mcp/<name>`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpServer {
+    /// Path segment (`a-z`, `0-9`, `-`, `_`).
+    pub name: String,
+    /// Tool groups.
+    pub tools: Vec<ToolGroup>,
+    /// Models the metric tools see; empty means all.
+    #[serde(default)]
+    pub models: Vec<String>,
+    /// `namespace.table` patterns (`*` matches any run of characters) that `check_table` and
+    /// `query_sql` stay inside; empty means all.
+    #[serde(default)]
+    pub tables: Vec<String>,
+    /// An OAuth scope every token must carry (exchange identity).
+    #[serde(default)]
+    pub scope: Option<String>,
+    /// Row cap for this server's answers, below `budget.rows`.
+    #[serde(default)]
+    pub rows: Option<u64>,
+}
+
+impl McpServer {
+    /// The server when none is configured: at `/mcp`, metrics and checks, and SQL for exchange
+    /// tokens carrying `berglens:sql`.
+    pub fn default_for(mode: IdentityMode) -> Self {
+        let mut tools = vec![ToolGroup::Metrics, ToolGroup::Check];
+        if mode == IdentityMode::Exchange {
+            tools.push(ToolGroup::Sql);
+        }
+        Self {
+            name: String::new(),
+            tools,
+            models: vec![],
+            tables: vec![],
+            scope: None,
+            rows: None,
+        }
+    }
+
+    /// The URL path it is served at.
+    pub fn path(&self) -> String {
+        if self.name.is_empty() {
+            "/mcp".into()
+        } else {
+            format!("/mcp/{}", self.name)
+        }
+    }
+
+    /// Whether it offers a tool group.
+    pub fn has(&self, g: ToolGroup) -> bool {
+        self.tools.contains(&g)
+    }
+
+    /// Whether `ns.table` is inside its `tables` patterns.
+    pub fn covers(&self, table: &str) -> bool {
+        self.tables.is_empty() || self.tables.iter().any(|p| glob(p, table))
+    }
+}
+
+/// `*` matches any run of characters; everything else literally, case-insensitively.
+pub fn glob(pattern: &str, text: &str) -> bool {
+    let (p, t) = (pattern.to_lowercase(), text.to_lowercase());
+    let parts: Vec<&str> = p.split('*').collect();
+    if parts.len() == 1 {
+        return p == t;
+    }
+    let mut rest = t.as_str();
+    for (i, part) in parts.iter().enumerate() {
+        if i == 0 {
+            let Some(r) = rest.strip_prefix(part) else {
+                return false;
+            };
+            rest = r;
+        } else if i == parts.len() - 1 {
+            return rest.ends_with(part);
+        } else {
+            match rest.find(part) {
+                Some(at) => rest = &rest[at + part.len()..],
+                None => return false,
+            }
+        }
+    }
+    true
+}
+
+impl McpSettings {
+    /// The servers to serve: the configured ones, or the default.
+    pub fn effective(&self, mode: IdentityMode) -> Vec<McpServer> {
+        if self.servers.is_empty() {
+            vec![McpServer::default_for(mode)]
+        } else {
+            self.servers.clone()
+        }
+    }
+
+    /// Names unique and path-safe, tools present.
+    pub fn validate(&self) -> Result<()> {
+        let mut seen = std::collections::HashSet::new();
+        for s in &self.servers {
+            let ok = !s.name.is_empty()
+                && s.name
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_');
+            if !ok {
+                return Err(Error::Config(format!(
+                    "mcp server name {:?}: use a-z, 0-9, - and _",
+                    s.name
+                )));
+            }
+            if !seen.insert(&s.name) {
+                return Err(Error::Config(format!(
+                    "mcp server {} is defined twice",
+                    s.name
+                )));
+            }
+            if s.tools.is_empty() {
+                return Err(Error::Config(format!(
+                    "mcp server {}: list its tools (metrics, check, sql)",
+                    s.name
+                )));
+            }
+        }
+        Ok(())
     }
 }
 

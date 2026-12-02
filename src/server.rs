@@ -15,6 +15,7 @@ use serde::Deserialize;
 use tokio::sync::Semaphore;
 
 use crate::config::{Config, IdentityMode, McpSettings, ServerSettings};
+use crate::config::{McpServer, ToolGroup};
 use crate::error::{Error, Result};
 use crate::identity::CatalogCredential;
 use crate::mcp::{McpCaller, McpService, SQL_SCOPE};
@@ -22,15 +23,37 @@ use crate::semantic::{self, MetricQuery, Models};
 use crate::session::Lens;
 use crate::trace::Correlation;
 
+/// Definitions that reload while serving; [`Live::get`] is the current version.
+#[derive(Debug)]
+pub struct Live<T>(std::sync::RwLock<Arc<T>>);
+
+impl<T> Live<T> {
+    fn new(v: T) -> Self {
+        Self(std::sync::RwLock::new(Arc::new(v)))
+    }
+
+    /// The current version.
+    pub fn get(&self) -> Arc<T> {
+        self.0.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn set(&self, v: T) {
+        *self.0.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(v);
+    }
+}
+
 /// Shared server state.
 #[derive(Clone)]
 pub struct AppState {
     /// The lens.
     pub lens: Lens,
-    /// Loaded Ossie models.
-    pub models: Arc<Models>,
-    /// Loaded data contracts.
-    pub contracts: Arc<crate::quality::Contracts>,
+    /// Loaded Ossie models (reloaded on change, see [`watch_definitions`]).
+    pub models: Arc<Live<Models>>,
+    /// Loaded data contracts (reloaded on change).
+    pub contracts: Arc<Live<crate::quality::Contracts>>,
+    /// The MCP servers.
+    pub mcp_servers: Arc<Vec<Arc<crate::config::McpServer>>>,
+    sources: Arc<(Vec<std::path::PathBuf>, Vec<std::path::PathBuf>)>,
     /// Lineage sinks.
     pub sinks: Arc<crate::lineage::Sinks>,
     mcp: McpSettings,
@@ -43,10 +66,28 @@ pub struct AppState {
 impl AppState {
     /// Build state from configuration (loads the Ossie models; an invalid model is an error).
     pub fn new(cfg: &Config) -> Result<Self> {
+        cfg.mcp.validate()?;
+        let lens = Lens::new(cfg)?;
+        let models = Models::load(&cfg.metrics.models)?;
+        let servers = cfg.mcp.effective(lens.identity().mode());
+        for srv in &servers {
+            for m in &srv.models {
+                if models.get(Some(m)).is_err() {
+                    return Err(Error::Config(format!(
+                        "mcp server {}: no model named {m}",
+                        srv.name
+                    )));
+                }
+            }
+        }
         Ok(Self {
-            lens: Lens::new(cfg)?,
-            models: Arc::new(Models::load(&cfg.metrics.models)?),
-            contracts: Arc::new(crate::quality::Contracts::load(&cfg.quality.contracts)?),
+            lens,
+            models: Arc::new(Live::new(models)),
+            contracts: Arc::new(Live::new(crate::quality::Contracts::load(
+                &cfg.quality.contracts,
+            )?)),
+            mcp_servers: Arc::new(servers.into_iter().map(Arc::new).collect()),
+            sources: Arc::new((cfg.metrics.models.clone(), cfg.quality.contracts.clone())),
             sinks: Arc::new(crate::lineage::Sinks::new(&cfg.lineage)?),
             mcp: cfg.mcp.clone(),
             server: cfg.server.clone(),
@@ -94,6 +135,50 @@ impl AppState {
     }
 }
 
+/// Reload models and contracts when their files change, polling every `every`. Both load or
+/// neither is swapped: a broken edit keeps the previous definitions and is logged.
+pub async fn watch_definitions(s: AppState, every: std::time::Duration) {
+    let stamp = |paths: &[std::path::PathBuf]| -> Vec<(std::path::PathBuf, Option<std::time::SystemTime>, u64)> {
+        let mut out = Vec::new();
+        let mut todo: Vec<std::path::PathBuf> = paths.to_vec();
+        while let Some(f) = todo.pop() {
+            if let Ok(rd) = std::fs::read_dir(&f) {
+                todo.extend(rd.flatten().map(|e| e.path()));
+            }
+            let m = std::fs::metadata(&f).ok();
+            out.push((f, m.as_ref().and_then(|m| m.modified().ok()), m.map_or(0, |m| m.len())));
+        }
+        out.sort();
+        out
+    };
+    let (models, contracts) = (&s.sources.0, &s.sources.1);
+    let mut last = (stamp(models), stamp(contracts));
+    let mut tick = tokio::time::interval(every);
+    loop {
+        tick.tick().await;
+        let now = (stamp(models), stamp(contracts));
+        if now == last {
+            continue;
+        }
+        last = now;
+        match (
+            Models::load(models),
+            crate::quality::Contracts::load(contracts),
+        ) {
+            (Ok(m), Ok(c)) => {
+                s.models.set(m);
+                s.contracts.set(c);
+                tracing::info!("definitions reloaded");
+                eprintln!("   reloaded models and contracts");
+            }
+            (Err(e), _) | (_, Err(e)) => {
+                tracing::warn!("definitions not reloaded: {e}");
+                eprintln!("   not reloaded, keeping the previous definitions: {e}");
+            }
+        }
+    }
+}
+
 /// Refuse to expose a lens on a public address without a deliberate identity choice.
 pub fn check_listen(cfg: &Config) -> Result<()> {
     for addr in std::iter::once(cfg.server.listen).chain(cfg.flight.listen) {
@@ -134,30 +219,40 @@ pub fn router(state: AppState) -> Router {
             // No browser origin is trusted unless configured (DNS rebinding, cross-site calls).
             cfg = cfg.enforce_origin_validation();
         }
-        let svc_state = state.clone();
-        let mcp = StreamableHttpService::new(
-            move || Ok(McpService::new(svc_state.clone())),
-            Arc::new(NeverSessionManager::default()),
-            cfg,
-        );
-        r = r
-            .route(
-                "/.well-known/oauth-protected-resource",
-                get(protected_resource),
-            )
-            .route(
-                "/.well-known/oauth-protected-resource/mcp",
-                get(protected_resource),
-            )
-            .nest_service(
-                "/mcp",
-                tower::ServiceBuilder::new()
-                    .layer(axum::middleware::from_fn_with_state(
-                        state.clone(),
-                        mcp_auth,
-                    ))
-                    .service(mcp),
+        for srv in state.mcp_servers.iter() {
+            let (svc_state, svc_server) = (state.clone(), srv.clone());
+            let mcp = StreamableHttpService::new(
+                move || Ok(McpService::new(svc_state.clone(), svc_server.clone())),
+                Arc::new(NeverSessionManager::default()),
+                cfg.clone(),
             );
+            let path = srv.path();
+            let meta = srv.clone();
+            let meta_handler = move |State(s): State<AppState>, headers: HeaderMap| {
+                let srv = meta.clone();
+                async move { protected_resource(&s, &headers, &srv) }
+            };
+            if srv.name.is_empty() {
+                r = r.route(
+                    "/.well-known/oauth-protected-resource",
+                    get(meta_handler.clone()),
+                );
+            }
+            r = r
+                .route(
+                    &format!("/.well-known/oauth-protected-resource{path}"),
+                    get(meta_handler),
+                )
+                .nest_service(
+                    &path,
+                    tower::ServiceBuilder::new()
+                        .layer(axum::middleware::from_fn_with_state(
+                            (state.clone(), srv.clone()),
+                            mcp_auth,
+                        ))
+                        .service(mcp),
+                );
+        }
     }
     #[cfg(feature = "ui")]
     {
@@ -181,50 +276,85 @@ fn base_url(s: &AppState, headers: &HeaderMap) -> String {
     format!("{scheme}://{host}")
 }
 
-/// RFC 9728 protected-resource metadata for the MCP endpoint.
-async fn protected_resource(State(s): State<AppState>, headers: HeaderMap) -> Response {
-    let base = base_url(&s, &headers);
+/// RFC 9728 protected-resource metadata for one MCP server.
+fn protected_resource(s: &AppState, headers: &HeaderMap, srv: &McpServer) -> Response {
+    let base = base_url(s, headers);
+    let mut scopes = vec![
+        srv.scope
+            .clone()
+            .unwrap_or_else(|| "berglens:metrics".into()),
+    ];
+    if srv.has(ToolGroup::Sql) {
+        scopes.push(SQL_SCOPE.into());
+    }
+    let name = if srv.name.is_empty() {
+        "berglens".to_string()
+    } else {
+        format!("berglens {}", srv.name)
+    };
     Json(serde_json::json!({
-        "resource": format!("{base}/mcp"),
+        "resource": format!("{base}{}", srv.path()),
         "authorization_servers": s.issuer.iter().collect::<Vec<_>>(),
-        "scopes_supported": ["berglens:metrics", SQL_SCOPE],
+        "scopes_supported": scopes,
         "bearer_methods_supported": ["header"],
-        "resource_name": "berglens",
+        "resource_name": name,
     }))
     .into_response()
 }
 
-/// Authenticate every MCP request before rmcp sees it.
+/// Authenticate every MCP request before rmcp sees it: the caller, the server's scope, and
+/// whether `query_sql` is theirs.
 async fn mcp_auth(
-    State(s): State<AppState>,
+    State((s, srv)): State<(AppState, Arc<McpServer>)>,
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
     let headers = req.headers().clone();
+    let meta = format!(
+        "{}/.well-known/oauth-protected-resource{}",
+        base_url(&s, &headers),
+        srv.path()
+    );
+    let challenge = |mut r: Response, error: &str, scope: Option<&str>| {
+        let scope = scope
+            .map(|x| format!(", scope=\"{x}\""))
+            .unwrap_or_default();
+        if let Ok(v) = HeaderValue::from_str(&format!(
+            "Bearer resource_metadata=\"{meta}\", error=\"{error}\"{scope}"
+        )) {
+            r.headers_mut().insert(header::WWW_AUTHENTICATE, v);
+        }
+        r
+    };
     let (corr, credential) = match s.caller(&headers).await {
         Ok(v) => v,
         Err(p) => {
-            let meta = format!(
-                "{}/.well-known/oauth-protected-resource",
-                base_url(&s, &headers)
-            );
-            let mut r = p.into_response();
-            if r.status() == StatusCode::UNAUTHORIZED
-                && let Ok(v) = HeaderValue::from_str(&format!(
-                    "Bearer resource_metadata=\"{meta}\", error=\"invalid_token\""
-                ))
-            {
-                r.headers_mut().insert(header::WWW_AUTHENTICATE, v);
-            }
-            return r;
+            let r = p.into_response();
+            return if r.status() == StatusCode::UNAUTHORIZED {
+                challenge(r, "invalid_token", None)
+            } else {
+                r
+            };
         }
     };
-    let sql = match credential.mode {
-        IdentityMode::Exchange => credential.scopes.iter().any(|x| x == SQL_SCOPE),
-        IdentityMode::Service => s.mcp.sql,
-        IdentityMode::Direct => false,
-    };
-    tracing::info!(request_id = %corr.request_id, "mcp request");
+    if let (Some(scope), IdentityMode::Exchange) = (&srv.scope, credential.mode)
+        && !credential.scopes.iter().any(|x| x == scope)
+    {
+        let p = Problem::new(
+            Error::Unauthorized(format!("this MCP server needs the {scope} scope")),
+            &corr,
+        );
+        let mut r = p.into_response();
+        *r.status_mut() = StatusCode::FORBIDDEN;
+        return challenge(r, "insufficient_scope", Some(scope));
+    }
+    let sql = srv.has(ToolGroup::Sql)
+        && match credential.mode {
+            IdentityMode::Exchange => credential.scopes.iter().any(|x| x == SQL_SCOPE),
+            IdentityMode::Service => true,
+            IdentityMode::Direct => false,
+        };
+    tracing::info!(request_id = %corr.request_id, server = %srv.path(), "mcp request");
     let mut req = req;
     req.extensions_mut().insert(McpCaller {
         credential,
@@ -293,7 +423,7 @@ async fn table_facts(
     let pick = |k: &str| props.get(k).cloned();
     let full = t.display_name();
     let contracts: Vec<serde_json::Value> = s
-        .contracts
+        .contracts.get()
         .targets(None, Some(&full))
         .into_iter()
         .map(|(c, o, _, _)| {
@@ -304,6 +434,7 @@ async fn table_facts(
     let owner = pick("owner").or_else(|| pick("comment.owner"));
     let metrics: Vec<String> = s
         .models
+        .get()
         .all()
         .iter()
         .flat_map(|m| {
@@ -399,7 +530,14 @@ async fn run_checks(
     let _slot = s.slot(&corr).await?;
     let reports = s
         .lens
-        .check(&s.contracts, contract, table, reference, cred, corr.clone())
+        .check(
+            &s.contracts.get(),
+            contract,
+            table,
+            reference,
+            cred,
+            corr.clone(),
+        )
         .await
         .map_err(|e| Problem::new(e, &corr))?;
     s.sinks
@@ -484,7 +622,7 @@ pub async fn schedule_checks(s: AppState, every: std::time::Duration) {
     let mut tick = tokio::time::interval(every);
     loop {
         tick.tick().await;
-        for (c, o, ns, tbl) in s.contracts.targets(None, None) {
+        for (c, o, ns, tbl) in s.contracts.get().targets(None, None) {
             let name = format!("{}.{tbl}", ns.join("."));
             // Freshness changes while nothing commits: such tables are checked every tick.
             let timely = c.has_timeliness(o);
@@ -508,7 +646,7 @@ pub async fn schedule_checks(s: AppState, every: std::time::Duration) {
             }
             match s
                 .lens
-                .check(&s.contracts, None, Some(&name), None, cred, corr)
+                .check(&s.contracts.get(), None, Some(&name), None, cred, corr)
                 .await
             {
                 Ok(reports) => {
@@ -530,8 +668,8 @@ struct MetricsListQuery {
 
 async fn metrics_list(State(s): State<AppState>, Query(q): Query<MetricsListQuery>) -> Response {
     Json(serde_json::json!({
-        "metrics": semantic::list(&s.models, q.model.as_deref()),
-        "verified_queries": semantic::verified_queries(&s.models, q.model.as_deref()),
+        "metrics": semantic::list(&s.models.get(), q.model.as_deref()),
+        "verified_queries": semantic::verified_queries(&s.models.get(), q.model.as_deref()),
     }))
     .into_response()
 }
@@ -557,8 +695,8 @@ async fn metrics_explain(
         headers.get("x-request-id").and_then(|v| v.to_str().ok()),
     );
     match metric_body(&body).and_then(|(m, q)| {
-        semantic::explain(&s.models, m.as_deref(), &q).map(|(model, l)| {
-            let verified = semantic::verified(&s.models, Some(&model), &q);
+        semantic::explain(&s.models.get(), m.as_deref(), &q).map(|(model, l)| {
+            let verified = semantic::verified(&s.models.get(), Some(&model), &q);
             (model, l, verified)
         })
     }) {
@@ -586,7 +724,7 @@ async fn metrics_query(
     };
     match s
         .lens
-        .metric(&s.models, model.as_deref(), &q, cred, corr.clone())
+        .metric(&s.models.get(), model.as_deref(), &q, cred, corr.clone())
         .await
     {
         Ok(a) => {
@@ -622,8 +760,8 @@ pub async fn serve(cfg: Config) -> Result<()> {
     );
     eprintln!("   catalog  {catalog}");
     eprintln!("   identity {mode}");
-    let models = state
-        .models
+    let loaded = state.models.get();
+    let models = loaded
         .all()
         .iter()
         .map(|m| m.name.as_str())
@@ -637,18 +775,35 @@ pub async fn serve(cfg: Config) -> Result<()> {
         }
     );
     if state.mcp_enabled() {
-        eprintln!("   mcp      http://{addr}/mcp");
+        for srv in state.mcp_servers.iter() {
+            let tools: Vec<&str> = srv
+                .tools
+                .iter()
+                .map(|t| match t {
+                    ToolGroup::Metrics => "metrics",
+                    ToolGroup::Check => "check",
+                    ToolGroup::Sql => "sql",
+                })
+                .collect();
+            eprintln!(
+                "   mcp      http://{addr}{} ({})",
+                srv.path(),
+                tools.join(", ")
+            );
+        }
     } else if cfg.mcp.enabled {
         eprintln!(
             "   mcp      off — needs --identity exchange or service (MCP forbids token passthrough)"
         );
     }
     if let Some(every) = cfg.quality.interval {
-        if state.lens.identity().mode() == IdentityMode::Service && !state.contracts.is_empty() {
+        if state.lens.identity().mode() == IdentityMode::Service
+            && !state.contracts.get().is_empty()
+        {
             eprintln!(
                 "   quality  every {} ({} contract(s))",
                 humantime::format_duration(every),
-                state.contracts.all().len()
+                state.contracts.get().all().len()
             );
             tokio::spawn(schedule_checks(state.clone(), every));
         } else {
@@ -667,6 +822,10 @@ pub async fn serve(cfg: Config) -> Result<()> {
     }
     let probe = state.clone();
     tokio::spawn(async move { probe_ready(probe).await });
+    tokio::spawn(watch_definitions(
+        state.clone(),
+        std::time::Duration::from_secs(2),
+    ));
     axum::serve(listener, router(state))
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;

@@ -145,7 +145,7 @@ async fn sql_tool_needs_the_scope_on_every_call() {
         !lake
             .recorded()
             .iter()
-            .any(|x| x.path.ends_with("/tables/orders")),
+            .any(|x| x.path.ends_with("/namespaces/sales/tables/orders")),
         "no SQL ran"
     );
     let sam = token_with_scope(

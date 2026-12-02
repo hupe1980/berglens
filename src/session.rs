@@ -119,6 +119,13 @@ impl Lens {
         &self.budget
     }
 
+    /// The same lens with a lower row cap (never a higher one).
+    pub fn with_rows(&self, rows: u64) -> Self {
+        let mut l = self.clone();
+        l.budget.rows = l.budget.rows.min(rows.max(1));
+        l
+    }
+
     /// Run one read statement.
     pub async fn query(
         &self,
