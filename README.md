@@ -30,8 +30,8 @@ what it read. It never writes your tables.
 - 📊 **Metrics defined once.** Ask `total_revenue by region`; berglens follows Ossie's semantics —
   the model's joins, no double counting, no lost rows — and answers an ambiguous question with the
   spec's error code instead of a guess.
-- 🤖 **Agents, safely.** An MCP server with `list_metrics`, `search`, `explain` and `query_metric`,
-  under each user's identity. Raw SQL only with its own scope. No language model inside.
+- 🤖 **Agents, safely.** An MCP server with `list_metrics`, `search`, `explain`, `query_metric` and
+  `check_table` (is this table fresh and sound?), under each user's identity. Raw SQL only with its own scope. No language model inside.
 - ✅ **Contracts as tests, results as lineage.** `berglens check` runs your ODCS rules and fails CI on
   a blocking failure, and `--ref audit` checks a branch before you publish it (write-audit-publish).
   Freshness SLAs and row-count changes come from Iceberg's own snapshot history. Every run is an

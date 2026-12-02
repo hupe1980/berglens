@@ -1,6 +1,6 @@
 +++
 title = "MCP for AI agents"
-description = "Connect Claude, ChatGPT or any MCP client to berglens: governed metrics, search over names, synonyms and values, and SQL behind its own scope — every call under the user's identity."
+description = "Connect Claude, ChatGPT or any MCP client to berglens: governed metrics, search over names, synonyms and values, data-contract verdicts, and SQL behind its own scope — every call under the user's identity."
 weight = 12
 +++
 
@@ -17,11 +17,17 @@ berglens itself calls no language model.
 | `search` | metrics and fields by name, description or synonym; dimension values containing the text ("Germany") |
 | `explain` | the SQL a metric question becomes, and any assumptions — without running it |
 | `query_metric` | rows and provenance for `{dimensions, metrics, filter}` |
+| `check_table` | can this table be trusted right now? Its contract's verdict — rules, freshness, volume change — on the current snapshot or a `ref` (listed when [contracts](@/docs/quality.md) are loaded) |
 | `query_sql` | one read-only SQL statement — **only** with scope `berglens:sql` |
 
 All tools are read-only, declare input and output schemas, and return structured results. Errors are
 tool results with a code — an Ossie code such as `E_AMBIGUOUS_PATH`, or `forbidden` — so the agent can
 fix its call. Value search runs as the user, so a masked column is only searchable in its masked form.
+
+`check_table` lets an agent say "this table last updated 3 days ago, past its 1-day SLA" instead of
+answering from stale data. It returns `publishable`, the blocking `failed` rules and every result
+with `actual`, `expected` and `unit`, all computed over the user's own rows. The SQL it runs comes
+from your contracts, not from the agent, so it needs no SQL scope.
 
 ## Connecting
 

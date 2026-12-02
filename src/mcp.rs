@@ -1,7 +1,7 @@
 //! The MCP endpoint: governed metrics for agents.
 //!
-//! Five read-only tools — `list_metrics`, `search`, `explain`, `query_metric` and, with the SQL
-//! scope, `query_sql`. The endpoint is stateless: an axum layer in front of it authenticates every
+//! Read-only tools — `list_metrics`, `search`, `explain`, `query_metric`, `check_table` when data
+//! contracts are loaded and, with the SQL scope, `query_sql`. The endpoint is stateless: an axum layer in front of it authenticates every
 //! HTTP request and places the caller in the request extensions, which rmcp hands to the handler.
 //! Nothing about a caller outlives its request.
 
@@ -87,7 +87,7 @@ fn table_schema() -> Value {
     })
 }
 
-fn tools(sql: bool) -> Vec<Tool> {
+fn tools(sql: bool, contracts: bool) -> Vec<Tool> {
     let ro = ToolAnnotations::from_raw(None, Some(true), Some(false), Some(true), Some(false));
     let mut v = vec![
         Tool::new(
@@ -119,6 +119,23 @@ fn tools(sql: bool) -> Vec<Tool> {
         .with_raw_output_schema(obj(table_schema()))
         .with_annotations(ro.clone()),
     ];
+    if contracts {
+        v.push(
+            Tool::new(
+                "check_table",
+                "Can this table be trusted right now? Runs its data contract — rules, freshness, volume change — and returns publishable plus every result with actual and expected values. Call it before relying on a table; pass ref (a branch, tag or snapshot id) to judge a staged write before it is published.",
+                obj(json!({"type": "object", "properties": {
+                    "table": {"type": "string", "description": "namespace.table"},
+                    "ref": {"type": "string", "description": "branch, tag or snapshot id; the current snapshot when omitted"}
+                }, "required": ["table"], "additionalProperties": false})),
+            )
+            .with_raw_output_schema(obj(json!({"type": "object", "properties": {
+                "table": {"type": "string"}, "ref": {"type": ["string", "null"]}, "snapshot_id": {"type": ["string", "null"]},
+                "publishable": {"type": "boolean"}, "failed": {"type": "array"}, "results": {"type": "array"}, "restricted": {"type": "boolean"}
+            }, "required": ["table", "publishable", "failed", "results"]})))
+            .with_annotations(ro.clone()),
+        );
+    }
     if sql {
         v.push(
             Tool::new(
@@ -189,6 +206,18 @@ fn split_query(args: &JsonObject) -> Result<(Option<String>, MetricQuery), Box<C
         .map_err(|e| Box::new(failure(e.code, e.message)))
 }
 
+/// The tables the loaded contracts cover, for an error that names the fix.
+fn covered(c: &crate::quality::Contracts) -> String {
+    let mut t: Vec<String> = c
+        .targets(None, None)
+        .into_iter()
+        .map(|(_, _, ns, tbl)| format!("{}.{tbl}", ns.join(".")))
+        .collect();
+    t.sort();
+    t.dedup();
+    t.join(", ")
+}
+
 impl McpService {
     async fn run(&self, name: &str, args: JsonObject, c: McpCaller) -> CallToolResult {
         let s = &self.state;
@@ -255,6 +284,52 @@ impl McpService {
                     Err(e) => from_error(e),
                 }
             }
+            "check_table" => {
+                let Some(table) = args.get("table").and_then(Value::as_str) else {
+                    return failure(
+                        "invalid-arguments",
+                        "check_table needs a table (namespace.table)".into(),
+                    );
+                };
+                let reference = args.get("ref").and_then(Value::as_str);
+                if s.contracts.targets(None, Some(table)).is_empty() {
+                    return failure(
+                        "no-contract",
+                        format!(
+                            "no data contract covers {table}; contracts cover: {}",
+                            covered(&s.contracts)
+                        ),
+                    );
+                }
+                match s
+                    .lens
+                    .check(
+                        &s.contracts,
+                        None,
+                        Some(table),
+                        reference,
+                        c.credential,
+                        c.correlation,
+                    )
+                    .await
+                {
+                    Ok(reports) => {
+                        s.sinks
+                            .emit(&reports, s.lens.catalog().base().as_str())
+                            .await;
+                        let mut v = crate::server::verdict_json(table, reference, &reports);
+                        v["results"] = json!(
+                            reports
+                                .iter()
+                                .flat_map(|r| r.results.iter())
+                                .collect::<Vec<_>>()
+                        );
+                        v["restricted"] = json!(reports.iter().any(|r| r.restricted));
+                        success(v)
+                    }
+                    Err(e) => from_error(e),
+                }
+            }
             other => failure("unknown-tool", format!("no tool named {other}")),
         }
     }
@@ -267,7 +342,8 @@ impl ServerHandler for McpService {
             .with_instructions(
                 "berglens answers questions over an Iceberg lakehouse under the user's own permissions. \
                  Use search or list_metrics to find metrics and dimensions, explain to check a query, \
-                 and query_metric to get numbers. Errors carry codes and remedies; fix the query and retry.",
+                 and query_metric to get numbers. check_table tells whether a table's data can be trusted \
+                 (contract rules, freshness, volume). Errors carry codes and remedies; fix the query and retry.",
             )
     }
 
@@ -277,7 +353,8 @@ impl ServerHandler for McpService {
         context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, rmcp::ErrorData> {
         let sql = caller(&context).is_some_and(|c| c.sql);
-        Ok(ListToolsResult::with_all_items(tools(sql)))
+        let contracts = !self.state.contracts.is_empty();
+        Ok(ListToolsResult::with_all_items(tools(sql, contracts)))
     }
 
     async fn call_tool(

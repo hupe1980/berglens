@@ -368,3 +368,137 @@ async fn masked_values_are_not_searchable_and_budgets_apply() {
         1
     );
 }
+
+fn names(list: &Value) -> Vec<String> {
+    list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// An agent asks whether a table can be trusted — as its user, on main or a staged branch.
+#[tokio::test]
+async fn check_table_gives_the_verdict_under_the_callers_identity() {
+    let lake = Lake::new().await;
+    lake.policy("exchanged-ann", Policy::default());
+    lake.policy(
+        "exchanged-sam",
+        Policy {
+            restrictions: Some(json!({"required-row-filter": {"type": "eq", "left": {"type": "reference", "id": 2}, "right": "a"}})),
+            only_table: Some("events".into()),
+            ..Default::default()
+        },
+    );
+    let mut c = exchange(&lake);
+    c.quality.contracts = vec![
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/support/events.odcs.yaml"
+        )
+        .into(),
+    ];
+    let base = spawn(&c).await;
+    let ann = token(&lake.issuer(), AUDIENCE, "ann", 300);
+    let (_, _, list) = rpc(&base, Some(&ann), "tools/list", json!({}), None).await;
+    assert!(names(&list).contains(&"check_table".to_string()), "{list}");
+
+    let (_, _, main) = rpc(
+        &base,
+        Some(&ann),
+        "tools/call",
+        call("check_table", json!({"table": "sales.events"})),
+        None,
+    )
+    .await;
+    let v = &main["result"]["structuredContent"];
+    assert_eq!(v["publishable"], true, "{main}");
+    assert!(
+        v["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["rule"] == "events.fresh")
+    );
+
+    let (_, _, audit) = rpc(
+        &base,
+        Some(&ann),
+        "tools/call",
+        call(
+            "check_table",
+            json!({"table": "sales.events", "ref": "audit"}),
+        ),
+        None,
+    )
+    .await;
+    let v = &audit["result"]["structuredContent"];
+    assert_eq!(
+        (v["publishable"].clone(), v["ref"].clone()),
+        (json!(false), json!("audit")),
+        "{audit}"
+    );
+    let failed: Vec<&str> = v["failed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["rule"].as_str().unwrap())
+        .collect();
+    assert_eq!(failed, ["events.rows", "events.max_id"]);
+    assert_eq!(v["restricted"], false);
+
+    // Sam's catalog shows only kind = 'a': the counts are Sam's.
+    let sam = token(&lake.issuer(), AUDIENCE, "sam", 300);
+    let (_, _, r) = rpc(
+        &base,
+        Some(&sam),
+        "tools/call",
+        call(
+            "check_table",
+            json!({"table": "sales.events", "ref": "audit"}),
+        ),
+        None,
+    )
+    .await;
+    let v = &r["result"]["structuredContent"];
+    assert_eq!(v["restricted"], true, "{r}");
+    let rows = v["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["rule"] == "events.rows")
+        .unwrap();
+    assert_eq!(
+        (rows["actual"].clone(), rows["source"].clone()),
+        (json!(3.0), json!("scan"))
+    );
+
+    let (_, _, r) = rpc(
+        &base,
+        Some(&ann),
+        "tools/call",
+        call("check_table", json!({"table": "sales.orders"})),
+        None,
+    )
+    .await;
+    assert_eq!(r["result"]["isError"], true);
+    assert_eq!(
+        r["result"]["structuredContent"]["error"]["code"], "no-contract",
+        "{r}"
+    );
+    assert!(
+        r.to_string().contains("sales.events"),
+        "names what is covered"
+    );
+}
+
+#[tokio::test]
+async fn check_table_is_not_listed_without_contracts() {
+    let lake = Lake::new().await;
+    lake.policy("exchanged-ann", Policy::default());
+    let base = spawn(&exchange(&lake)).await;
+    let ann = token(&lake.issuer(), AUDIENCE, "ann", 300);
+    let (_, _, list) = rpc(&base, Some(&ann), "tools/list", json!({}), None).await;
+    assert!(!names(&list).contains(&"check_table".to_string()));
+}

@@ -11,7 +11,7 @@ weight = 3
 - Iceberg read restrictions: the row filter and all nine projection actions, fail-closed.
 - Identity: `direct`, `exchange` (RFC 8693), `service`; request ids and trace context on every call.
 - Metrics: Apache Ossie wide-table queries with all 17 error codes.
-- MCP server: five tools, scope-gated SQL, protected-resource metadata.
+- MCP server: metric tools, `check_table`, scope-gated SQL, protected-resource metadata.
 - Arrow Flight SQL; Grafana through the HTTP API.
 - ODCS data-contract checks, freshness/frequency/retention SLAs, row-count change from the parent
   snapshot, verdict API, write-audit-publish checks on branches, scheduler, OpenLineage events.

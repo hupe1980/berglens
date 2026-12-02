@@ -447,29 +447,34 @@ async fn quality_verdict(
 ) -> Response {
     match run_checks(&s, &headers, None, Some(&q.table), q.reference.as_deref()).await {
         Ok((corr, reports)) => {
-            let failed: Vec<&crate::quality::RuleResult> = reports
-                .iter()
-                .flat_map(|r| r.results.iter())
-                .filter(|x| {
-                    x.blocking
-                        && matches!(
-                            x.status,
-                            crate::quality::Status::Failed | crate::quality::Status::Error
-                        )
-                })
-                .collect();
-            let body = serde_json::json!({
-                "table": q.table,
-                "ref": q.reference,
-                "snapshot_id": reports.first().and_then(|r| r.snapshot_id).map(|s| s.to_string()),
-                "publishable": failed.is_empty(),
-                "failed": failed,
-                "contracts": reports.iter().map(|r| &r.contract).collect::<Vec<_>>(),
-            });
+            let body = verdict_json(&q.table, q.reference.as_deref(), &reports);
             with_correlation(Json(body).into_response(), &corr)
         }
         Err(p) => p.into_response(),
     }
+}
+
+/// A verdict: is the checked snapshot publishable, and which blocking rules say no. Shared by the
+/// HTTP verdict and the MCP `check_table` tool.
+pub fn verdict_json(
+    table: &str,
+    reference: Option<&str>,
+    reports: &[crate::quality::TableReport],
+) -> serde_json::Value {
+    use crate::quality::Status;
+    let failed: Vec<&crate::quality::RuleResult> = reports
+        .iter()
+        .flat_map(|r| r.results.iter())
+        .filter(|x| x.blocking && matches!(x.status, Status::Failed | Status::Error))
+        .collect();
+    serde_json::json!({
+        "table": table,
+        "ref": reference,
+        "snapshot_id": reports.first().and_then(|r| r.snapshot_id).map(|s| s.to_string()),
+        "publishable": failed.is_empty(),
+        "failed": failed,
+        "contracts": reports.iter().map(|r| &r.contract).collect::<Vec<_>>(),
+    })
 }
 
 /// Re-check tables whose snapshot changed — and tables with a freshness SLA every time — as the
