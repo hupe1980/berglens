@@ -297,7 +297,7 @@ async fn table_facts(
         .targets(None, Some(&full))
         .into_iter()
         .map(|(c, o, _, _)| {
-            let rules = o.quality.len() + o.properties.iter().map(|p| p.quality.len() + usize::from(p.required) + usize::from(p.unique)).sum::<usize>();
+            let rules = o.quality.len() + c.checked_slas(o) + o.properties.iter().map(|p| p.quality.len() + usize::from(p.required) + usize::from(p.unique)).sum::<usize>();
             serde_json::json!({"id": c.id.clone().or_else(|| c.name.clone()), "version": c.version, "object": o.name, "rules": rules})
         })
         .collect();
@@ -472,14 +472,17 @@ async fn quality_verdict(
     }
 }
 
-/// Re-check tables whose snapshot changed, as the service identity.
+/// Re-check tables whose snapshot changed — and tables with a freshness SLA every time — as the
+/// service identity.
 pub async fn schedule_checks(s: AppState, every: std::time::Duration) {
     let mut last: std::collections::HashMap<String, Option<i64>> = Default::default();
     let mut tick = tokio::time::interval(every);
     loop {
         tick.tick().await;
-        for (_, _, ns, tbl) in s.contracts.targets(None, None) {
+        for (c, o, ns, tbl) in s.contracts.targets(None, None) {
             let name = format!("{}.{tbl}", ns.join("."));
+            // Freshness changes while nothing commits: such tables are checked every tick.
+            let timely = c.has_timeliness(o);
             let corr = Correlation::new(None, None);
             let Ok(cred) = s.lens.identity().for_cli(&corr).await else {
                 continue;
@@ -495,7 +498,7 @@ pub async fn schedule_checks(s: AppState, every: std::time::Duration) {
                     continue;
                 }
             };
-            if last.get(&name) == Some(&snap) {
+            if !timely && last.get(&name) == Some(&snap) {
                 continue;
             }
             match s

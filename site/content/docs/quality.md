@@ -1,6 +1,6 @@
 +++
 title = "Data contracts and lineage"
-description = "Run ODCS data-contract rules against Iceberg tables with berglens: CI exit codes, a publishable verdict for pipelines, write-audit-publish checks on branches, metadata-first row counts, and OpenLineage events with data-quality assertions."
+description = "Run ODCS data-contract rules against Iceberg tables with berglens: freshness and volume checks, CI exit codes, a publishable verdict for pipelines, write-audit-publish checks on branches, metadata-first row counts, and OpenLineage events with data-quality assertions."
 weight = 22
 +++
 
@@ -46,7 +46,56 @@ Comparisons: `mustBe`, `mustNotBe`, `mustBeGreaterThan`, `mustBeGreaterOrEqualTo
 `DELETE`, a read of a file. Checks run under the caller's identity and restrictions, read-only.
 
 Every rule reads the same snapshot: the one the report names. Row counts come from that
-snapshot's metadata only when they are exact: no delete files and no restrictions on the caller. Every result says whether it came from `metadata` or a `scan`.
+snapshot's metadata only when they are exact: no delete files and no restrictions on the caller.
+Every result says whether it came from `metadata` or a `scan`.
+
+## Freshness, update frequency and retention
+
+ODCS puts service levels in `slaProperties`. berglens checks the three that are about the data:
+
+```yaml
+slaProperties:
+  - {property: latency, value: 1, unit: d}                        # last commit at most a day ago
+  - {property: latency, value: 2, unit: h, element: orders.ts}    # newest ts at most 2 h old
+  - {property: frequency, value: 1, unit: d}                      # committed at least daily
+  - {property: retention, value: 7, unit: y, element: orders.ts}  # nothing older than 7 years
+```
+
+| Property | Measures | Source |
+|---|---|---|
+| `latency` (`freshness`, `ly`) | now − the newest `element`; without an element, now − the snapshot's commit | scan / metadata |
+| `frequency` (`fy`) | now − the snapshot's commit | metadata |
+| `retention` (`re`) | now − the oldest `element` (an element is required) | scan |
+
+Units: `s`, `min`, `h`, `d`, `w`, `mo` (30 days), `y` (365 days), and their spelled-out forms.
+`element` is `object.column`, or just the column in a one-object contract; it may be a date or a
+timestamp. The age is reported in the SLA's unit (`3.2 d`). An unknown unit, a missing value or an
+element berglens cannot resolve is an error. Other SLA properties, such as availability, are not
+about the data, so berglens does not check them.
+
+A table that stops committing never gets a new snapshot. The [scheduler](#scheduled-checks-and-lineage)
+therefore re-checks tables with a freshness SLA on every interval, not only when they change.
+
+## Volume changes
+
+A write that drops half the rows, or loads a file twice, passes every rule that looks at single
+values. Iceberg already keeps the table's history, so berglens compares each snapshot with its
+parent. ODCS leaves room for tools in `type: custom`:
+
+```yaml
+quality:
+  - type: custom
+    engine: berglens
+    implementation: rowCountChange
+    unit: percent            # or rows (the default)
+    mustBeBetween: [0, 50]   # a write adds at most half again; nothing disappears
+```
+
+The change is `rows now − rows in the parent snapshot` (or that as a percent of the parent). It
+needs a comparison. The first snapshot has no parent, so the rule is skipped there. Counts come
+from metadata when they are exact. A caller under restrictions gets both snapshots scanned and
+counts only their own rows. Checked with `--ref audit`, it measures exactly what the staged
+write would change.
 
 ## A verdict for pipelines
 
@@ -77,7 +126,7 @@ On the [table page](@/docs/ui.md), each branch and tag has its own **Check**.
 ## Scheduled checks and lineage
 
 With `--identity service` and `quality.interval = "15m"`, `serve` re-checks a table whenever its
-snapshot changes. Every run — scheduled, CLI or HTTP — is emitted as an
+snapshot changes. A table with a freshness SLA is re-checked on every interval. Every run — scheduled, CLI or HTTP — is emitted as an
 [OpenLineage](https://openlineage.io/) `RunEvent` whose input dataset carries the snapshot as its
 version and the results as `dataQualityAssertions` (aggregates only, never sample values):
 

@@ -117,6 +117,8 @@ export interface RuleResult {
   status: "passed" | "failed" | "error" | "skipped";
   actual?: number;
   expected: string;
+  /** "percent", "rows", or an SLA's time unit ("d", "h", …). */
+  unit?: string;
   source: "metadata" | "scan";
   message?: string;
 }

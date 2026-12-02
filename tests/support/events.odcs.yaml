@@ -15,3 +15,6 @@ schema:
     quality:
       - {id: events.rows, metric: rowCount, mustBeLessOrEqualTo: 6}
       - {id: events.max_id, type: sql, query: "SELECT MAX(id) FROM {object}", mustBeLessOrEqualTo: 6}
+      - {id: events.volume, type: custom, engine: berglens, implementation: rowCountChange, unit: percent, mustBeBetween: [0, 100], description: A write may add up to as many rows as the table had}
+slaProperties:
+  - {id: events.fresh, property: latency, value: 1, unit: d}

@@ -39,7 +39,8 @@ pub struct Config {
 pub struct QualitySettings {
     /// ODCS files, or directories scanned for `*.odcs.{yaml,yml}`.
     pub contracts: Vec<PathBuf>,
-    /// Re-check tables whose snapshot changed at this interval (service identity only).
+    /// Re-check, at this interval, tables whose snapshot changed and tables with a freshness SLA
+    /// (service identity only).
     #[serde(default, with = "opt_duration")]
     pub interval: Option<Duration>,
 }

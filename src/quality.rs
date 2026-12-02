@@ -14,6 +14,9 @@ use arrow::datatypes::DataType;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use iceberg::spec::SnapshotRef;
+
+use crate::catalog::LoadedTable;
 use crate::error::{Error, Result};
 use crate::identity::CatalogCredential;
 use crate::semantic::expr::{quoted, string_literal};
@@ -45,6 +48,141 @@ pub struct Contract {
     /// Schema objects (tables).
     #[serde(default)]
     pub schema: Vec<SchemaObject>,
+    /// Service-level agreements; `latency`, `frequency` and `retention` are checked.
+    #[serde(default)]
+    pub sla_properties: Vec<Sla>,
+}
+
+/// An ODCS `slaProperties` entry.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Sla {
+    /// Stable id.
+    #[serde(default)]
+    pub id: Option<String>,
+    /// `latency`, `frequency`, `retention`, … (case-insensitive, with ODCS abbreviations).
+    pub property: String,
+    /// The agreed value (a number of `unit`s).
+    #[serde(default)]
+    pub value: Option<Value>,
+    /// `d`, `h`, `y`, …
+    #[serde(default)]
+    pub unit: Option<String>,
+    /// `object.column` (or `column` in a one-object contract).
+    #[serde(default)]
+    pub element: Option<String>,
+}
+
+/// The SLA properties berglens can measure on a table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Timeliness {
+    /// Age of the newest data (or of the last commit without an element).
+    Latency,
+    /// Time since the last commit.
+    Frequency,
+    /// Age of the oldest data.
+    Retention,
+}
+
+impl Timeliness {
+    fn parse(property: &str) -> Option<Self> {
+        Some(match property.to_ascii_lowercase().as_str() {
+            "latency" | "ly" | "freshness" => Self::Latency,
+            "frequency" | "fy" => Self::Frequency,
+            "retention" | "re" => Self::Retention,
+            _ => return None,
+        })
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Latency => "latency",
+            Self::Frequency => "frequency",
+            Self::Retention => "retention",
+        }
+    }
+}
+
+/// An age for people: `42 s`, `12 min`, `3.5 h`, `323 d`.
+pub fn human_age(secs: f64) -> String {
+    match secs.abs() {
+        s if s < 60.0 => format!("{secs:.0} s"),
+        s if s < 3_600.0 => format!("{:.0} min", secs / 60.0),
+        s if s < 86_400.0 => format!("{:.1} h", secs / 3_600.0),
+        _ => format!("{:.1} d", secs / 86_400.0),
+    }
+}
+
+/// Seconds in one `unit` (ISO-style abbreviations; a month is 30 days, a year 365).
+pub fn unit_seconds(unit: &str) -> Option<f64> {
+    const D: f64 = 86_400.0;
+    Some(match unit.to_ascii_lowercase().as_str() {
+        "s" | "sec" | "second" | "seconds" => 1.0,
+        "min" | "minute" | "minutes" => 60.0,
+        "h" | "hr" | "hour" | "hours" => 3_600.0,
+        "d" | "day" | "days" => D,
+        "w" | "wk" | "week" | "weeks" => 7.0 * D,
+        "mo" | "month" | "months" => 30.0 * D,
+        "y" | "yr" | "year" | "years" => 365.0 * D,
+        _ => return None,
+    })
+}
+
+impl Contract {
+    /// Whether an SLA applies to `o`, and on which column: `None` when it names another object.
+    fn sla_target(
+        &self,
+        o: &SchemaObject,
+        sla: &Sla,
+    ) -> Option<std::result::Result<Option<String>, String>> {
+        let Some(e) = sla.element.as_deref().map(str::trim) else {
+            return Some(Ok(None));
+        };
+        let column = |name: &str| {
+            o.properties
+                .iter()
+                .find(|p| p.name == name)
+                .map_or(name, Property::column)
+                .to_string()
+        };
+        match e.split_once('.') {
+            Some((obj, col)) => {
+                let is = |x: &SchemaObject| {
+                    x.name == obj
+                        || x.physical_name
+                            .as_deref()
+                            .is_some_and(|p| p.rsplit('.').next() == Some(obj))
+                };
+                if is(o) {
+                    Some(Ok(Some(column(col))))
+                } else if self.schema.iter().any(is) {
+                    None
+                } else {
+                    Some(Err(format!("element {e} names no object of this contract")))
+                }
+            }
+            None if self.schema.len() == 1 => Some(Ok(Some(column(e)))),
+            None => Some(Err(format!(
+                "element {e} must be object.column: the contract has several objects"
+            ))),
+        }
+    }
+
+    /// How many SLAs berglens checks on `o`.
+    pub fn checked_slas(&self, o: &SchemaObject) -> usize {
+        self.sla_properties
+            .iter()
+            .filter(|s| Timeliness::parse(&s.property).is_some() && self.sla_target(o, s).is_some())
+            .count()
+    }
+
+    /// Whether any timeliness SLA applies to `o` (the scheduler re-checks those every interval).
+    pub fn has_timeliness(&self, o: &SchemaObject) -> bool {
+        self.sla_properties.iter().any(|s| {
+            Timeliness::parse(&s.property).is_some_and(|k| k != Timeliness::Retention)
+                && self.sla_target(o, s).is_some()
+        })
+    }
 }
 
 /// A server entry.
@@ -139,6 +277,12 @@ pub struct Rule {
     /// Description.
     #[serde(default)]
     pub description: Option<String>,
+    /// For `type: custom`: the engine that runs it (`berglens` for berglens's own rules).
+    #[serde(default)]
+    pub engine: Option<String>,
+    /// For `type: custom`: what to run (`rowCountChange`).
+    #[serde(default)]
+    pub implementation: Option<Value>,
     #[serde(default)]
     must_be: Option<Value>,
     #[serde(default)]
@@ -198,6 +342,9 @@ pub struct RuleResult {
     pub expected: String,
     /// `metadata` or `scan`.
     pub source: &'static str,
+    /// Unit of `actual` and `expected`: `percent`, `rows`, or an SLA's time unit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
     /// Why it errored or was skipped.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
@@ -365,6 +512,17 @@ fn num(v: &Value) -> Option<f64> {
 type Check = Box<dyn Fn(f64) -> bool + Send>;
 
 impl Rule {
+    fn has_expectation(&self) -> bool {
+        self.must_be.is_some()
+            || self.must_not_be.is_some()
+            || self.must_be_between.is_some()
+            || self.must_not_be_between.is_some()
+            || self.must_be_greater_than.is_some()
+            || self.must_be_greater_or_equal_to.is_some()
+            || self.must_be_less_than.is_some()
+            || self.must_be_less_or_equal_to.is_some()
+    }
+
     /// `(expectation text, check)`. Library metrics default to `= 0`, rowCount to `> 0`.
     fn expectation(&self, default_zero: bool) -> (String, Check) {
         if let Some(v) = self.must_be.as_ref().and_then(num) {
@@ -423,6 +581,8 @@ enum Plan {
     Value(String),
     /// rowCount: metadata when exact, else this SQL.
     RowCount(String),
+    /// Row-count change from the parent snapshot (`custom`, engine `berglens`).
+    RowCountChange,
     /// Not executable.
     Skip(String),
     /// Invalid rule.
@@ -448,6 +608,26 @@ fn compile(rule: &Rule, table: &str, column: Option<&str>, object: &SchemaObject
         "text"
     });
     match kind {
+        "custom"
+            if rule.engine.as_deref() == Some("berglens")
+                && rule.implementation.as_ref().and_then(Value::as_str)
+                    == Some("rowCountChange") =>
+        {
+            return if rule.has_expectation() {
+                Plan::RowCountChange
+            } else {
+                Plan::Invalid("rowCountChange needs a comparison (mustBeBetween, …)".into())
+            };
+        }
+        "custom" if rule.engine.as_deref() == Some("berglens") => {
+            return Plan::Invalid(format!(
+                "unknown berglens rule {}; berglens implements rowCountChange",
+                rule.implementation
+                    .as_ref()
+                    .map(Value::to_string)
+                    .unwrap_or_default()
+            ));
+        }
         "text" | "custom" => {
             return Plan::Skip(format!("{kind} rules are not executable by berglens"));
         }
@@ -555,7 +735,40 @@ fn compile(rule: &Rule, table: &str, column: Option<&str>, object: &SchemaObject
     }
 }
 
+/// `"iceberg"."ns"."table"`, or `"…"."table@<id>"` pinned to a snapshot.
+fn pinned(ns: &[String], tbl: &str, snapshot: Option<i64>) -> String {
+    let name = match snapshot {
+        Some(id) => format!("{tbl}@{id}"),
+        None => tbl.to_string(),
+    };
+    format!(
+        "{}.{}.{}",
+        quoted(CATALOG_NAME),
+        quoted(&ns.join(".")),
+        quoted(&name)
+    )
+}
+
+/// The snapshot's row count from its summary, when that is exact for this caller: no
+/// restrictions (a restricted caller counts only their rows) and no delete files.
+fn metadata_count(t: &LoadedTable, s: &SnapshotRef) -> Option<f64> {
+    let summary = &s.summary().additional_properties;
+    let no_deletes = summary.get("total-delete-files").is_none_or(|v| v == "0");
+    if !t.restrictions.is_empty() || !no_deletes {
+        return None;
+    }
+    summary.get("total-records")?.parse().ok()
+}
+
 fn first_number(out: &crate::session::QueryOutput, col: usize) -> std::result::Result<f64, String> {
+    opt_number(out, col)?.ok_or_else(|| "the query returned NULL".into())
+}
+
+/// The first row's value in `col`; `None` for NULL.
+fn opt_number(
+    out: &crate::session::QueryOutput,
+    col: usize,
+) -> std::result::Result<Option<f64>, String> {
     let b = out
         .batches
         .iter()
@@ -566,7 +779,7 @@ fn first_number(out: &crate::session::QueryOutput, col: usize) -> std::result::R
     }
     let a = b.column(col);
     if a.is_null(0) {
-        return Err("the query returned NULL".into());
+        return Ok(None);
     }
     let f = match a.data_type() {
         DataType::Boolean => f64::from(u8::from(a.as_boolean().value(0))),
@@ -576,7 +789,7 @@ fn first_number(out: &crate::session::QueryOutput, col: usize) -> std::result::R
         }
         t => return Err(format!("the query returned {t}, not a number")),
     };
-    Ok(f)
+    Ok(Some(f))
 }
 
 impl Lens {
@@ -652,43 +865,25 @@ impl Lens {
                 Ok((t, snap))
             });
         // Every rule reads the snapshot the report names, even if the branch moves meanwhile.
-        let table_ref = match loaded.as_ref().ok().and_then(|(_, s)| s.as_ref()) {
-            Some(s) => format!(
-                "{}.{}.{}",
-                quoted(CATALOG_NAME),
-                quoted(&ns.join(".")),
-                quoted(&format!("{tbl}@{}", s.snapshot_id()))
-            ),
-            None => format!(
-                "{}.{}.{}",
-                quoted(CATALOG_NAME),
-                quoted(&ns.join(".")),
-                quoted(tbl)
-            ),
-        };
+        let table_ref = pinned(
+            ns,
+            tbl,
+            loaded
+                .as_ref()
+                .ok()
+                .and_then(|(_, s)| s.as_ref())
+                .map(|s| s.snapshot_id()),
+        );
         let (snapshot_id, exact_count, restricted) = match &loaded {
-            Ok((t, snap)) => {
-                let snap = snap.as_ref();
-                let summary = snap
-                    .map(|s| s.summary().additional_properties.clone())
-                    .unwrap_or_default();
-                let no_deletes = summary.get("total-delete-files").is_none_or(|v| v == "0");
-                let count = if t.restrictions.is_empty() && no_deletes {
-                    match snap {
-                        None => Some(0.0),
-                        Some(_) => summary
-                            .get("total-records")
-                            .and_then(|v| v.parse::<f64>().ok()),
-                    }
-                } else {
-                    None
-                };
-                (
-                    snap.map(|s| s.snapshot_id()),
-                    count,
-                    !t.restrictions.is_empty(),
-                )
-            }
+            Ok((t, snap)) => (
+                snap.as_ref().map(|s| s.snapshot_id()),
+                match snap {
+                    None if t.restrictions.is_empty() => Some(0.0),
+                    None => None,
+                    Some(s) => metadata_count(t, s),
+                },
+                !t.restrictions.is_empty(),
+            ),
             Err(_) => (None, None, false),
         };
         // (rule, column, display property)
@@ -751,6 +946,7 @@ impl Lens {
                 expected,
                 source: "scan",
                 message: None,
+                unit: rule.unit.clone(),
             };
             if let Err(e) = &loaded {
                 res.message = Some(e.to_string());
@@ -768,6 +964,27 @@ impl Lens {
                         continue;
                     }
                     Plan::Invalid(m) => Err(m),
+                    Plan::RowCountChange => {
+                        let (t, snap) = loaded.as_ref().expect("checked above");
+                        match self
+                            .row_count_change(t, snap.as_ref(), (ns, tbl), percent, &cred, &corr)
+                            .await
+                        {
+                            Ok(None) => {
+                                res.status = Status::Skipped;
+                                res.blocking = false;
+                                res.message =
+                                    Some("the first snapshot has no parent to compare with".into());
+                                results.push(res);
+                                continue;
+                            }
+                            Ok(Some((v, src))) => {
+                                res.source = src;
+                                Ok(v)
+                            }
+                            Err(m) => Err(m),
+                        }
+                    }
                     Plan::RowCount(sql) => match exact_count {
                         Some(n) => {
                             res.source = "metadata";
@@ -815,6 +1032,18 @@ impl Lens {
             }
             results.push(res);
         }
+        for sla in &c.sla_properties {
+            let Some(kind) = Timeliness::parse(&sla.property) else {
+                continue;
+            };
+            let Some(target) = c.sla_target(o, sla) else {
+                continue;
+            };
+            results.push(
+                self.check_sla(kind, sla, o, target, &loaded, &table_ref, &cred, &corr)
+                    .await,
+            );
+        }
         let publishable = !results
             .iter()
             .any(|r| r.blocking && matches!(r.status, Status::Failed | Status::Error));
@@ -836,6 +1065,164 @@ impl Lens {
             restricted,
         }
     }
+
+    /// One SLA (latency, frequency, retention) on the checked snapshot. Ages are compared in
+    /// seconds and reported in the SLA's unit; anything unmeasurable is an error.
+    #[allow(clippy::too_many_arguments)]
+    async fn check_sla(
+        &self,
+        kind: Timeliness,
+        sla: &Sla,
+        o: &SchemaObject,
+        target: std::result::Result<Option<String>, String>,
+        loaded: &Result<(LoadedTable, Option<SnapshotRef>)>,
+        table_ref: &str,
+        cred: &CatalogCredential,
+        corr: &Correlation,
+    ) -> RuleResult {
+        let value = sla
+            .value
+            .as_ref()
+            .and_then(|v| num(v).or_else(|| v.as_str()?.trim().parse().ok()));
+        let unit = sla.unit.as_deref().map(str::trim);
+        let mut res = RuleResult {
+            rule: sla
+                .id
+                .clone()
+                .unwrap_or_else(|| format!("{}.{}", o.name, kind.name())),
+            property: target.as_ref().ok().cloned().flatten(),
+            metric: kind.name().into(),
+            dimension: Some(
+                if kind == Timeliness::Retention {
+                    "retention"
+                } else {
+                    "timeliness"
+                }
+                .into(),
+            ),
+            severity: None,
+            blocking: true,
+            status: Status::Error,
+            actual: None,
+            expected: match (value, unit) {
+                (Some(v), Some(u)) => format!("≤ {v} {u}"),
+                (Some(v), None) => format!("≤ {v}"),
+                _ => "a number of time units".into(),
+            },
+            source: "metadata",
+            message: None,
+            unit: unit.map(String::from),
+        };
+        let limit = (|| {
+            let v = value.ok_or("the SLA has no numeric value")?;
+            let u = unit.ok_or("the SLA has no unit")?;
+            let per = unit_seconds(u)
+                .ok_or_else(|| format!("unknown unit {u} (use s, min, h, d, w, mo or y)"))?;
+            Ok::<_, String>((v * per, per))
+        })();
+        let ((max, per), (_, snap), column) = match (limit, loaded, target) {
+            (Err(m), _, _) | (_, _, Err(m)) => {
+                res.message = Some(m);
+                return res;
+            }
+            (_, Err(e), _) => {
+                res.message = Some(e.to_string());
+                return res;
+            }
+            (Ok(l), Ok(t), Ok(c)) => (l, t, c),
+        };
+        let now = jiff::Timestamp::now().as_millisecond() as f64 / 1000.0;
+        let age: std::result::Result<Option<f64>, String> = match (kind, column) {
+            (Timeliness::Retention, None) => Err(
+                "retention needs an element: the date or timestamp column whose oldest value is measured".into(),
+            ),
+            (Timeliness::Frequency, _) | (Timeliness::Latency, None) => snap
+                .as_ref()
+                .map(|s| Some(now - s.timestamp_ms() as f64 / 1000.0))
+                .ok_or_else(|| "the table has no snapshot yet".into()),
+            (_, Some(col)) => {
+                res.source = "scan";
+                let agg = if kind == Timeliness::Latency { "MAX" } else { "MIN" };
+                let sql = format!(
+                    "SELECT CAST(to_unixtime({agg}({})) AS DOUBLE) FROM {table_ref}",
+                    quoted(&col)
+                );
+                self.query(cred.clone(), corr.clone(), &sql)
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|out| opt_number(&out, 0))
+                    .and_then(|v| match v {
+                        Some(t) => Ok(Some(now - t)),
+                        None if kind == Timeliness::Retention => Ok(None),
+                        None => Err(format!("{col} has no values: no age to measure")),
+                    })
+            }
+        };
+        match age {
+            Ok(Some(a)) => {
+                res.actual = Some((a / per * 10_000.0).round() / 10_000.0);
+                res.status = if a <= max {
+                    Status::Passed
+                } else {
+                    Status::Failed
+                };
+            }
+            Ok(None) => {
+                res.status = Status::Passed;
+                res.message = Some("no rows: nothing is too old".into());
+            }
+            Err(m) => res.message = Some(m),
+        }
+        res
+    }
+
+    /// The row-count change from the snapshot's parent, or `None` for a first snapshot. Counts
+    /// come from metadata only when exact for the caller; otherwise both snapshots are scanned.
+    async fn row_count_change(
+        &self,
+        t: &LoadedTable,
+        snap: Option<&SnapshotRef>,
+        (ns, tbl): (&[String], &str),
+        percent: bool,
+        cred: &CatalogCredential,
+        corr: &Correlation,
+    ) -> std::result::Result<Option<(f64, &'static str)>, String> {
+        let snap = snap.ok_or("the table has no snapshot yet")?;
+        let Some(parent) = snap.parent_snapshot_id() else {
+            return Ok(None);
+        };
+        let count = |id: i64| async move {
+            if let Some(n) = t
+                .metadata
+                .snapshot_by_id(id)
+                .and_then(|s| metadata_count(t, s))
+            {
+                return Ok((n, true));
+            }
+            let sql = format!("SELECT COUNT(*) FROM {}", pinned(ns, tbl, Some(id)));
+            self.query(cred.clone(), corr.clone(), &sql)
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|o| first_number(&o, 0))
+                .map(|n| (n, false))
+        };
+        let (now, m1) = count(snap.snapshot_id()).await?;
+        let (before, m2) = count(parent).await?;
+        let change = if !percent {
+            now - before
+        } else if before == 0.0 {
+            if now == 0.0 {
+                0.0
+            } else {
+                return Err(
+                    "the parent snapshot has no rows: a percent change is undefined".into(),
+                );
+            }
+        } else {
+            ((now - before) * 100.0 / before * 100.0).round() / 100.0
+        };
+        Ok(Some((change, if m1 && m2 { "metadata" } else { "scan" })))
+    }
 }
 
 #[cfg(test)]
@@ -856,5 +1243,16 @@ mod tests {
         let (t, f) = Rule::default().expectation(false);
         assert!(t == "> 0" && f(5.0));
         assert!(!blocking(Some("Warning")) && blocking(Some("error")) && blocking(None));
+    }
+
+    #[test]
+    fn time_units_and_ages() {
+        assert_eq!(unit_seconds("D"), Some(86_400.0));
+        assert_eq!(unit_seconds("mo"), Some(30.0 * 86_400.0));
+        assert_eq!(unit_seconds("fortnight"), None);
+        assert_eq!(human_age(42.0), "42 s");
+        assert_eq!(human_age(720.0), "12 min");
+        assert_eq!(human_age(5_400.0), "1.5 h");
+        assert_eq!(human_age(3.0 * 86_400.0), "3.0 d");
     }
 }

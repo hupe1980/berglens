@@ -34,7 +34,8 @@ what it read. It never writes your tables.
   under each user's identity. Raw SQL only with its own scope. No language model inside.
 - ✅ **Contracts as tests, results as lineage.** `berglens check` runs your ODCS rules and fails CI on
   a blocking failure, and `--ref audit` checks a branch before you publish it (write-audit-publish).
-  Every run is an OpenLineage event.
+  Freshness SLAs and row-count changes come from Iceberg's own snapshot history. Every run is an
+  OpenLineage event.
 - ⏳ **Branches, tags, time travel.** `select … from sales."orders@audit"` reads any ref or snapshot
   under the same restrictions. On unrestricted tables, filters prune files before they are read.
 - 🛰️ **Arrow Flight SQL** for ADBC, pandas, Polars and BI tools. One binary, any REST catalog.

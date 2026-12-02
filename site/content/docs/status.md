@@ -13,8 +13,8 @@ weight = 3
 - Metrics: Apache Ossie wide-table queries with all 17 error codes.
 - MCP server: five tools, scope-gated SQL, protected-resource metadata.
 - Arrow Flight SQL; Grafana through the HTTP API.
-- ODCS data-contract checks, verdict API, write-audit-publish checks on branches, scheduler,
-  OpenLineage events.
+- ODCS data-contract checks, freshness/frequency/retention SLAs, row-count change from the parent
+  snapshot, verdict API, write-audit-publish checks on branches, scheduler, OpenLineage events.
 - The web UI.
 
 ## Not by design
@@ -25,7 +25,7 @@ Writing tables · being a catalog · running a language model · a lineage serve
 
 - Ossie's relational layer (`AGG()` in SQL).
 - A Postgres-wire endpoint (for BI tools without Flight SQL).
-- Anomaly checks from result history; tracking erasure requests.
+- Tracking erasure requests.
 - Results as Iceberg tables.
 
 Limitations today: data files must be Parquet; S3-compatible storage, HTTP(S) pre-signed files and

@@ -45,7 +45,7 @@ listen = "127.0.0.1:32010"                    # unset: off
 
 [quality]
 contracts = ["contracts/"]                    # *.odcs.yaml
-interval = "15m"                              # serve, service identity
+interval = "15m"                              # serve, service identity: changed tables and freshness SLAs
 
 [lineage]
 jsonl = "/var/lib/berglens/lineage.jsonl"

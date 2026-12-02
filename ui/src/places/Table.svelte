@@ -1,8 +1,8 @@
 <script lang="ts">
   // A table: its contract, owner, quality results, lineage, policy, retention — and what is not tracked.
   import Symbol from "../components/Symbol.svelte";
-  import { ApiError, get, isRestricted, post, type Report, type TableFacts } from "../lib/api";
-  import { bytes, duration, num, plural } from "../lib/format";
+  import { ApiError, get, isRestricted, post, type Report, type RuleResult, type TableFacts } from "../lib/api";
+  import { age, bytes, duration, num, plural, unitSeconds } from "../lib/format";
 
   let { name }: { name: string } = $props();
   let facts = $state<TableFacts | null>(null);
@@ -49,6 +49,13 @@
   const failures = (rs: Report[]) => rs.flatMap((r) => r.results).filter((x) => x.blocking && (x.status === "failed" || x.status === "error")).length;
   const others = $derived((facts?.refs ?? []).filter((r) => r.name !== "main"));
 
+  // "12.5 %", "3.2 d", "10": the measured value in the rule's unit.
+  const measured = (x: RuleResult) => {
+    if (x.actual === undefined) return "—";
+    const per = unitSeconds(x.unit);
+    if (per) return age(x.actual * per);
+    return `${num(x.actual)}${x.unit === "percent" ? " %" : x.unit && x.unit !== "rows" ? ` ${x.unit}` : ""}`;
+  };
   const icon = (s: string, blocking: boolean) => (s === "passed" ? "check" : s === "skipped" ? "chevron-right" : s === "failed" && !blocking ? "info" : "xmark");
   const tone = (s: string, blocking: boolean) => (s === "passed" ? "allowed" : s === "failed" && !blocking ? "restricted" : s === "skipped" ? "" : "denied");
 </script>
@@ -184,7 +191,7 @@
                 <li>
                   <span class={`state ${tone(x.status, x.blocking)}`}><Symbol name={icon(x.status, x.blocking)} size={12} />{x.status}</span>
                   <span class="mono">{x.rule}</span>
-                  <span class="muted">{x.actual ?? "—"} · expected {x.expected}{x.source === "metadata" ? " · from metadata" : ""}</span>
+                  <span class="muted">{measured(x)} · expected {x.expected}{x.source === "metadata" ? " · from metadata" : ""}</span>
                   {#if x.message}<span class="muted small">{x.message}</span>{/if}
                 </li>
               {/each}
@@ -341,6 +348,8 @@
   }
   .verdict {
     display: flex;
+    flex-wrap: wrap;
+    overflow-wrap: anywhere;
     align-items: center;
     gap: var(--s2);
     margin: var(--s4) 0 var(--s2);

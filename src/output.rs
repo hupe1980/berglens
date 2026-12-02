@@ -294,6 +294,17 @@ pub fn write_reports(
                     }
                 })
                 .unwrap_or_else(|| "—".into());
+            // Ages read best in a unit that fits them: "12 min", not "0.01 d".
+            let per = x.unit.as_deref().and_then(crate::quality::unit_seconds);
+            let actual = match (x.actual, per) {
+                (Some(v), Some(per)) => crate::quality::human_age(v * per),
+                _ => actual,
+            };
+            let unit = match (x.unit.as_deref(), per) {
+                (Some("percent"), _) => " %".to_string(),
+                (_, Some(_)) | (Some("rows") | None, _) => String::new(),
+                (Some(u), None) => format!(" {u}"),
+            };
             let src = if x.source == "metadata" {
                 paint("2", " (metadata)")
             } else {
@@ -306,7 +317,7 @@ pub fn write_reports(
                 .unwrap_or_default();
             writeln!(
                 out,
-                "   {icon} {:<width$}  {:<15} {actual} (expected {}){src}{msg}",
+                "   {icon} {:<width$}  {:<15} {actual}{unit} (expected {}){src}{msg}",
                 x.rule, x.metric, x.expected
             )
             .map_err(io)?;
