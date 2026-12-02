@@ -46,6 +46,34 @@ name. A port whose contract is not loaded is shown as such, not hidden. A file t
 `DataProduct`, or that repeats a product id, stops the load. While serving, product files are
 re-read when they change, and a broken edit keeps the previous version.
 
+## Telling the owner
+
+Give a product an observability management port, and berglens posts a notice there whenever a
+table behind its output ports fails its contract:
+
+```yaml
+managementPorts:
+  - {name: alerts, content: observability, type: rest, url: "https://hooks.slack.com/services/…"}
+```
+
+```json
+{"text": "❌ sales.orders is not publishable under orders-contract (snapshot 6512…): orders.region.duplicates 8 (expected = 0)",
+ "product": "sales", "table": "sales.orders", "ref": null, "snapshot_id": "6512…",
+ "contract": "orders-contract", "run_id": "…", "failed": [ … ]}
+```
+
+The `text` line is what Slack and Teams incoming webhooks show. Every check path can send one: the
+CLI, the HTTP API, MCP `check_table` and the scheduler. To keep the channel useful:
+
+- **Once per failure.** A table's failing snapshot under a contract is announced once per
+  process, so a scheduler re-checking a still-broken table stays quiet.
+- **Only the table's state.** A check run under read restrictions describes one caller's rows,
+  not the table, so it never notifies.
+- **No data.** Rule results only, never sample values.
+- **No leaked webhooks.** The URL must be `https` (or `http` to a loopback host), and it is never
+  shown by any API, the UI or the CLI: webhook URLs are usually secrets. Products with alerts show
+  *alerts on*.
+
 ## Where products show up
 
 <figure class="shot">

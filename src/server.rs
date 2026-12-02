@@ -42,22 +42,32 @@ impl<T> Live<T> {
     }
 }
 
+/// Everything loaded from definition files.
+#[derive(Debug, Default)]
+pub struct Definitions {
+    /// Ossie models.
+    pub models: Models,
+    /// ODCS contracts.
+    pub contracts: crate::quality::Contracts,
+    /// ODPS products.
+    pub products: crate::products::Products,
+}
+
 /// Shared server state.
 #[derive(Clone)]
 pub struct AppState {
     /// The lens.
     pub lens: Lens,
-    /// Loaded Ossie models (reloaded on change, see [`watch_definitions`]).
-    pub models: Arc<Live<Models>>,
-    /// Loaded data contracts (reloaded on change).
-    pub contracts: Arc<Live<crate::quality::Contracts>>,
-    /// Loaded data products (reloaded on change).
-    pub products: Arc<Live<crate::products::Products>>,
+    /// Models, contracts and products — one snapshot, swapped whole on reload (see
+    /// [`watch_definitions`]).
+    pub defs: Arc<Live<Definitions>>,
     /// The MCP servers.
     pub mcp_servers: Arc<Vec<Arc<crate::config::McpServer>>>,
     sources: Arc<[Vec<std::path::PathBuf>; 3]>,
     /// Lineage sinks.
     pub sinks: Arc<crate::lineage::Sinks>,
+    /// Failure notices to product owners.
+    pub alerts: Arc<crate::alerts::Alerts>,
     mcp: McpSettings,
     server: ServerSettings,
     issuer: Option<String>,
@@ -68,8 +78,8 @@ pub struct AppState {
 impl AppState {
     /// Build state from configuration (loads the Ossie models; an invalid model is an error).
     pub fn new(cfg: &Config) -> Result<Self> {
-        cfg.mcp.validate()?;
         let lens = Lens::new(cfg)?;
+        cfg.mcp.validate(lens.identity().mode())?;
         let models = Models::load(&cfg.metrics.models)?;
         let servers = cfg.mcp.effective(lens.identity().mode());
         for srv in &servers {
@@ -84,13 +94,11 @@ impl AppState {
         }
         Ok(Self {
             lens,
-            models: Arc::new(Live::new(models)),
-            contracts: Arc::new(Live::new(crate::quality::Contracts::load(
-                &cfg.quality.contracts,
-            )?)),
-            products: Arc::new(Live::new(crate::products::Products::load(
-                &cfg.quality.products,
-            )?)),
+            defs: Arc::new(Live::new(Definitions {
+                models,
+                contracts: crate::quality::Contracts::load(&cfg.quality.contracts)?,
+                products: crate::products::Products::load(&cfg.quality.products)?,
+            })),
             mcp_servers: Arc::new(servers.into_iter().map(Arc::new).collect()),
             sources: Arc::new([
                 cfg.metrics.models.clone(),
@@ -98,6 +106,7 @@ impl AppState {
                 cfg.quality.products.clone(),
             ]),
             sinks: Arc::new(crate::lineage::Sinks::new(&cfg.lineage)?),
+            alerts: Arc::new(crate::alerts::Alerts::default()),
             mcp: cfg.mcp.clone(),
             server: cfg.server.clone(),
             issuer: cfg.identity.issuer.clone(),
@@ -163,9 +172,10 @@ impl AppState {
         p: &crate::products::Product,
         visible: &std::collections::HashSet<String>,
     ) -> serde_json::Value {
-        let contracts = self.contracts.get();
+        let defs = self.defs.get();
+        let contracts = &defs.contracts;
         let ports: Vec<serde_json::Value> = p
-            .resolve(&contracts)
+            .resolve(contracts)
             .into_iter()
             .map(|mut r| {
                 r.tables.retain(|t| visible.contains(t));
@@ -186,6 +196,7 @@ impl AppState {
             "support": p.support,
             "input_ports": p.input_ports,
             "output_ports": ports,
+            "alerts": !p.alert_urls().is_empty(),
         })
     }
 
@@ -196,14 +207,14 @@ impl AppState {
         corr: &Correlation,
         only: Option<&str>,
     ) -> Vec<serde_json::Value> {
-        let products = self.products.get();
-        let contracts = self.contracts.get();
+        let defs = self.defs.get();
+        let (products, contracts) = (&defs.products, &defs.contracts);
         let chosen: Vec<&crate::products::Product> = products
             .all()
             .iter()
             .filter(|p| only.is_none_or(|id| p.id == id))
             .collect();
-        let mut tables: Vec<String> = chosen.iter().flat_map(|p| p.tables(&contracts)).collect();
+        let mut tables: Vec<String> = chosen.iter().flat_map(|p| p.tables(contracts)).collect();
         tables.sort();
         tables.dedup();
         let visible: std::collections::HashSet<String> = self
@@ -215,6 +226,20 @@ impl AppState {
             .iter()
             .map(|p| self.product_json(p, &visible))
             .collect()
+    }
+
+    /// After a check run: its lineage events, then notices to the owners of failing tables.
+    pub async fn report(&self, reports: &[crate::quality::TableReport]) {
+        self.sinks
+            .emit(reports, self.lens.catalog().base().as_str())
+            .await;
+        self.alerts
+            .notify(
+                reports,
+                &self.defs.get().products,
+                &self.defs.get().contracts,
+            )
+            .await;
     }
 
     /// Wait for a query slot, within the time budget.
@@ -264,10 +289,12 @@ pub async fn watch_definitions(s: AppState, every: std::time::Duration) {
             crate::quality::Contracts::load(contracts),
             crate::products::Products::load(products),
         ) {
-            (Ok(m), Ok(c), Ok(p)) => {
-                s.models.set(m);
-                s.contracts.set(c);
-                s.products.set(p);
+            (Ok(models), Ok(contracts), Ok(products)) => {
+                s.defs.set(Definitions {
+                    models,
+                    contracts,
+                    products,
+                });
                 tracing::info!("definitions reloaded");
                 eprintln!("   reloaded models, contracts and products");
             }
@@ -432,9 +459,20 @@ async fn mcp_auth(
         Ok(v) => v,
         Err(p) => {
             let r = p.into_response();
-            return if r.status() == StatusCode::UNAUTHORIZED {
+            if r.status() != StatusCode::UNAUTHORIZED {
+                return r;
+            }
+            // RFC 6750 §3.1: no error code when the request carried no token at all.
+            let presented = headers.contains_key(header::AUTHORIZATION);
+            return if presented {
                 challenge(r, "invalid_token", None)
             } else {
+                let mut r = r;
+                if let Ok(v) =
+                    HeaderValue::from_str(&format!("Bearer resource_metadata=\"{meta}\""))
+                {
+                    r.headers_mut().insert(header::WWW_AUTHENTICATE, v);
+                }
                 r
             };
         }
@@ -559,7 +597,7 @@ async fn table_facts(
     let pick = |k: &str| props.get(k).cloned();
     let full = t.display_name();
     let contracts: Vec<serde_json::Value> = s
-        .contracts.get()
+        .defs.get().contracts
         .targets(None, Some(&full))
         .into_iter()
         .map(|(c, o, _, _)| {
@@ -569,8 +607,9 @@ async fn table_facts(
         .collect();
     let owner = pick("owner").or_else(|| pick("comment.owner"));
     let metrics: Vec<String> = s
-        .models
+        .defs
         .get()
+        .models
         .all()
         .iter()
         .flat_map(|m| {
@@ -586,9 +625,10 @@ async fn table_facts(
         .collect();
     let lineage = recent_lineage(&s, &full, 10);
     let products: Vec<serde_json::Value> = s
-        .products
+        .defs
         .get()
-        .offering(&full, &s.contracts.get())
+        .products
+        .offering(&full, &s.defs.get().contracts)
         .into_iter()
         .map(|p| serde_json::json!({"id": p.id, "name": p.name.clone().unwrap_or_else(|| p.id.clone())}))
         .collect();
@@ -675,7 +715,7 @@ async fn run_checks(
     let reports = s
         .lens
         .check(
-            &s.contracts.get(),
+            &s.defs.get().contracts,
             contract,
             table,
             reference,
@@ -684,9 +724,7 @@ async fn run_checks(
         )
         .await
         .map_err(|e| Problem::new(e, &corr))?;
-    s.sinks
-        .emit(&reports, s.lens.catalog().base().as_str())
-        .await;
+    s.report(&reports).await;
     Ok((corr, reports))
 }
 
@@ -766,7 +804,7 @@ pub async fn schedule_checks(s: AppState, every: std::time::Duration) {
     let mut tick = tokio::time::interval(every);
     loop {
         tick.tick().await;
-        for (c, o, ns, tbl) in s.contracts.get().targets(None, None) {
+        for (c, o, ns, tbl) in s.defs.get().contracts.targets(None, None) {
             let name = format!("{}.{tbl}", ns.join("."));
             // Freshness changes while nothing commits: such tables are checked every tick.
             let timely = c.has_timeliness(o);
@@ -790,13 +828,11 @@ pub async fn schedule_checks(s: AppState, every: std::time::Duration) {
             }
             match s
                 .lens
-                .check(&s.contracts.get(), None, Some(&name), None, cred, corr)
+                .check(&s.defs.get().contracts, None, Some(&name), None, cred, corr)
                 .await
             {
                 Ok(reports) => {
-                    s.sinks
-                        .emit(&reports, s.lens.catalog().base().as_str())
-                        .await;
+                    s.report(&reports).await;
                     last.insert(name, snap);
                 }
                 Err(e) => tracing::warn!("quality: {name}: {e}"),
@@ -811,9 +847,10 @@ struct MetricsListQuery {
 }
 
 async fn metrics_list(State(s): State<AppState>, Query(q): Query<MetricsListQuery>) -> Response {
+    let defs = s.defs.get();
     Json(serde_json::json!({
-        "metrics": semantic::list(&s.models.get(), q.model.as_deref()),
-        "verified_queries": semantic::verified_queries(&s.models.get(), q.model.as_deref()),
+        "metrics": semantic::list(&defs.models, q.model.as_deref()),
+        "verified_queries": semantic::verified_queries(&defs.models, q.model.as_deref()),
     }))
     .into_response()
 }
@@ -839,8 +876,9 @@ async fn metrics_explain(
         headers.get("x-request-id").and_then(|v| v.to_str().ok()),
     );
     match metric_body(&body).and_then(|(m, q)| {
-        semantic::explain(&s.models.get(), m.as_deref(), &q).map(|(model, l)| {
-            let verified = semantic::verified(&s.models.get(), Some(&model), &q);
+        let defs = s.defs.get();
+        semantic::explain(&defs.models, m.as_deref(), &q).map(|(model, l)| {
+            let verified = semantic::verified(&defs.models, Some(&model), &q);
             (model, l, verified)
         })
     }) {
@@ -868,7 +906,13 @@ async fn metrics_query(
     };
     match s
         .lens
-        .metric(&s.models.get(), model.as_deref(), &q, cred, corr.clone())
+        .metric(
+            &s.defs.get().models,
+            model.as_deref(),
+            &q,
+            cred,
+            corr.clone(),
+        )
         .await
     {
         Ok(a) => {
@@ -904,7 +948,8 @@ pub async fn serve(cfg: Config) -> Result<()> {
     );
     eprintln!("   catalog  {catalog}");
     eprintln!("   identity {mode}");
-    let loaded = state.models.get();
+    let defs = state.defs.get();
+    let loaded = &defs.models;
     let models = loaded
         .all()
         .iter()
@@ -942,12 +987,12 @@ pub async fn serve(cfg: Config) -> Result<()> {
     }
     if let Some(every) = cfg.quality.interval {
         if state.lens.identity().mode() == IdentityMode::Service
-            && !state.contracts.get().is_empty()
+            && !state.defs.get().contracts.is_empty()
         {
             eprintln!(
                 "   quality  every {} ({} contract(s))",
                 humantime::format_duration(every),
-                state.contracts.get().all().len()
+                state.defs.get().contracts.all().len()
             );
             tokio::spawn(schedule_checks(state.clone(), every));
         } else {

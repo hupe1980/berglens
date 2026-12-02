@@ -63,6 +63,8 @@ pub struct Lens {
     identity: Arc<Identity>,
     budget: Budget,
     http: reqwest::Client,
+    /// `ns.table` patterns this lens may resolve; `None` is every table the caller can load.
+    scope: Option<Arc<Vec<String>>>,
 }
 
 impl Lens {
@@ -101,6 +103,7 @@ impl Lens {
             identity,
             budget: cfg.budget.clone(),
             http,
+            scope: None,
         })
     }
 
@@ -117,6 +120,22 @@ impl Lens {
     /// The budget.
     pub fn budget(&self) -> &Budget {
         &self.budget
+    }
+
+    /// The same lens limited to tables matching `patterns` (see [`crate::config::table_matches`]):
+    /// other tables do not exist for it — not in planning, `DESCRIBE`, `EXPLAIN`,
+    /// `information_schema`, `SHOW` or error messages. Empty patterns change nothing.
+    pub fn with_tables(&self, patterns: &[String]) -> Self {
+        let mut l = self.clone();
+        if !patterns.is_empty() {
+            l.scope = Some(Arc::new(patterns.to_vec()));
+        }
+        l
+    }
+
+    /// Whether this lens may resolve `ns.table`.
+    fn allows(&self, table: &str) -> bool {
+        allows(self.scope.as_deref().map(Vec::as_slice), table)
     }
 
     /// The same lens with a lower row cap (never a higher one).
@@ -259,7 +278,7 @@ impl Lens {
         scored.sort();
         let close: Vec<String> = scored
             .into_iter()
-            .filter(|(d, _)| *d <= short.len().max(3) / 2 + 1)
+            .filter(|(d, c)| *d <= short.len().max(3) / 2 + 1 && self.allows(c))
             .take(3)
             .map(|(_, c)| c)
             .collect();
@@ -315,7 +334,12 @@ impl Lens {
             allow_local_files: crate::config::is_loopback(self.catalog.base()),
         });
         let listing = if listing {
-            Some(list_all(&session).await?)
+            let mut all = list_all(&session).await?;
+            for (ns, tables) in all.iter_mut() {
+                tables.retain(|t| self.allows(&format!("{ns}.{t}")));
+            }
+            all.retain(|_, t| !t.is_empty() || self.scope.is_none());
+            Some(all)
         } else {
             None
         };
@@ -325,6 +349,7 @@ impl Lens {
                 read,
                 listing,
                 loaded: Default::default(),
+                scope: self.scope.clone(),
             }),
         );
         Ok(state)
@@ -469,6 +494,12 @@ struct LensCatalog {
     read: Arc<ReadContext>,
     listing: Option<HashMap<String, Vec<String>>>,
     loaded: Loaded,
+    scope: Option<Arc<Vec<String>>>,
+}
+
+/// Whether `ns.table` is inside `scope` (no scope: everything).
+fn allows(scope: Option<&[String]>, table: &str) -> bool {
+    scope.is_none_or(|s| s.iter().any(|p| crate::config::table_matches(p, table)))
 }
 
 impl CatalogProvider for LensCatalog {
@@ -489,6 +520,7 @@ impl CatalogProvider for LensCatalog {
             read: self.read.clone(),
             tables: self.listing.as_ref().and_then(|l| l.get(name).cloned()),
             loaded: self.loaded.clone(),
+            scope: self.scope.clone(),
         }))
     }
 }
@@ -500,6 +532,7 @@ struct LensSchema {
     read: Arc<ReadContext>,
     tables: Option<Vec<String>>,
     loaded: Loaded,
+    scope: Option<Arc<Vec<String>>>,
 }
 
 #[async_trait]
@@ -509,6 +542,14 @@ impl SchemaProvider for LensSchema {
     }
 
     async fn table(&self, name: &str) -> datafusion::error::Result<Option<Arc<dyn TableProvider>>> {
+        // Outside the lens's scope a table does not exist — whatever the caller could load.
+        let base = name.split_once('@').map_or(name, |(b, _)| b);
+        let scope = self.scope.as_deref().map(Vec::as_slice);
+        if !allows(scope, &format!("{}.{base}", self.key)) {
+            return Ok(None);
+        }
+        // A table literally named `x@y` is looked up only when that name itself is in scope.
+        let literal_ok = allows(scope, &format!("{}.{name}", self.key));
         let key = (self.key.clone(), name.to_string());
         if let Some(t) = self.loaded.lock().unwrap().get(&key) {
             return Ok(Some(t.clone()));
@@ -516,7 +557,7 @@ impl SchemaProvider for LensSchema {
         let ext = |e: Error| datafusion::error::DataFusionError::External(Box::new(e));
         // `orders@audit` reads a branch, tag or snapshot id — unless a table has that literal name.
         // `t@snapshot-id=<id>` is always a snapshot: no table of that literal name is looked up.
-        let literal = if name.contains("@snapshot-id=") {
+        let literal = if name.contains("@snapshot-id=") || !literal_ok {
             Err(Error::TableNotFound {
                 name: name.into(),
                 suggestion: String::new(),

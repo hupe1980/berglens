@@ -42,8 +42,8 @@ what it read. It never writes your tables.
 - ⏳ **Branches, tags, time travel.** `select … from sales."orders@audit"` reads any ref or snapshot
   under the same restrictions. On unrestricted tables, filters prune files before they are read.
 - 📦 **Data products.** ODPS products with their owner, purpose, support channels, and the tables
-  behind each output port, checked against their contracts. For people in the UI, for agents over
-  MCP.
+  behind each output port, checked against their contracts. A failing table tells its owner, in
+  their channel, once. For people in the UI, for agents over MCP.
 - 🛰️ **Arrow Flight SQL** for ADBC, pandas, Polars and BI tools. One binary, any REST catalog.
 
 [![An analyst's answer: only EU rows, emails masked, cards showing the last four digits](https://raw.githubusercontent.com/hupe1980/berglens/main/site/static/screenshots/ask-restricted.webp)](https://raw.githubusercontent.com/hupe1980/berglens/main/site/static/screenshots/ask-restricted.webp)

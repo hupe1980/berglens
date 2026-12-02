@@ -217,8 +217,10 @@ async fn sql_and_checks_stay_inside_the_servers_tables() {
     )
     .await;
     let e = &r["result"]["structuredContent"]["error"];
-    assert_eq!(e["code"], "forbidden", "{r}");
-    assert!(e["message"].as_str().unwrap().contains("shop.orders"));
+    assert_eq!(
+        e["code"], "not-found",
+        "outside the server's tables, a table does not exist: {r}"
+    );
     assert!(
         r["result"]["structuredContent"]["rows"].is_null(),
         "no rows come back"
@@ -233,8 +235,8 @@ async fn sql_and_checks_stay_inside_the_servers_tables() {
     )
     .await;
     assert_eq!(
-        r["result"]["structuredContent"]["error"]["code"], "forbidden",
-        "a join reaching out is refused: {r}"
+        r["result"]["structuredContent"]["error"]["code"], "not-found",
+        "a join reaching out finds nothing: {r}"
     );
 
     let (_, _, r) = rpc(
@@ -349,5 +351,143 @@ async fn models_reload_and_broken_edits_are_ignored() {
         verified().await,
         3,
         "a broken edit keeps the previous model"
+    );
+}
+
+/// Outside a server's tables, a table does not exist: not in results, errors, plans, schemas or
+/// suggestions.
+#[tokio::test]
+async fn other_tables_do_not_exist_for_a_limited_server() {
+    let lake = Lake::new().await;
+    lake.policy("exchanged-ann", Policy::default());
+    let base = spawn_state(AppState::new(&config(&lake)).unwrap()).await;
+    let ann = token_with_scope(
+        &lake.issuer(),
+        AUDIENCE,
+        "ann",
+        300,
+        "berglens:ops berglens:sql",
+    );
+    let sql = |q: &str| call("query_sql", json!({"sql": q}));
+    for q in [
+        // data smuggled through an error message
+        "select cast(string_agg(concat(customer_id, ':', segment), ',') as int) from shop.customers",
+        // schemas without a scan
+        "select * from shop.customers limit 0",
+        "select * from shop.customers where false",
+        "describe shop.customers",
+        "explain select * from shop.customers",
+        "select nosuch from shop.customers",
+        // a near miss suggests nothing outside
+        "select * from shop.custmers",
+    ] {
+        let (_, _, r) = rpc(&base, "/mcp/ops", &ann, "tools/call", sql(q)).await;
+        let text = r.to_string();
+        assert_eq!(r["result"]["isError"], true, "{q}: {r}");
+        // The error may echo the name the caller wrote; it must not add anything they did not.
+        for secret in [
+            "C1:",
+            "SMB",
+            "Valid fields",
+            "customer_id",
+            "shop.customers",
+            "shop.orders",
+        ] {
+            assert!(
+                !text.contains(secret) || q.contains(secret),
+                "{q} leaks {secret}: {text}"
+            );
+        }
+        assert!(text.contains("not found"), "{q}: {text}");
+    }
+    for (q, want) in [
+        (
+            "select distinct table_schema from information_schema.tables where table_schema <> 'information_schema'",
+            json!([["sales"]]),
+        ),
+        (
+            "select count(*) from information_schema.columns where table_schema = 'shop'",
+            json!([[0]]),
+        ),
+        (
+            "select count(*) from information_schema.tables where table_schema = 'sales'",
+            json!([[3]]),
+        ),
+    ] {
+        let (_, _, r) = rpc(&base, "/mcp/ops", &ann, "tools/call", sql(q)).await;
+        assert_eq!(r["result"]["structuredContent"]["rows"], want, "{q}: {r}");
+    }
+    // Inside, everything still works — time travel included.
+    let (_, _, r) = rpc(
+        &base,
+        "/mcp/ops",
+        &ann,
+        "tools/call",
+        sql(r#"select count(*) as n from sales."events@audit""#),
+    )
+    .await;
+    assert_eq!(
+        r["result"]["structuredContent"]["rows"],
+        json!([[9]]),
+        "{r}"
+    );
+}
+
+/// An unknown table's error names only what this caller may check on this server.
+#[tokio::test]
+async fn check_errors_name_only_checkable_tables() {
+    let lake = Lake::new().await;
+    lake.policy(
+        "exchanged-hid",
+        Policy {
+            hidden: vec!["sales.events".into()],
+            ..Default::default()
+        },
+    );
+    let base = spawn_state(AppState::new(&config(&lake)).unwrap()).await;
+    let hid = token_with_scope(&lake.issuer(), AUDIENCE, "hid", 300, "berglens:ops");
+    let (_, _, r) = rpc(
+        &base,
+        "/mcp/ops",
+        &hid,
+        "tools/call",
+        call("check_table", json!({"table": "sales.nope"})),
+    )
+    .await;
+    let text = r.to_string();
+    assert!(
+        text.contains("no-contract") && text.contains("sales.orders"),
+        "{text}"
+    );
+    assert!(!text.contains("sales.events"), "{text}");
+}
+
+/// A scope is only meaningful on inbound tokens: refused in service mode.
+#[tokio::test]
+async fn a_scope_needs_exchange_identity() {
+    let lake = Lake::new().await;
+    let mut c = config(&lake);
+    c.identity.mode = Some(IdentityMode::Service);
+    c.identity.token = Some(Secret::new("svc"));
+    let e = AppState::new(&c).err().expect("refused").to_string();
+    assert!(e.contains("scope needs exchange identity"), "{e}");
+}
+
+/// RFC 6750: a request without a token gets a challenge without an error code.
+#[tokio::test]
+async fn no_token_no_error_code() {
+    let lake = Lake::new().await;
+    let base = spawn_state(AppState::new(&config(&lake)).unwrap()).await;
+    let r = reqwest::Client::new()
+        .post(format!("{base}/mcp/finance"))
+        .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 401);
+    let www = r.headers()["www-authenticate"].to_str().unwrap();
+    assert!(
+        www.contains("resource_metadata=") && !www.contains("error="),
+        "{www}"
     );
 }

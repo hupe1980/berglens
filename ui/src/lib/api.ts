@@ -192,6 +192,8 @@ export interface Product {
   support: { channel: string; url?: string; tool?: string }[];
   input_ports: { name: string; version?: string; contractId?: string }[];
   output_ports: ProductPort[];
+  /** Whether failures are sent to the product's observability channel. */
+  alerts?: boolean;
 }
 export interface ProductPort {
   name: string;

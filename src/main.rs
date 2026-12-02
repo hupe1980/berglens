@@ -246,6 +246,10 @@ async fn run(cli: Cli) -> Result<(), Error> {
                 )
                 .await?;
             sinks.emit(&reports, lens.catalog().base().as_str()).await;
+            let products = berglens::products::Products::load(&cfg.quality.products)?;
+            berglens::alerts::Alerts::default()
+                .notify(&reports, &products, &contracts)
+                .await;
             let color = std::io::stdout().is_terminal();
             output::write_reports(&mut std::io::stdout().lock(), &reports, format, color)?;
             let failed: usize = reports

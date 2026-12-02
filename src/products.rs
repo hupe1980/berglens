@@ -57,6 +57,25 @@ pub struct Product {
     /// What the product offers.
     #[serde(default)]
     pub output_ports: Vec<Port>,
+    /// How to manage and observe it; `content: observability` with a `url` receives failure
+    /// notices.
+    #[serde(default)]
+    pub management_ports: Vec<ManagementPort>,
+}
+
+/// A management port.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ManagementPort {
+    /// Port name.
+    pub name: String,
+    /// `discoverability`, `observability`, `control`, `dictionary`, …
+    pub content: String,
+    /// `rest`, `topic`, …
+    #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// Where it is. Never serialised: webhook URLs often carry a secret.
+    #[serde(default, skip_serializing)]
+    pub url: Option<String>,
 }
 
 /// `description`.
@@ -131,6 +150,15 @@ pub struct Port {
 }
 
 impl Product {
+    /// Where failure notices go: the URLs of its `observability` management ports.
+    pub fn alert_urls(&self) -> Vec<&str> {
+        self.management_ports
+            .iter()
+            .filter(|m| m.content.eq_ignore_ascii_case("observability"))
+            .filter_map(|m| m.url.as_deref())
+            .collect()
+    }
+
     /// Team members with role `owner`, else the team's name.
     pub fn owners(&self) -> Vec<String> {
         let Some(team) = &self.team else {
@@ -239,6 +267,13 @@ impl Products {
                     f.display(),
                     p.kind
                 )));
+            }
+            for u in p.alert_urls() {
+                let url = url::Url::parse(u).map_err(|e| {
+                    Error::Config(format!("{}: observability url {u:?}: {e}", f.display()))
+                })?;
+                crate::config::require_secure(&url, "observability")
+                    .map_err(|e| Error::Config(format!("{}: {e}", f.display())))?;
             }
             if !ids.insert(p.id.clone()) {
                 return Err(Error::Config(format!(

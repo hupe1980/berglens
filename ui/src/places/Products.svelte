@@ -63,6 +63,7 @@
           {#if p.status}<span class="chip" class:active={p.status === "active"}>{p.status}</span>{/if}
           {#if p.domain}<span class="chip">{p.domain}</span>{/if}
           {#if p.version}<span class="chip mono">{p.version}</span>{/if}
+          {#if p.alerts}<span class="chip" title="Failing checks are sent to the product's observability channel"><Symbol name="info" size={12} />alerts on</span>{/if}
           <button class="btn check" onclick={() => check(p)} disabled={checking !== null}><Symbol name="check" size={14} />{checking === p.id ? "Checking…" : "Check"}</button>
         </div>
         {#if p.description?.purpose}<p class="purpose">{p.description.purpose}</p>{/if}

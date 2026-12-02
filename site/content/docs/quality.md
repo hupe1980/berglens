@@ -131,6 +131,11 @@ table directly would read `main`, so on a ref it is an error.
 The report names the ref and the snapshot. An unknown ref is an error, never a fallback to `main`.
 On the [table page](@/docs/ui.md), each branch and tag has its own **Check**.
 
+## Telling the owner
+
+A failing check can notify the owner of the [data product](@/docs/products.md#telling-the-owner)
+behind the table: once per failing snapshot, never for restricted runs, never with data.
+
 ## Scheduled checks and lineage
 
 With `--identity service` and `quality.interval = "15m"`, `serve` re-checks a table whenever its

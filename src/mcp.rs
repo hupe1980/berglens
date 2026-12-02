@@ -56,7 +56,7 @@ impl McpService {
 
     /// The server's models (all when it names none).
     fn models(&self) -> semantic::Models {
-        self.state.models.get().subset(&self.server.models)
+        self.state.defs.get().models.subset(&self.server.models)
     }
 
     /// The lens with the server's row cap.
@@ -96,8 +96,9 @@ impl McpService {
     async fn checkable(&self, c: &McpCaller) -> Vec<String> {
         let mut tables: Vec<String> = self
             .state
-            .contracts
+            .defs
             .get()
+            .contracts
             .targets(None, None)
             .into_iter()
             .map(|(_, _, ns, tbl)| format!("{}.{tbl}", ns.join(".")))
@@ -288,18 +289,6 @@ fn split_query(args: &JsonObject) -> Result<(Option<String>, MetricQuery), Box<C
         .map_err(|e| Box::new(failure(e.code, e.message)))
 }
 
-/// The tables the loaded contracts cover, for an error that names the fix.
-fn covered(c: &crate::quality::Contracts) -> String {
-    let mut t: Vec<String> = c
-        .targets(None, None)
-        .into_iter()
-        .map(|(_, _, ns, tbl)| format!("{}.{tbl}", ns.join(".")))
-        .collect();
-    t.sort();
-    t.dedup();
-    t.join(", ")
-}
-
 impl McpService {
     async fn run(&self, name: &str, args: JsonObject, c: McpCaller) -> CallToolResult {
         let s = &self.state;
@@ -386,8 +375,9 @@ impl McpService {
                     Some(p) => success(p),
                     None => {
                         let ids: Vec<String> = s
-                            .products
+                            .defs
                             .get()
+                            .products
                             .all()
                             .iter()
                             .map(|p| p.id.clone())
@@ -409,6 +399,10 @@ impl McpService {
                 let Some(sql) = args.get("sql").and_then(Value::as_str) else {
                     return failure("invalid-arguments", "query_sql needs a sql string".into());
                 };
+                // Tables outside the server's patterns do not exist for this query — not in
+                // planning, DESCRIBE, information_schema or error text. The plan check below
+                // stays as a second line.
+                let lens = lens.with_tables(&self.server.tables);
                 match lens.query(c.credential, c.correlation, sql).await {
                     Ok(out) => {
                         // The tables the executed plan read must all be this server's.
@@ -449,19 +443,25 @@ impl McpService {
                         format!("this server checks only {}", self.server.tables.join(", ")),
                     );
                 }
-                if s.contracts.get().targets(None, Some(table)).is_empty() {
+                if s.defs.get().contracts.targets(None, Some(table)).is_empty() {
+                    // Name only what this caller may check here.
+                    let checkable = self.checkable(&c).await;
                     return failure(
                         "no-contract",
-                        format!(
-                            "no data contract covers {table}; contracts cover: {}",
-                            covered(&s.contracts.get())
-                        ),
+                        if checkable.is_empty() {
+                            format!("no data contract covers {table}")
+                        } else {
+                            format!(
+                                "no data contract covers {table}; you can check: {}",
+                                checkable.join(", ")
+                            )
+                        },
                     );
                 }
                 match s
                     .lens
                     .check(
-                        &s.contracts.get(),
+                        &s.defs.get().contracts,
                         None,
                         Some(table),
                         reference,
@@ -471,9 +471,7 @@ impl McpService {
                     .await
                 {
                     Ok(reports) => {
-                        s.sinks
-                            .emit(&reports, s.lens.catalog().base().as_str())
-                            .await;
+                        s.report(&reports).await;
                         let mut v = crate::server::verdict_json(table, reference, &reports);
                         v["results"] = json!(
                             reports
@@ -518,7 +516,8 @@ impl ServerHandler for McpService {
         } else {
             vec![]
         };
-        let products = self.server.has(ToolGroup::Metrics) && !self.state.products.get().is_empty();
+        let products =
+            self.server.has(ToolGroup::Metrics) && !self.state.defs.get().products.is_empty();
         Ok(ListToolsResult::with_all_items(tools(
             metrics, products, &checkable, c.sql,
         )))

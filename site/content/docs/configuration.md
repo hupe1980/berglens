@@ -42,9 +42,9 @@ enabled = true
 [[mcp.servers]]                               # none: one server at /mcp
 name = "ops"                                  # served at /mcp/ops
 tools = ["check", "sql"]                      # metrics, check, sql
-tables = ["sales.*"]                          # check_table and query_sql stay inside
+tables = ["sales.*"]                          # check_table and query_sql stay inside (* per level, ** any depth)
 models = []                                   # metric tools: these models (empty: all)
-scope = "berglens:ops"                        # required token scope (exchange)
+scope = "berglens:ops"                        # required token scope (exchange identity only)
 rows = 1000                                   # row cap below budget.rows
 
 [flight]

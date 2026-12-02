@@ -56,7 +56,7 @@ models = ["shop"]                # only this model's metrics
 [[mcp.servers]]
 name = "ops"
 tools = ["check", "sql"]         # check_table, query_sql
-tables = ["sales.*"]             # checks and SQL stay inside these tables
+tables = ["sales.*"]             # checks and SQL stay inside these tables (`**`: any depth)
 scope = "berglens:ops"           # tokens must carry this scope
 rows = 1000                      # row cap below budget.rows
 ```
@@ -67,15 +67,21 @@ rows = 1000                      # row cap below budget.rows
 | `check` | `check_table` | `tables` |
 | `sql` | `query_sql` (also needs `berglens:sql` on exchange tokens) | `tables`, checked against the tables the query actually read |
 
+**Outside its tables, a table does not exist for the server.** `query_sql` resolves only matching
+tables, so another table cannot be read. It does not appear in `information_schema` or `SHOW`, and
+planning, `DESCRIBE`, `EXPLAIN` and error messages (including "did you mean") never name it or
+reveal its columns. Patterns match per namespace level and are case-sensitive: `sales.*` is every
+table directly in `sales`, not in `sales.eu` (write `sales.**` for that).
+
 **Every caller sees only what works for them.** `tools/list` lists the metric tools only if the
 caller can load one of the server's datasets. `check_table` appears only if they can load a covered
 table, and its `table` argument is an enum of exactly those tables, so a table they cannot see is
-not even named. Calls are checked the same way. A `query_sql` that reads a table outside the
-server's patterns, even through a join, fails without returning rows.
+not even named, and neither is it in error messages. Calls are checked the same way.
 
 Each server is its own OAuth protected resource. Its metadata is at
 `/.well-known/oauth-protected-resource/mcp/<name>`, and a token without the server's `scope` gets
-`403` with `WWW-Authenticate: … error="insufficient_scope"`. Raw SQL belongs on a server of its own:
+`403` with `WWW-Authenticate: … error="insufficient_scope"`. A `scope` needs `exchange` identity:
+in `service` mode there is no inbound token to carry it, so berglens refuses to start. Raw SQL belongs on a server of its own:
 SQL beside a semantic layer lets an agent go around it.
 
 Without `[[mcp.servers]]`, one server at `/mcp` offers `metrics` and `check`, plus `query_sql` to

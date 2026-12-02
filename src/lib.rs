@@ -20,6 +20,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod alerts;
 pub mod budget;
 pub mod catalog;
 pub mod config;

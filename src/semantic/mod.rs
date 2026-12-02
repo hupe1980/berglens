@@ -65,12 +65,37 @@ fn match_key(q: &MetricQuery) -> (Vec<String>, Vec<String>, Option<String>) {
         r.sort();
         r
     };
-    let filter = q
-        .filter
-        .as_deref()
-        .map(|f| f.split_whitespace().collect::<Vec<_>>().join(" "))
-        .filter(|f| !f.is_empty());
+    let filter = q.filter.as_deref().map(collapse).filter(|f| !f.is_empty());
     (refs(&q.metrics), refs(&q.dimensions), filter)
+}
+
+/// Runs of whitespace become one space — outside quotes only: `'SMB  Large'` is another value.
+fn collapse(f: &str) -> String {
+    let mut out = String::with_capacity(f.len());
+    let mut quote: Option<char> = None;
+    let mut space = false;
+    for ch in f.trim().chars() {
+        match quote {
+            Some(q) => {
+                out.push(ch);
+                if ch == q {
+                    quote = None;
+                }
+            }
+            None if ch.is_whitespace() => space = true,
+            None => {
+                if space {
+                    out.push(' ');
+                    space = false;
+                }
+                if ch == '\'' || ch == '"' {
+                    quote = Some(ch);
+                }
+                out.push(ch);
+            }
+        }
+    }
+    out
 }
 
 /// The verified query `q` equals, if any.
@@ -234,5 +259,18 @@ impl From<OssieError> for Error {
             code: e.code,
             message: e.message,
         }
+    }
+}
+
+#[cfg(test)]
+mod collapse_tests {
+    #[test]
+    fn whitespace_inside_quotes_counts() {
+        assert_eq!(super::collapse("  a   =  'x  y' "), "a = 'x  y'");
+        assert_ne!(super::collapse("a = 'x  y'"), super::collapse("a = 'x y'"));
+        assert_eq!(
+            super::collapse("a = \"Q  R\"   and b"),
+            "a = \"Q  R\" and b"
+        );
     }
 }

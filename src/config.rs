@@ -131,8 +131,8 @@ pub struct McpServer {
     /// Models the metric tools see; empty means all.
     #[serde(default)]
     pub models: Vec<String>,
-    /// `namespace.table` patterns (`*` matches any run of characters) that `check_table` and
-    /// `query_sql` stay inside; empty means all.
+    /// `namespace.table` patterns that `check_table` and `query_sql` stay inside (see
+    /// [`table_matches`]); empty means all.
     #[serde(default)]
     pub tables: Vec<String>,
     /// An OAuth scope every token must carry (exchange identity).
@@ -177,34 +177,43 @@ impl McpServer {
 
     /// Whether `ns.table` is inside its `tables` patterns.
     pub fn covers(&self, table: &str) -> bool {
-        self.tables.is_empty() || self.tables.iter().any(|p| glob(p, table))
+        self.tables.is_empty() || self.tables.iter().any(|p| table_matches(p, table))
     }
 }
 
-/// `*` matches any run of characters; everything else literally, case-insensitively.
-pub fn glob(pattern: &str, text: &str) -> bool {
-    let (p, t) = (pattern.to_lowercase(), text.to_lowercase());
-    let parts: Vec<&str> = p.split('*').collect();
-    if parts.len() == 1 {
-        return p == t;
+/// Whether `table` (`ns.table`, namespace levels separated by dots) matches `pattern`. Matching is
+/// per level and case-sensitive: `*` matches within one level (`sales.*` is every table directly in
+/// `sales`, not in `sales.eu`), `**` matches one or more levels (`sales.**`).
+pub fn table_matches(pattern: &str, table: &str) -> bool {
+    fn levels(p: &[&str], t: &[&str]) -> bool {
+        match (p.first(), t.first()) {
+            (None, None) => true,
+            (Some(&"**"), Some(_)) => (1..=t.len()).any(|n| levels(&p[1..], &t[n..])),
+            (Some(a), Some(b)) => segment(a, b) && levels(&p[1..], &t[1..]),
+            _ => false,
+        }
     }
-    let mut rest = t.as_str();
-    for (i, part) in parts.iter().enumerate() {
-        if i == 0 {
-            let Some(r) = rest.strip_prefix(part) else {
-                return false;
-            };
-            rest = r;
-        } else if i == parts.len() - 1 {
-            return rest.ends_with(part);
-        } else {
+    fn segment(p: &str, t: &str) -> bool {
+        let parts: Vec<&str> = p.split('*').collect();
+        if parts.len() == 1 {
+            return p == t;
+        }
+        let (first, last) = (parts[0], parts[parts.len() - 1]);
+        if !t.starts_with(first) || t.len() < first.len() + last.len() || !t.ends_with(last) {
+            return false;
+        }
+        let mut rest = &t[first.len()..t.len() - last.len()];
+        for part in &parts[1..parts.len() - 1] {
             match rest.find(part) {
                 Some(at) => rest = &rest[at + part.len()..],
                 None => return false,
             }
         }
+        true
     }
-    true
+    let p: Vec<&str> = pattern.split('.').collect();
+    let t: Vec<&str> = table.split('.').collect();
+    levels(&p, &t)
 }
 
 impl McpSettings {
@@ -217,8 +226,8 @@ impl McpSettings {
         }
     }
 
-    /// Names unique and path-safe, tools present.
-    pub fn validate(&self) -> Result<()> {
+    /// Names unique and path-safe, tools present, scopes only where tokens carry them.
+    pub fn validate(&self, mode: IdentityMode) -> Result<()> {
         let mut seen = std::collections::HashSet::new();
         for s in &self.servers {
             let ok = !s.name.is_empty()
@@ -234,6 +243,12 @@ impl McpSettings {
             if !seen.insert(&s.name) {
                 return Err(Error::Config(format!(
                     "mcp server {} is defined twice",
+                    s.name
+                )));
+            }
+            if s.scope.is_some() && mode != IdentityMode::Exchange {
+                return Err(Error::Config(format!(
+                    "mcp server {}: scope needs exchange identity (there is no inbound token to carry it)",
                     s.name
                 )));
             }
@@ -594,5 +609,25 @@ mod tests {
             )
             .is_err()
         );
+    }
+}
+#[cfg(test)]
+mod table_pattern_tests {
+    use super::table_matches as m;
+
+    #[test]
+    fn patterns_match_per_level_and_case() {
+        assert!(m("sales.*", "sales.orders"));
+        assert!(!m("sales.*", "sales.eu.orders"), "* stays inside one level");
+        assert!(m("sales.**", "sales.eu.orders"));
+        assert!(!m("sales.*", "salesx.orders"));
+        assert!(!m("sales.*", "Sales.orders"), "case-sensitive");
+        assert!(m("sales.ord*", "sales.orders"));
+        assert!(!m("sales.ord*", "sales.returns"));
+        assert!(m("*.orders", "shop.orders"));
+        assert!(m("sales.orders", "sales.orders"));
+        assert!(!m("sales.orders", "sales.orders2"));
+        assert!(m("sales.o*s", "sales.orders"));
+        assert!(!m("sales.o*s", "sales.o"));
     }
 }
