@@ -176,7 +176,15 @@ async fn run(cli: Cli) -> Result<(), Error> {
             let lens = Lens::new(&cfg)?;
             let corr = Correlation::new(None, None);
             let cred = lens.identity().for_cli(&corr).await?;
-            let out = lens.query(cred, corr, &sql).await?;
+            let models = berglens::semantic::Models::load(&cfg.metrics.models)?;
+            let expanded = berglens::semantic::relational::expand(
+                &models,
+                &sql,
+                berglens::session::CATALOG_NAME,
+            )?;
+            let out = lens
+                .query(cred, corr, expanded.as_ref().map_or(&sql, |x| &x.sql))
+                .await?;
             let color = std::io::stdout().is_terminal();
             output::write_query(
                 &mut std::io::stdout().lock(),

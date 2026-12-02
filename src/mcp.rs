@@ -441,7 +441,17 @@ impl McpService {
                 // planning, DESCRIBE, information_schema or error text. The plan check below
                 // stays as a second line.
                 let lens = lens.with_tables(&self.server.tables);
-                match lens.query(c.credential, c.correlation, sql).await {
+                // Measures expand over this server's models only.
+                let expanded = match crate::semantic::relational::expand(
+                    &models,
+                    sql,
+                    crate::session::CATALOG_NAME,
+                ) {
+                    Ok(x) => x.map(|x| x.sql),
+                    Err(e) => return from_error(e),
+                };
+                let ran = expanded.as_deref().unwrap_or(sql);
+                match lens.query(c.credential, c.correlation, ran).await {
                     Ok(out) => {
                         // The tables the executed plan read must all be this server's.
                         let outside: Vec<&str> = out

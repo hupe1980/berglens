@@ -8,6 +8,7 @@
 pub mod expr;
 pub mod lower;
 pub mod model;
+pub mod relational;
 pub mod search;
 
 use serde::Serialize;

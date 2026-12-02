@@ -271,6 +271,16 @@ fn table_ref(ds: &Dataset, catalog: &str) -> String {
     )
 }
 
+/// `"catalog"."ns"."table" AS "dataset"`: a dataset's source, aliased as its fields expect.
+pub(crate) fn source_sql(ds: &Dataset, catalog: &str) -> String {
+    table_ref(ds, catalog)
+}
+
+/// A field's expression over its dataset's source (see [`source_sql`]).
+pub(crate) fn field_sql(ds: &Dataset, f: &Field) -> Result<Expr, OssieError> {
+    field_expr(ds, f)
+}
+
 /// A field's expression with its source columns qualified by the dataset alias.
 fn field_expr(ds: &Dataset, f: &Field) -> Result<Expr, OssieError> {
     let sql = f.expression.portable().unwrap_or_default();

@@ -10,7 +10,8 @@ weight = 3
 - Branches, tags and time travel (`"orders@audit"`); file pruning on unrestricted tables.
 - Iceberg read restrictions: the row filter and all nine projection actions, fail-closed.
 - Identity: `direct`, `exchange` (RFC 8693), `service`; request ids and trace context on every call.
-- Metrics: Apache Ossie wide-table queries with all 17 error codes.
+- Metrics: Apache Ossie wide-table queries (Layer 3) with all 17 error codes, and measures in SQL
+  (Layer 2): 35 of 43 compliance cases exact, the rest refused.
 - MCP server: metric tools, `check_table`, scope-gated SQL, protected-resource metadata.
 - Arrow Flight SQL; Grafana through the HTTP API.
 - ODCS data-contract checks, freshness/frequency/retention SLAs, row-count change from the parent
@@ -28,7 +29,7 @@ Writing tables · being a catalog · running a language model · a lineage serve
 
 ## Next
 
-- Ossie's relational layer (`AGG()` in SQL).
+- Ossie Layer 2 beyond the subset: measures through CTEs and subqueries, ROLLUP.
 - A Postgres-wire endpoint (for BI tools without Flight SQL).
 - Results as Iceberg tables.
 

@@ -38,6 +38,11 @@ provenance shows the saving.
 A restricted table is never pruned: your filter must not run before the catalog's row filter
 and masks (see [read restrictions](@/docs/restrictions.md)).
 
+## Measures
+
+`AGG(alias.metric)` over model relations (`<model>.<dataset>`) evaluates governed metrics inside
+SQL without double counting across joins. See [measures in SQL](@/docs/metrics.md#measures-in-sql).
+
 ## Read-only, by construction
 
 Only reads run. `INSERT`, `UPDATE`, `DELETE`, `CREATE`, `DROP`, `COPY`, `SET` and `PREPARE` are refused

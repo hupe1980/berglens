@@ -1170,7 +1170,17 @@ async fn query(
         Err(p) => return p.into_response(),
     };
     let started = Instant::now();
-    let result = s.lens.query(cred, corr.clone(), &req.sql).await;
+    // Measures (`AGG()` over model relations) expand into the statement that runs.
+    let expanded = match crate::semantic::relational::expand(
+        &s.defs.get().models,
+        &req.sql,
+        crate::session::CATALOG_NAME,
+    ) {
+        Ok(x) => x.map(|x| x.sql),
+        Err(e) => return Problem::new(e, &corr).into_response(),
+    };
+    let ran = expanded.as_deref().unwrap_or(&req.sql);
+    let result = s.lens.query(cred, corr.clone(), ran).await;
     let status = match &result {
         Ok(_) => 200,
         Err(e) => e.problem().0,
@@ -1182,6 +1192,7 @@ async fn query(
                 "columns": out.schema.fields().iter().map(|f| serde_json::json!({"name": f.name(), "type": f.data_type().to_string()})).collect::<Vec<_>>(),
                 "rows": rows_json(&out.schema, &out.batches),
                 "provenance": out.provenance,
+                "sql": ran,
             });
             with_correlation(Json(body).into_response(), &corr)
         }

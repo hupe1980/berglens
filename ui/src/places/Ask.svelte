@@ -97,7 +97,8 @@
       answer = isSql(q)
         ? await post<Answer>("/v1/query", { sql: q })
         : await post<Answer>("/v1/metrics/query", v ? { model: v.model, ...v.query } : parse(q, metrics));
-      if (isSql(q)) answer.sql = q;
+      // The server returns the statement that ran (a query with AGG() expands); else show the input.
+      if (isSql(q)) answer.sql = answer.sql ?? q;
     } catch (err) {
       answer = null;
       failure =

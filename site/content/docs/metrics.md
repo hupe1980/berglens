@@ -49,6 +49,54 @@ Over HTTP, `POST /v1/metrics/query` takes the JSON form
 `{"dimensions": ["customers.region"], "metrics": ["orders.total_revenue"], "filter": "…"}`; in the UI
 and over MCP the same question can be typed or sent as a tool call.
 
+## Measures in SQL
+
+If you write SQL, you can use the model's metrics directly. A model's datasets are relations
+named `<model>.<dataset>`, their metrics are measure columns, and `AGG()` evaluates one (Ossie
+Layer 2):
+
+```sql
+SELECT c.region,
+       AGG(o.total_revenue)                         AS revenue,
+       AGG(r.total_returns)                         AS returns,
+       AGG(o.total_revenue) / AGG(c.customer_count) AS per_customer
+FROM shop.customers c
+LEFT JOIN shop.orders  o ON o.customer_id = c.customer_id
+LEFT JOIN shop.returns r ON r.customer_id = c.customer_id
+WHERE c.segment = 'SMB'
+GROUP BY c.region
+HAVING AGG(o.total_revenue) > 100
+ORDER BY revenue DESC
+```
+
+Each `AGG(m)` counts every source row of `m` once per group, however the joins repeat it. The two
+one-to-many joins above would double a plain `SUM` of returns (the chasm trap); `AGG` does not.
+Filters and grouping slice measures like any aggregate, and a group with no source rows gets the
+aggregate's empty-input value (`0` for counts, `NULL` for sums).
+
+berglens expands such a statement with the specification's reference strategy into one SQL
+statement and runs it like any query, under your identity and restrictions. `POST /v1/query`
+returns that statement as `sql`, and the Ask page shows it. It works in `berglens query`, the
+HTTP API and MCP `query_sql`. A statement without `AGG()` runs as written.
+
+**Conformance.** berglens runs Apache Ossie's 43 relational compliance cases on every build. 35
+give the expected table. The other 8 are refused with an error code, never answered wrongly.
+Supported: one SELECT over model relations (and tables), with any joins, `WHERE`, `GROUP BY`
+expressions or `GROUP BY ALL`, `HAVING`, `ORDER BY` and `LIMIT`, and `AGG()` of dataset-scoped
+metrics, including inside expressions. Refused for now:
+- measures carried through CTEs or subqueries;
+- `AGG()` inside a `WHERE` subquery;
+- `ROLLUP`, `CUBE` and grouping sets;
+- model-scoped metrics in `AGG()`.
+
+| Code | When |
+|---|---|
+| `E_MEASURE_NOT_AGGREGATED` | a measure used outside `AGG()` |
+| `E_NOT_GROUPED` | a column that is neither grouped nor inside `AGG()` |
+| `E_AGG_IN_WHERE`, `E_AGG_IN_GROUP_BY` | `AGG()` where an aggregate cannot be |
+| `E_AMBIGUOUS` | `AGG(m)` when several relations have a measure `m` |
+| `E_UNSUPPORTED` | a shape outside the supported subset |
+
 ## Verified queries
 
 Some questions have a checked answer. Write them in the model's `ai_context`, with the query that

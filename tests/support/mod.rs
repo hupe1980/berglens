@@ -288,6 +288,8 @@ impl Lake {
         )
         .await;
 
+        create_scott(&catalog).await;
+
         let mut st = StubState {
             warehouse: warehouse.clone(),
             ..Default::default()
@@ -297,6 +299,7 @@ impl Lake {
             vec!["a".into()],
             vec!["a".into(), "b".into()],
             vec!["shop".into()],
+            vec!["scott".into()],
         ];
         for (ns, name) in [
             (vec!["sales"], "orders"),
@@ -307,6 +310,11 @@ impl Lake {
             (vec!["shop"], "orders"),
             (vec!["shop"], "returns"),
             (vec!["shop"], "visits"),
+            (vec!["scott"], "dept"),
+            (vec!["scott"], "emp"),
+            (vec!["scott"], "bonus"),
+            (vec!["scott"], "salgrade"),
+            (vec!["scott"], "pet"),
         ] {
             let ident = TableIdent::from_strs(ns.iter().copied().chain([name])).unwrap();
             let t = catalog.load_table(&ident).await.unwrap();
@@ -442,6 +450,260 @@ impl Lake {
 pub enum Col {
     Str(Vec<Option<String>>),
     F64(Vec<f64>),
+    OptF64(Vec<Option<f64>>),
+    I32(Vec<Option<i32>>),
+    /// Days since 1970-01-01.
+    Date(Vec<i32>),
+}
+
+/// The SCOTT schema of Apache Ossie's query compliance cases (compliance/query/scott/scott.sql).
+async fn create_scott(catalog: &Arc<dyn Catalog>) {
+    let ns = NamespaceIdent::new("scott".into());
+    catalog.create_namespace(&ns, HashMap::new()).await.unwrap();
+    let s = |v: &[&str]| Col::Str(v.iter().map(|x| Some(x.to_string())).collect());
+    let i = |v: &[i32]| Col::I32(v.iter().map(|x| Some(*x)).collect());
+    let day = |d: &str| {
+        let d: jiff::civil::Date = d.parse().unwrap();
+        (d - jiff::civil::date(1970, 1, 1)).get_days()
+    };
+    create_cols(
+        catalog,
+        &ns,
+        "dept",
+        vec![
+            ("deptno", i(&[10, 20, 30, 40])),
+            (
+                "dname",
+                s(&["ACCOUNTING", "RESEARCH", "SALES", "OPERATIONS"]),
+            ),
+            ("loc", s(&["NEW YORK", "DALLAS", "CHICAGO", "BOSTON"])),
+        ],
+    )
+    .await;
+    // empno, ename, job, mgr, hiredate, sal, comm, deptno
+    type Emp<'a> = (
+        i32,
+        &'a str,
+        &'a str,
+        Option<i32>,
+        &'a str,
+        f64,
+        Option<f64>,
+        i32,
+    );
+    let emp: [Emp; 14] = [
+        (
+            7369,
+            "SMITH",
+            "CLERK",
+            Some(7902),
+            "1980-12-17",
+            800.0,
+            None,
+            20,
+        ),
+        (
+            7499,
+            "ALLEN",
+            "SALESMAN",
+            Some(7698),
+            "1981-02-20",
+            1600.0,
+            Some(300.0),
+            30,
+        ),
+        (
+            7521,
+            "WARD",
+            "SALESMAN",
+            Some(7698),
+            "1981-02-22",
+            1250.0,
+            Some(500.0),
+            30,
+        ),
+        (
+            7566,
+            "JONES",
+            "MANAGER",
+            Some(7839),
+            "1981-02-04",
+            2975.0,
+            None,
+            20,
+        ),
+        (
+            7654,
+            "MARTIN",
+            "SALESMAN",
+            Some(7698),
+            "1981-09-28",
+            1250.0,
+            Some(1400.0),
+            30,
+        ),
+        (
+            7698,
+            "BLAKE",
+            "MANAGER",
+            Some(7839),
+            "1981-01-05",
+            2850.0,
+            None,
+            30,
+        ),
+        (
+            7782,
+            "CLARK",
+            "MANAGER",
+            Some(7839),
+            "1981-06-09",
+            2450.0,
+            None,
+            10,
+        ),
+        (
+            7788,
+            "SCOTT",
+            "ANALYST",
+            Some(7566),
+            "1987-04-19",
+            3000.0,
+            None,
+            20,
+        ),
+        (
+            7839,
+            "KING",
+            "PRESIDENT",
+            None,
+            "1981-11-17",
+            5000.0,
+            None,
+            10,
+        ),
+        (
+            7844,
+            "TURNER",
+            "SALESMAN",
+            Some(7698),
+            "1981-09-08",
+            1500.0,
+            Some(0.0),
+            30,
+        ),
+        (
+            7876,
+            "ADAMS",
+            "CLERK",
+            Some(7788),
+            "1987-05-23",
+            1100.0,
+            None,
+            20,
+        ),
+        (
+            7900,
+            "JAMES",
+            "CLERK",
+            Some(7698),
+            "1981-12-03",
+            950.0,
+            None,
+            30,
+        ),
+        (
+            7902,
+            "FORD",
+            "ANALYST",
+            Some(7566),
+            "1981-12-03",
+            3000.0,
+            None,
+            20,
+        ),
+        (
+            7934,
+            "MILLER",
+            "CLERK",
+            Some(7782),
+            "1982-01-23",
+            1300.0,
+            None,
+            10,
+        ),
+    ];
+    create_cols(
+        catalog,
+        &ns,
+        "emp",
+        vec![
+            ("empno", i(&emp.map(|e| e.0))),
+            ("ename", s(&emp.map(|e| e.1))),
+            ("job", s(&emp.map(|e| e.2))),
+            ("mgr", Col::I32(emp.map(|e| e.3).to_vec())),
+            ("hiredate", Col::Date(emp.map(|e| day(e.4)).to_vec())),
+            ("sal", Col::F64(emp.map(|e| e.5).to_vec())),
+            ("comm", Col::OptF64(emp.map(|e| e.6).to_vec())),
+            ("deptno", i(&emp.map(|e| e.7))),
+        ],
+    )
+    .await;
+    create_cols(
+        catalog,
+        &ns,
+        "bonus",
+        vec![
+            ("ename", s(&["JONES", "JONES", "KING"])),
+            ("job", s(&["MANAGER", "MANAGER", "PRESIDENT"])),
+            ("sal", Col::F64(vec![2975.0, 2975.0, 5000.0])),
+            ("comm", Col::F64(vec![200.0, 300.0, 1000.0])),
+        ],
+    )
+    .await;
+    create_cols(
+        catalog,
+        &ns,
+        "salgrade",
+        vec![
+            ("grade", i(&[1, 2, 3, 4, 5])),
+            ("losal", i(&[700, 1201, 1401, 2001, 3001])),
+            ("hisal", i(&[1200, 1400, 2000, 3000, 9999])),
+        ],
+    )
+    .await;
+    create_cols(
+        catalog,
+        &ns,
+        "pet",
+        vec![
+            (
+                "pname",
+                s(&[
+                    "FELIX", "HAMMY", "OREO", "RUBY", "SNOOPY", "STEALTH", "TIGER", "TRAMP",
+                ]),
+            ),
+            (
+                "empno",
+                Col::I32(vec![
+                    Some(7566),
+                    Some(7876),
+                    Some(7566),
+                    Some(7566),
+                    Some(7499),
+                    Some(7902),
+                    Some(7788),
+                    None,
+                ]),
+            ),
+            (
+                "species",
+                s(&["CAT", "HAMSTER", "CAT", "DOG", "DOG", "CAT", "CAT", "DOG"]),
+            ),
+            ("age", i(&[5, 1, 2, 7, 7, 5, 3, 4])),
+        ],
+    )
+    .await;
 }
 
 /// `sales.events`: three appends of three rows (one file each); returns the snapshot ids.
@@ -532,6 +794,26 @@ async fn create_cols(
                 );
                 afields.push(fid(Field::new(n, DataType::Float64, true), id));
                 arrays.push(Arc::new(Float64Array::from(v)));
+            }
+            Col::OptF64(v) => {
+                fields.push(
+                    NestedField::optional(id, n, Type::Primitive(PrimitiveType::Double)).into(),
+                );
+                afields.push(fid(Field::new(n, DataType::Float64, true), id));
+                arrays.push(Arc::new(Float64Array::from(v)));
+            }
+            Col::I32(v) => {
+                fields
+                    .push(NestedField::optional(id, n, Type::Primitive(PrimitiveType::Int)).into());
+                afields.push(fid(Field::new(n, DataType::Int32, true), id));
+                arrays.push(Arc::new(Int32Array::from(v)));
+            }
+            Col::Date(v) => {
+                fields.push(
+                    NestedField::optional(id, n, Type::Primitive(PrimitiveType::Date)).into(),
+                );
+                afields.push(fid(Field::new(n, DataType::Date32, true), id));
+                arrays.push(Arc::new(Date32Array::from(v)));
             }
         }
     }
