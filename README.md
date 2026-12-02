@@ -33,7 +33,10 @@ what it read. It never writes your tables.
 - 🤖 **Agents, safely.** An MCP server with `list_metrics`, `search`, `explain` and `query_metric`,
   under each user's identity. Raw SQL only with its own scope. No language model inside.
 - ✅ **Contracts as tests, results as lineage.** `berglens check` runs your ODCS rules and fails CI on
-  a blocking failure; every run is an OpenLineage event.
+  a blocking failure, and `--ref audit` checks a branch before you publish it (write-audit-publish).
+  Every run is an OpenLineage event.
+- ⏳ **Branches, tags, time travel.** `select … from sales."orders@audit"` reads any ref or snapshot
+  under the same restrictions. On unrestricted tables, filters prune files before they are read.
 - 🛰️ **Arrow Flight SQL** for ADBC, pandas, Polars and BI tools. One binary, any REST catalog.
 
 [![An analyst's answer: only EU rows, emails masked, cards showing the last four digits](https://raw.githubusercontent.com/hupe1980/berglens/main/site/static/screenshots/ask-restricted.webp)](https://raw.githubusercontent.com/hupe1980/berglens/main/site/static/screenshots/ask-restricted.webp)
@@ -72,6 +75,7 @@ export BERGLENS_CONTRACTS=contracts/    # ODCS contracts: *.odcs.yaml
 
 berglens metric total_revenue --by customers.region --where "customers.segment = 'SMB'"
 berglens check                          # exit 1 when a blocking rule fails
+berglens check --ref audit              # the staged branch, before it is published
 ```
 
 For an agent, run `berglens serve --identity exchange` and point the MCP client at
@@ -87,7 +91,8 @@ For an agent, run `berglens serve --identity exchange` and point the MCP client 
 | [Identity](https://hupe1980.github.io/berglens/docs/identity/) | `direct`, `exchange`, `service`; audit correlation |
 | [Metrics](https://hupe1980.github.io/berglens/docs/metrics/) | Ossie models, the question grammar, error codes |
 | [MCP](https://hupe1980.github.io/berglens/docs/mcp/) | tools, scopes, connecting an agent |
-| [Data contracts](https://hupe1980.github.io/berglens/docs/quality/) | rules, verdict API, OpenLineage |
+| [SQL and provenance](https://hupe1980.github.io/berglens/docs/sql/) | branches, tags, time travel, pruning, budgets |
+| [Data contracts](https://hupe1980.github.io/berglens/docs/quality/) | rules, verdict API, write-audit-publish, OpenLineage |
 | [Flight SQL and Grafana](https://hupe1980.github.io/berglens/docs/flight-grafana/) | ADBC, pandas, dashboards |
 | [Configuration](https://hupe1980.github.io/berglens/docs/configuration/) | every setting, the HTTP API, exit codes |
 | [Security model](https://hupe1980.github.io/berglens/docs/security/) | what is guaranteed, and how |

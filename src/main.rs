@@ -83,6 +83,9 @@ enum Command {
         /// Only this table (`namespace.table`).
         #[arg(long)]
         table: Option<String>,
+        /// Check a branch, tag or snapshot id instead of the current snapshot (write-audit-publish).
+        #[arg(long = "ref", value_name = "REF")]
+        reference: Option<String>,
         /// Output format (table or json).
         #[arg(long, value_enum, default_value_t = Format::Table)]
         format: Format,
@@ -214,6 +217,7 @@ async fn run(cli: Cli) -> Result<(), Error> {
         Command::Check {
             contract,
             table,
+            reference,
             format,
         } => {
             let contracts = berglens::quality::Contracts::load(&cfg.quality.contracts)?;
@@ -226,6 +230,7 @@ async fn run(cli: Cli) -> Result<(), Error> {
                     &contracts,
                     contract.as_deref(),
                     table.as_deref(),
+                    reference.as_deref(),
                     cred,
                     corr,
                 )

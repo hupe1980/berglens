@@ -7,7 +7,8 @@
 //! below it:
 //!
 //! - for a restricted table every user filter is reported `Unsupported`, so it runs above the scan
-//!   on masked values — and never on a row the row filter discards (no error oracle);
+//!   on masked values — and never on a row the row filter discards (no error oracle); only an
+//!   unrestricted table gets its filters converted for pruning ([`crate::pushdown`]);
 //! - no statistics are reported, so no optimizer rule answers `count(*)` or `min`/`max` from file
 //!   metadata that still counts filtered rows;
 //! - a pushed-down `LIMIT` is applied after the row filter;
@@ -35,10 +36,12 @@ use futures::{StreamExt, TryStreamExt};
 use iceberg::Runtime;
 use iceberg::TableIdent;
 use iceberg::arrow::ArrowReaderBuilder;
+use iceberg::expr::Predicate;
 use iceberg::table::Table;
 
 use crate::catalog::{CatalogSession, LoadedTable, Planning};
 use crate::error::Error;
+use crate::pushdown;
 use crate::restrict::{RestrictionSummary, predicate};
 use crate::storage;
 
@@ -68,6 +71,9 @@ pub struct TableRead {
     /// Snapshot read; `None` for a table without snapshots. A string in JSON.
     #[serde(serialize_with = "crate::provenance::id_as_string")]
     pub snapshot_id: Option<i64>,
+    /// The branch or tag read, when the query named one (`orders@audit`).
+    #[serde(rename = "ref", skip_serializing_if = "Option::is_none")]
+    pub reference: Option<String>,
     /// `client` or `server`.
     pub planning: String,
     /// Restrictions applied (never literals).
@@ -84,14 +90,77 @@ pub struct IcebergTableProvider {
     table: Arc<LoadedTable>,
     ctx: Arc<ReadContext>,
     schema: SchemaRef,
+    snapshot_id: Option<i64>,
+    reference: Option<String>,
 }
 
 impl IcebergTableProvider {
+    /// The table at a branch, tag or snapshot id (`at`), or at its current snapshot.
+    ///
+    /// The schema is the snapshot's own. Restrictions are applied whatever the snapshot; a
+    /// restricted table is refused when the snapshot's schema is not the current one, because the
+    /// catalog wrote its restrictions against the current column names.
+    pub fn at(table: LoadedTable, ctx: Arc<ReadContext>, at: &str) -> Result<Self, Error> {
+        let md = &table.metadata;
+        let (snap, reference) = match md.snapshot_for_ref(at) {
+            Some(s) => (s, Some(at.to_string())),
+            None => match at.parse::<i64>().ok().and_then(|id| md.snapshot_by_id(id)) {
+                Some(s) => (s, None),
+                None => {
+                    // TableMetadata keeps its refs private; the error path can afford JSON.
+                    let json = serde_json::to_value(md.as_ref()).unwrap_or_default();
+                    let mut refs: Vec<&str> = json["refs"]
+                        .as_object()
+                        .map(|o| o.keys().map(String::as_str).collect())
+                        .unwrap_or_default();
+                    refs.sort_unstable();
+                    return Err(Error::Sql(format!(
+                        "{} has no branch, tag or snapshot '{at}' (refs: {})",
+                        table.display_name(),
+                        if refs.is_empty() {
+                            "none".into()
+                        } else {
+                            refs.join(", ")
+                        }
+                    )));
+                }
+            },
+        };
+        let schema = snap.schema(md).map_err(|e| {
+            Error::Upstream(format!("schema of {}@{at}: {e}", table.display_name()))
+        })?;
+        if !table.restrictions.is_empty() && schema.schema_id() != md.current_schema_id() {
+            return Err(Error::Restriction {
+                table: table.display_name(),
+                reason: format!(
+                    "snapshot {} has an older schema; time travel across a schema change is not supported on a restricted table",
+                    snap.snapshot_id()
+                ),
+            });
+        }
+        let arrow = iceberg::arrow::schema_to_arrow_schema(&schema)
+            .map_err(|e| Error::Upstream(format!("schema of {}: {e}", table.display_name())))?;
+        Ok(Self {
+            snapshot_id: Some(snap.snapshot_id()),
+            reference,
+            table: Arc::new(table),
+            ctx,
+            schema: Arc::new(arrow),
+        })
+    }
+
+    /// Whether query filters may be converted for pruning: no restrictions, client planning.
+    fn prunable(&self) -> bool {
+        self.table.restrictions.is_empty() && self.table.planning == Planning::Client
+    }
+
     /// Wrap a loaded table.
     pub fn try_new(table: LoadedTable, ctx: Arc<ReadContext>) -> Result<Self, Error> {
         let schema = iceberg::arrow::schema_to_arrow_schema(table.metadata.current_schema())
             .map_err(|e| Error::Upstream(format!("schema of {}: {e}", table.display_name())))?;
         Ok(Self {
+            snapshot_id: table.metadata.current_snapshot().map(|s| s.snapshot_id()),
+            reference: None,
             table: Arc::new(table),
             ctx,
             schema: Arc::new(schema),
@@ -114,18 +183,26 @@ impl TableProvider for IcebergTableProvider {
         filters: &[&Expr],
     ) -> datafusion::error::Result<Vec<TableProviderFilterPushDown>> {
         // Every filter is evaluated above the scan: for a restricted table this is the
-        // guarantee that user expressions only ever see permitted, masked rows.
-        Ok(vec![
-            TableProviderFilterPushDown::Unsupported;
-            filters.len()
-        ])
+        // guarantee that user expressions only ever see permitted, masked rows. Unrestricted
+        // tables get convertible filters as `Inexact` — used for pruning, still evaluated above.
+        let prunable = self.prunable();
+        Ok(filters
+            .iter()
+            .map(|f| {
+                if prunable && pushdown::to_predicate(f, &self.schema).is_some() {
+                    TableProviderFilterPushDown::Inexact
+                } else {
+                    TableProviderFilterPushDown::Unsupported
+                }
+            })
+            .collect())
     }
 
     async fn scan(
         &self,
         _state: &dyn Session,
         projection: Option<&Vec<usize>>,
-        _filters: &[Expr],
+        filters: &[Expr],
         limit: Option<usize>,
     ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
         let all: Vec<usize> = (0..self.schema.fields().len()).collect();
@@ -180,12 +257,18 @@ impl TableProvider for IcebergTableProvider {
             EmissionType::Incremental,
             Boundedness::Bounded,
         );
-        let snapshot_id = self
-            .table
-            .metadata
-            .current_snapshot()
-            .map(|s| s.snapshot_id());
+        let prune = if self.prunable() {
+            filters
+                .iter()
+                .filter_map(|f| pushdown::to_predicate(f, &self.schema))
+                .reduce(|a, b| a.and(b))
+        } else {
+            None
+        };
+        let snapshot_id = self.snapshot_id;
         Ok(Arc::new(IcebergScanExec {
+            snapshot_id,
+            prune,
             table: self.table.clone(),
             ctx: self.ctx.clone(),
             read_schema,
@@ -196,6 +279,7 @@ impl TableProvider for IcebergTableProvider {
             read: Arc::new(Mutex::new(TableRead {
                 table: self.table.display_name(),
                 snapshot_id,
+                reference: self.reference.clone(),
                 planning: match self.table.planning {
                     Planning::Client => "client".into(),
                     Planning::Server => "server".into(),
@@ -233,6 +317,8 @@ fn restriction_err(t: &LoadedTable, reason: String) -> DataFusionError {
 /// The scan operator. See the module docs for what it guarantees.
 pub struct IcebergScanExec {
     table: Arc<LoadedTable>,
+    snapshot_id: Option<i64>,
+    prune: Option<Predicate>,
     ctx: Arc<ReadContext>,
     read_schema: SchemaRef,
     output: Vec<usize>,
@@ -282,6 +368,12 @@ impl DisplayAs for IcebergScanExec {
         if !s.masks.is_empty() {
             let m: Vec<String> = s.masks.iter().map(|(c, a)| format!("{c}:{a}")).collect();
             write!(f, ", masks [{}]", m.join(", "))?;
+        }
+        if let Some(r) = self.table_read().reference {
+            write!(f, ", ref={r}")?;
+        }
+        if self.prune.is_some() {
+            write!(f, ", pruned")?;
         }
         if let Some(l) = self.limit {
             write!(f, ", limit={l}")?;
@@ -333,9 +425,20 @@ impl ExecutionPlan for IcebergScanExec {
         let row_filter = self.row_filter.clone();
         let limit = self.limit;
         let record = self.read.clone();
+        let at = (self.snapshot_id, self.prune.clone());
         let out_schema = self.props.eq_properties.schema().clone();
         let stream = futures::stream::once(async move {
-            open(table, ctx, read_schema, output, row_filter, limit, record).await
+            open(
+                table,
+                ctx,
+                at,
+                read_schema,
+                output,
+                row_filter,
+                limit,
+                record,
+            )
+            .await
         })
         .try_flatten();
         Ok(Box::pin(RecordBatchStreamAdapter::new(out_schema, stream)))
@@ -346,9 +449,11 @@ fn ext(e: Error) -> DataFusionError {
     DataFusionError::External(Box::new(e))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn open(
     table: Arc<LoadedTable>,
     ctx: Arc<ReadContext>,
+    (snapshot_id, prune): (Option<i64>, Option<Predicate>),
     read_schema: SchemaRef,
     output: Vec<usize>,
     row_filter: Option<Arc<dyn PhysicalExpr>>,
@@ -362,15 +467,14 @@ async fn open(
         .iter()
         .map(|f| f.name().clone())
         .collect();
-    let snapshot = table.metadata.current_snapshot().cloned();
-    if snapshot.is_none() {
+    let Some(snapshot_id) = snapshot_id else {
         return Ok(futures::stream::empty().boxed());
-    }
+    };
     let (tasks, io) = match table.planning {
         Planning::Server => {
             let plan = ctx
                 .session
-                .plan_scan(&table, &columns, None)
+                .plan_scan(&table, &columns, Some(snapshot_id))
                 .await
                 .map_err(ext)?;
             let mut creds = plan.storage_credentials.clone();
@@ -412,11 +516,11 @@ async fn open(
                 b = b.metadata_location(l.clone());
             }
             let t = b.build().map_err(|e| ext(e.into()))?;
-            let scan = t
-                .scan()
-                .select(columns.clone())
-                .build()
-                .map_err(|e| ext(e.into()))?;
+            let mut scan = t.scan().snapshot_id(snapshot_id).select(columns.clone());
+            if let Some(p) = prune {
+                scan = scan.with_filter(p);
+            }
+            let scan = scan.build().map_err(|e| ext(e.into()))?;
             let tasks: Vec<_> = scan
                 .plan_files()
                 .await

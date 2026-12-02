@@ -73,7 +73,7 @@ Exit codes: `0` ok · `1` query or catalog error, or blocking checks failed · `
 | `POST /v1/query` `{"sql"}` | `{columns, rows, provenance}` |
 | `GET /v1/tables`, `GET /v1/tables/{namespace}/{table}` | visible tables; one table's facts |
 | `GET /v1/metrics`, `POST /v1/metrics/query`, `POST /v1/metrics/explain` | metrics |
-| `POST /v1/quality/check`, `GET /v1/quality/verdict?table=` | data contracts |
+| `POST /v1/quality/check` `{contract?, table?, ref?}`, `GET /v1/quality/verdict?table=&ref=` | data contracts; `ref` checks a branch, tag or snapshot |
 | `/mcp`, `/.well-known/oauth-protected-resource` | MCP |
 | `/ui/` | the UI |
 | `GET /healthz`, `GET /readyz` | liveness, readiness |

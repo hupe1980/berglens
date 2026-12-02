@@ -42,6 +42,10 @@ does the batch move on. Because of where that is:
   finds nothing; it cannot tell you whether Alice exists.
 - **Your filters never run on hidden rows.** An expression that would error on a hidden row — a
   division by zero, a failed cast — cannot reveal that the row exists.
+- **No pruning with your filters.** Filters on an unrestricted table help skip files; on a
+  restricted one they are never pushed below the scan.
+- **Every snapshot.** Reading a branch, tag or old snapshot (`"orders@audit"`) applies the same
+  restrictions. A snapshot with an older schema is refused.
 - **No statistics shortcut.** A restricted table reports no row counts or column bounds, so
   `count(*)` and `min`/`max` are computed from the permitted rows.
 - **`EXPLAIN` shows which columns are filtered and which are masked — never the filter's values.**

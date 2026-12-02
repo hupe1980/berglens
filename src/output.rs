@@ -103,7 +103,11 @@ pub fn footer(p: &Provenance, color: bool) -> String {
             .snapshot_id
             .map(|i| i.to_string())
             .unwrap_or_else(|| "no snapshot".into());
-        let mut line = format!(" {} @ {snap}", t.table);
+        let name = match &t.reference {
+            Some(r) => format!("{}@{r}", t.table),
+            None => t.table.clone(),
+        };
+        let mut line = format!(" {name} @ {snap}");
         let r = &t.restrictions;
         let mut parts = Vec::new();
         if r.row_filter {
@@ -261,10 +265,14 @@ pub fn write_reports(
         } else {
             ""
         };
+        let table = match &r.reference {
+            Some(at) => format!("{}@{at}", r.table),
+            None => r.table.clone(),
+        };
         writeln!(
             out,
-            "📋 {} · {} @ {snap}{lock}   {verdict}",
-            r.contract, r.table
+            "📋 {} · {table} @ {snap}{lock}   {verdict}",
+            r.contract
         )
         .map_err(io)?;
         let width = r.results.iter().map(|x| x.rule.len()).max().unwrap_or(0);

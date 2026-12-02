@@ -7,12 +7,14 @@ weight = 3
 ## Works today
 
 - SQL over any Iceberg REST catalog; client- and server-side planning; deletes and deletion vectors.
+- Branches, tags and time travel (`"orders@audit"`); file pruning on unrestricted tables.
 - Iceberg read restrictions: the row filter and all nine projection actions, fail-closed.
 - Identity: `direct`, `exchange` (RFC 8693), `service`; request ids and trace context on every call.
 - Metrics: Apache Ossie wide-table queries with all 17 error codes.
 - MCP server: five tools, scope-gated SQL, protected-resource metadata.
 - Arrow Flight SQL; Grafana through the HTTP API.
-- ODCS data-contract checks, verdict API, scheduler, OpenLineage events.
+- ODCS data-contract checks, verdict API, write-audit-publish checks on branches, scheduler,
+  OpenLineage events.
 - The web UI.
 
 ## Not by design
@@ -23,7 +25,6 @@ Writing tables · being a catalog · running a language model · a lineage serve
 
 - Ossie's relational layer (`AGG()` in SQL).
 - A Postgres-wire endpoint (for BI tools without Flight SQL).
-- Checks on write-audit-publish branches, and time travel.
 - Anomaly checks from result history; tracking erasure requests.
 - Results as Iceberg tables.
 

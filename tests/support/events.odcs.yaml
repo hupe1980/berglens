@@ -1,0 +1,17 @@
+apiVersion: v3.2.0
+kind: DataContract
+id: events-contract
+name: Events
+version: 1.0.0
+status: active
+servers:
+  - server: lake
+    type: iceberg
+    namespace: sales
+schema:
+  - name: events
+    physicalType: table
+    description: Staged on branch audit; main is what readers see.
+    quality:
+      - {id: events.rows, metric: rowCount, mustBeLessOrEqualTo: 6}
+      - {id: events.max_id, type: sql, query: "SELECT MAX(id) FROM {object}", mustBeLessOrEqualTo: 6}

@@ -1,6 +1,6 @@
 +++
 title = "Data contracts and lineage"
-description = "Run ODCS data-contract rules against Iceberg tables with berglens: CI exit codes, a publishable verdict for pipelines, metadata-first row counts, and OpenLineage events with data-quality assertions."
+description = "Run ODCS data-contract rules against Iceberg tables with berglens: CI exit codes, a publishable verdict for pipelines, write-audit-publish checks on branches, metadata-first row counts, and OpenLineage events with data-quality assertions."
 weight = 22
 +++
 
@@ -45,13 +45,34 @@ Comparisons: `mustBe`, `mustNotBe`, `mustBeGreaterThan`, `mustBeGreaterOrEqualTo
 **A rule that cannot be evaluated is an error, never a pass** — a query returning text or no row, a
 `DELETE`, a read of a file. Checks run under the caller's identity and restrictions, read-only.
 
-Row counts come from metadata only when they are exact: no delete files in the snapshot and no
-restrictions on the caller. Every result says whether it came from `metadata` or a `scan`.
+Every rule reads the same snapshot: the one the report names. Row counts come from that
+snapshot's metadata only when they are exact: no delete files and no restrictions on the caller. Every result says whether it came from `metadata` or a `scan`.
 
 ## A verdict for pipelines
 
 `GET /v1/quality/verdict?table=sales.orders` answers `{publishable, snapshot_id, failed}` for the
 current snapshot — a gate before a pipeline publishes or a downstream job reads.
+
+## Write-audit-publish
+
+A writer commits to a branch, berglens checks that branch, and only a publishable branch is merged
+into `main`:
+
+```bash
+berglens check --table sales.events --ref audit          # exit 1: do not publish
+curl "$LENS/v1/quality/verdict?table=sales.events&ref=audit"
+```
+
+```text
+📋 events-contract · sales.events@audit @ 8227397038052490215   ❌ not publishable
+   ❌ events.rows                 rowCount        9 (expected ≤ 6) (metadata)
+   ❌ events.max_id               sql             9 (expected ≤ 6)
+```
+
+`ref` is a branch, tag or snapshot id (`POST /v1/quality/check` takes `{"table", "ref"}`). The
+ref is resolved once, and every rule reads that snapshot, even if the branch moves during the run.
+The report names the ref and the snapshot. An unknown ref is an error, never a fallback to `main`.
+On the [table page](@/docs/ui.md), each branch and tag has its own **Check**.
 
 ## Scheduled checks and lineage
 

@@ -228,6 +228,7 @@ impl Lake {
         )
         .unwrap();
         create_with_rows(&catalog, &ab, "t", small, Some(b)).await;
+        let events_snapshots = create_events(&catalog, &sales).await;
 
         // The Ossie wide-table worked examples (Appendix B.1/B.2).
         let shop = NamespaceIdent::new("shop".into());
@@ -298,6 +299,7 @@ impl Lake {
         for (ns, name) in [
             (vec!["sales"], "orders"),
             (vec!["sales"], "empty"),
+            (vec!["sales"], "events"),
             (vec!["a", "b"], "t"),
             (vec!["shop"], "customers"),
             (vec!["shop"], "orders"),
@@ -306,7 +308,18 @@ impl Lake {
         ] {
             let ident = TableIdent::from_strs(ns.iter().copied().chain([name])).unwrap();
             let t = catalog.load_table(&ident).await.unwrap();
-            let md = serde_json::to_value(t.metadata()).unwrap();
+            let mut md = serde_json::to_value(t.metadata()).unwrap();
+            if name == "events" {
+                // main stays at the second append; the third is staged on branch `audit`
+                // (write-audit-publish), and tag `v1` marks the first.
+                let [s1, s2, s3] = events_snapshots;
+                md["current-snapshot-id"] = json!(s2);
+                md["refs"] = json!({
+                    "main": {"snapshot-id": s2, "type": "branch"},
+                    "audit": {"snapshot-id": s3, "type": "branch"},
+                    "v1": {"snapshot-id": s1, "type": "tag"},
+                });
+            }
             st.tables.insert(
                 format!("{}\u{1f}{name}", ns.join("\u{1f}")),
                 (md, t.metadata_location().unwrap_or_default().to_string()),
@@ -409,6 +422,59 @@ pub enum Col {
     F64(Vec<f64>),
 }
 
+/// `sales.events`: three appends of three rows (one file each); returns the snapshot ids.
+async fn create_events(catalog: &Arc<dyn Catalog>, ns: &NamespaceIdent) -> [i64; 3] {
+    let schema = Schema::builder()
+        .with_fields(vec![
+            NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+            NestedField::optional(2, "kind", Type::Primitive(PrimitiveType::String)).into(),
+            NestedField::optional(3, "day", Type::Primitive(PrimitiveType::Date)).into(),
+        ])
+        .build()
+        .unwrap();
+    let creation = TableCreation::builder()
+        .name("events".to_string())
+        .schema(schema)
+        .build();
+    catalog.create_table(ns, creation).await.unwrap();
+    let ident = TableIdent::new(ns.clone(), "events".into());
+    let arrow = Arc::new(ArrowSchema::new(vec![
+        fid(Field::new("id", DataType::Int64, false), 1),
+        fid(Field::new("kind", DataType::Utf8, true), 2),
+        fid(Field::new("day", DataType::Date32, true), 3),
+    ]));
+    let mut ids = [0; 3];
+    for (i, kinds) in [["a", "b", "a"], ["b", "c", "b"], ["c", "a", "c"]]
+        .iter()
+        .enumerate()
+    {
+        let first = i as i64 * 3 + 1;
+        let b = RecordBatch::try_new(
+            arrow.clone(),
+            vec![
+                Arc::new(Int64Array::from_iter_values(first..first + 3)),
+                Arc::new(StringArray::from(kinds.to_vec())),
+                // 2026-01-01 is day 20454
+                Arc::new(Date32Array::from_iter_values(
+                    (0..3).map(|d| 20454 + i as i32 * 10 + d),
+                )),
+            ],
+        )
+        .unwrap();
+        let table = catalog.load_table(&ident).await.unwrap();
+        append(catalog, &table, b).await;
+        ids[i] = catalog
+            .load_table(&ident)
+            .await
+            .unwrap()
+            .metadata()
+            .current_snapshot()
+            .unwrap()
+            .snapshot_id();
+    }
+    ids
+}
+
 /// A table of optional string/double columns with the given rows.
 async fn create_cols(
     catalog: &Arc<dyn Catalog>,
@@ -456,8 +522,17 @@ async fn create_with_rows(
         .build();
     let table = catalog.create_table(ns, creation).await.unwrap();
     let Some(batch) = batch else { return };
+    append(catalog, &table, batch).await;
+}
+
+/// Commit one data file with `batch` to `table`.
+async fn append(catalog: &Arc<dyn Catalog>, table: &iceberg::table::Table, batch: RecordBatch) {
     let loc = DefaultLocationGenerator::new(table.metadata()).unwrap();
-    let names = DefaultFileNameGenerator::new("data".to_string(), None, DataFileFormat::Parquet);
+    let names = DefaultFileNameGenerator::new(
+        format!("data-{}", table.metadata().snapshots().count()),
+        None,
+        DataFileFormat::Parquet,
+    );
     let pw = ParquetWriterBuilder::new(
         WriterProperties::builder().build(),
         table.metadata().current_schema().clone(),
@@ -474,7 +549,7 @@ async fn create_with_rows(
         .unwrap();
     w.write(batch).await.unwrap();
     let files = w.close().await.unwrap();
-    let tx = Transaction::new(&table);
+    let tx = Transaction::new(table);
     let tx = tx.fast_append().add_data_files(files).apply(tx).unwrap();
     tx.commit(catalog.as_ref()).await.unwrap();
 }
@@ -688,9 +763,11 @@ async fn plan(
                 .collect()
         })
         .unwrap_or_default();
-    let tasks: Vec<_> = table
-        .scan()
-        .select(select)
+    let mut scan = table.scan().select(select);
+    if let Some(id) = req["snapshot-id"].as_i64() {
+        scan = scan.snapshot_id(id);
+    }
+    let tasks: Vec<_> = scan
         .build()
         .unwrap()
         .plan_files()

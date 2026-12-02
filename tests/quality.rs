@@ -30,7 +30,7 @@ async fn check(c: &Config) -> TableReport {
     let corr = Correlation::new(None, None);
     let cred = lens.identity().for_cli(&corr).await.unwrap();
     let contracts = Contracts::load(&c.quality.contracts).unwrap();
-    lens.check(&contracts, None, None, cred, corr)
+    lens.check(&contracts, None, None, None, cred, corr)
         .await
         .unwrap()
         .remove(0)

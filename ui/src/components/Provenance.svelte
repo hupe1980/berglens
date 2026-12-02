@@ -25,6 +25,7 @@
         {#each p.tables as t}
           <li>
             <a class="mono" href={`#/table/${encodeURIComponent(t.table)}`}>{t.table}</a>
+            {#if t.ref}<span class="ref mono">@{t.ref}</span>{/if}
             <span class="muted mono">@ {t.snapshot_id ?? "no snapshot"}</span>
             <span class="muted">{plural(t.files, "file read")} · {bytes(t.bytes)} · {t.planning} planning</span>
             {#if t.restrictions.row_filter}
@@ -67,6 +68,13 @@
 </div>
 
 <style>
+  .ref {
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: var(--accent-soft);
+    color: var(--accent-ink);
+    font-size: 12px;
+  }
   .grid {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));

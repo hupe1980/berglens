@@ -29,6 +29,11 @@ async fn demo_server() {
             "/tests/support/orders.odcs.yaml"
         )
         .into(),
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/support/events.odcs.yaml"
+        )
+        .into(),
     ];
     c.lineage.jsonl = Some(dir.path().join("lineage.jsonl"));
     let state = AppState::new(&c).unwrap();
@@ -41,7 +46,7 @@ async fn demo_server() {
         .await
         .unwrap();
     let reports = lens
-        .check(&state.contracts, None, None, cred, corr)
+        .check(&state.contracts, None, None, None, cred, corr)
         .await
         .unwrap();
     state.sinks.emit(&reports, "demo").await;

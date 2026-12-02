@@ -30,6 +30,7 @@ pub mod lineage;
 pub mod mcp;
 pub mod output;
 pub mod provenance;
+pub mod pushdown;
 pub mod quality;
 pub mod restrict;
 pub mod scan;

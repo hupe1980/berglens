@@ -1,12 +1,40 @@
 +++
 title = "SQL and provenance"
-description = "Run read-only SQL over Apache Iceberg tables with berglens: what is allowed, how budgets work, and what the provenance of every answer tells you."
+description = "Run read-only SQL over Apache Iceberg tables with berglens: branches, tags and time travel, file pruning, budgets, and the provenance of every answer."
 weight = 10
 +++
 
 berglens runs SQL with [Apache DataFusion](https://datafusion.apache.org/) over the tables of one
 Iceberg REST catalog, addressed `namespace.table` (or `iceberg.namespace.table`). The dialect is
 DataFusion's, close to PostgreSQL. `information_schema` and `SHOW TABLES` list what you can see.
+
+## Branches, tags and time travel
+
+Append `@` and a branch, tag or snapshot id to a table name to read that snapshot. Quote the name,
+since `@` is not part of a plain identifier:
+
+```sql
+select count(*) from sales."orders@audit";              -- a branch (write-audit-publish)
+select * from sales."orders@v2026-11" where id < 100;    -- a tag
+select * from sales."orders@6512379044412345678";        -- a snapshot id
+```
+
+A table whose name really contains `@` still wins. An unknown ref fails and lists the table's refs.
+The snapshot is read with its own schema. **Your restrictions apply to every snapshot**; on a
+restricted table, a snapshot with an older schema is refused, because the catalog's restrictions
+name the current columns. Provenance names the ref.
+
+## Pruning
+
+On a table with no restrictions for you, berglens turns your filters into an Iceberg predicate, so
+planning skips files and row groups that cannot match: a column compared with a literal of exactly
+its type (integers, strings, booleans, dates, timestamps), `IN`, `IS [NOT] NULL`, `LIKE 'prefix%'`,
+combined with `AND`, `OR`, `NOT`. Each filter still runs on every row read, so pruning only skips
+data the filter would drop anyway. `EXPLAIN` shows `pruned` on such a scan, and `files` in the
+provenance shows the saving.
+
+A restricted table is never pruned: your filter must not run before the catalog's row filter
+and masks (see [read restrictions](@/docs/restrictions.md)).
 
 ## Read-only, by construction
 
@@ -33,6 +61,7 @@ Every answer carries what the executed plan actually did — not what the SQL te
 | Field | Meaning |
 |---|---|
 | `tables[].table`, `snapshot_id` | each table read and the snapshot it was read at (ids are strings: they exceed 2⁵³) |
+| `tables[].ref` | the branch or tag, when the query named one |
 | `tables[].restrictions` | whether rows were filtered (and on which columns), which columns were masked and how |
 | `tables[].planning` | `client` (berglens read the manifests) or `server` (the catalog planned the scan) |
 | `tables[].files`, `bytes` | file reads and bytes read |

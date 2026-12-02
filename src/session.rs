@@ -488,15 +488,30 @@ impl SchemaProvider for LensSchema {
         if let Some(t) = self.loaded.lock().unwrap().get(&key) {
             return Ok(Some(t.clone()));
         }
-        let table = match self.read.session.load_table(&self.namespace, name).await {
-            Ok(t) => t,
-            Err(Error::TableNotFound { .. }) => return Ok(None),
-            Err(e) => return Err(datafusion::error::DataFusionError::External(Box::new(e))),
+        let ext = |e: Error| datafusion::error::DataFusionError::External(Box::new(e));
+        // `orders@audit` reads a branch, tag or snapshot id — unless a table has that literal name.
+        let (table, at) = match self.read.session.load_table(&self.namespace, name).await {
+            Ok(t) => (t, None),
+            Err(Error::TableNotFound { .. }) => {
+                let Some((base, at)) = name
+                    .rsplit_once('@')
+                    .filter(|(b, a)| !b.is_empty() && !a.is_empty())
+                else {
+                    return Ok(None);
+                };
+                match self.read.session.load_table(&self.namespace, base).await {
+                    Ok(t) => (t, Some(at)),
+                    Err(Error::TableNotFound { .. }) => return Ok(None),
+                    Err(e) => return Err(ext(e)),
+                }
+            }
+            Err(e) => return Err(ext(e)),
         };
-        let provider: Arc<dyn TableProvider> = Arc::new(
-            IcebergTableProvider::try_new(table, self.read.clone())
-                .map_err(|e| datafusion::error::DataFusionError::External(Box::new(e)))?,
-        );
+        let provider = match at {
+            None => IcebergTableProvider::try_new(table, self.read.clone()),
+            Some(at) => IcebergTableProvider::at(table, self.read.clone(), at),
+        };
+        let provider: Arc<dyn TableProvider> = Arc::new(provider.map_err(ext)?);
         self.loaded.lock().unwrap().insert(key, provider.clone());
         Ok(Some(provider))
     }

@@ -55,6 +55,20 @@ cover it (with **Run checks**), the metrics built on it, and recent quality runs
 <figcaption>sales.orders for the analyst: restricted rows, two masked columns, a contract and its last runs.</figcaption>
 </figure>
 
+When a table has branches or tags, the page lists them with their snapshot and row count. Each
+one has **Query**, which opens Ask on `"table@ref"`, and, when a contract covers the table,
+**Check**. Check gives that ref's verdict in its row: write-audit-publish without leaving the page.
+
+<figure class="shot">
+<a href="../../screenshots/table-refs.webp" aria-label="Open the full-size screenshot: The table page for sales.events with branch audit checked">
+<picture>
+<source srcset="../../screenshots/table-refs-dark.webp" media="(prefers-color-scheme: dark)">
+<img src="../../screenshots/table-refs.webp" alt="The table page for sales.events: branch audit has 9 rows and 2 blocking failures; tag v1 has 3 rows" width="2720" height="1720" loading="lazy" decoding="async">
+</picture>
+</a>
+<figcaption>Branch audit is checked before it is published: two blocking failures, so it is not merged.</figcaption>
+</figure>
+
 Erasure requests are not tracked yet; the page says so rather than implying a table is clean.
 
 ## Security

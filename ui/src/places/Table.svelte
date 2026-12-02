@@ -8,14 +8,16 @@
   let facts = $state<TableFacts | null>(null);
   let failure = $state<string | null>(null);
   let reports = $state<Report[] | null>(null);
-  let checking = $state(false);
+  let checking = $state<string | null>(null); // the ref being checked ("" = current snapshot)
   let checkFailure = $state<string | null>(null);
+  let refVerdicts = $state<Record<string, Report[]>>({});
 
   $effect(() => {
     const dot = name.lastIndexOf(".");
     facts = null;
     failure = null;
     reports = null;
+    refVerdicts = {};
     get<TableFacts>(`/v1/tables/${encodeURIComponent(name.slice(0, dot))}/${encodeURIComponent(name.slice(dot + 1))}`)
       .then((f) => (facts = f))
       .catch((e) => (failure = e instanceof ApiError ? e.message : String(e)));
@@ -24,18 +26,28 @@
   const masked = $derived(new Map(facts?.restrictions.masks ?? []));
   const summary = $derived(facts?.snapshot?.summary ?? {});
 
-  async function check() {
-    if (!facts) return;
-    checking = true;
+  // Checks the current snapshot, or a branch before it is published (write-audit-publish).
+  async function check(ref = "") {
+    if (!facts || checking !== null) return;
+    checking = ref;
     checkFailure = null;
     try {
-      reports = (await post<{ reports: Report[] }>("/v1/quality/check", { table: facts.table })).reports;
+      reports = (await post<{ reports: Report[] }>("/v1/quality/check", ref ? { table: facts.table, ref } : { table: facts.table })).reports;
+      if (ref) refVerdicts[ref] = reports;
     } catch (e) {
       checkFailure = e instanceof ApiError ? e.message : String(e);
     } finally {
-      checking = false;
+      checking = null;
     }
   }
+
+  // SQL over one ref: "namespace"."table@ref".
+  const refQuery = (ref: string) => {
+    const dot = name.lastIndexOf(".");
+    return `select * from ${name.slice(0, dot)}."${name.slice(dot + 1)}@${ref}" limit 100`;
+  };
+  const failures = (rs: Report[]) => rs.flatMap((r) => r.results).filter((x) => x.blocking && (x.status === "failed" || x.status === "error")).length;
+  const others = $derived((facts?.refs ?? []).filter((r) => r.name !== "main"));
 
   const icon = (s: string, blocking: boolean) => (s === "passed" ? "check" : s === "skipped" ? "chevron-right" : s === "failed" && !blocking ? "info" : "xmark");
   const tone = (s: string, blocking: boolean) => (s === "passed" ? "allowed" : s === "failed" && !blocking ? "restricted" : s === "skipped" ? "" : "denied");
@@ -99,6 +111,40 @@
       </section>
     </div>
 
+    {#if others.length}
+      <section class="card" aria-labelledby="t-refs">
+        <h2 class="section-title" id="t-refs"><Symbol name="versions" size={12} /> Branches and tags</h2>
+        <div class="scroll">
+          <table>
+            <thead><tr><th scope="col">Ref</th><th scope="col">Snapshot</th><th scope="col">Committed</th><th scope="col" class="num">Rows</th><th scope="col">Verdict</th><th scope="col"><span class="sr-only">Actions</span></th></tr></thead>
+            <tbody>
+              {#each others as r}
+                <tr>
+                  <td><span class="mono">{r.name}</span> <span class="chip">{r.type}</span></td>
+                  <td class="mono muted">{r.snapshot_id ?? "—"}</td>
+                  <td class="muted">{r.timestamp_ms ? new Date(r.timestamp_ms).toLocaleString() : "—"}</td>
+                  <td class="num">{r.records ? num(Number(r.records)) : "—"}</td>
+                  <td>
+                    {#if refVerdicts[r.name]}
+                      {@const n = failures(refVerdicts[r.name]!)}
+                      {#if n === 0}<span class="state allowed"><Symbol name="check" size={12} />publishable</span>{:else}<span class="state denied"><Symbol name="xmark" size={12} />{plural(n, "blocking failure")}</span>{/if}
+                    {/if}
+                  </td>
+                  <td><div class="actions">
+                    <a class="btn" href={`#/ask?q=${encodeURIComponent(refQuery(r.name))}`}><Symbol name="ask" size={14} />Query</a>
+                    {#if facts.contracts.length}
+                      <button class="btn" onclick={() => check(r.name)} disabled={checking !== null} aria-label={`Run contract checks on ${r.name}`}><Symbol name="check" size={14} />{checking === r.name ? "Checking…" : "Check"}</button>
+                    {/if}
+                  </div></td>
+                </tr>
+              {/each}
+            </tbody>
+          </table>
+        </div>
+        <p class="muted small">Read any of them with <span class="mono">"{name.slice(name.lastIndexOf(".") + 1)}@ref"</span>. Checking a branch before it is published is write-audit-publish; the policy for you applies to every snapshot.</p>
+      </section>
+    {/if}
+
     <section class="card" aria-labelledby="t-schema">
       <h2 class="section-title" id="t-schema"><Symbol name="table" size={12} /> Schema · {plural(facts.schema.length, "column")}</h2>
       <div class="scroll">
@@ -125,11 +171,12 @@
           <ul>
             {#each facts.contracts as c}<li><span class="mono">{c.id}</span>{#if c.version}<span class="chip">v{c.version}</span>{/if}<span class="muted">{plural(c.rules, "rule")}</span></li>{/each}
           </ul>
-          <button class="btn" onclick={check} disabled={checking}><Symbol name="check" size={14} />{checking ? "Checking…" : "Run checks"}</button>
+          <button class="btn" onclick={() => check()} disabled={checking !== null}><Symbol name="check" size={14} />{checking === "" ? "Checking…" : "Run checks"}</button>
           {#if checkFailure}<p class="state denied" role="alert"><Symbol name="warning" size={12} />{checkFailure}</p>{/if}
           {#each reports ?? [] as r}
             <p class="verdict">
               {#if r.publishable}<span class="state allowed"><Symbol name="check" size={12} />publishable</span>{:else}<span class="state denied"><Symbol name="xmark" size={12} />not publishable</span>{/if}
+              {#if r.ref}<span class="chip mono">@{r.ref}</span>{/if}
               <span class="muted small">snapshot {r.snapshot_id ?? "—"} · {r.elapsed_ms} ms</span>
             </p>
             <ul class="rules">
@@ -282,6 +329,15 @@
   }
   a:hover {
     text-decoration: underline;
+  }
+  .actions {
+    display: flex;
+    gap: var(--s2);
+    justify-content: flex-end;
+  }
+  .num {
+    text-align: right;
+    font-variant-numeric: tabular-nums;
   }
   .verdict {
     display: flex;

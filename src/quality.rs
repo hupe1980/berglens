@@ -213,7 +213,10 @@ pub struct TableReport {
     pub contract_version: Option<String>,
     /// `namespace.table`.
     pub table: String,
-    /// Snapshot checked (a string in JSON).
+    /// The branch or tag checked, when one was asked for (write-audit-publish).
+    #[serde(rename = "ref", skip_serializing_if = "Option::is_none")]
+    pub reference: Option<String>,
+    /// Snapshot checked (a string in JSON). Every rule reads exactly this snapshot.
     #[serde(serialize_with = "crate::provenance::id_as_string")]
     pub snapshot_id: Option<i64>,
     /// Rules.
@@ -577,12 +580,14 @@ fn first_number(out: &crate::session::QueryOutput, col: usize) -> std::result::R
 }
 
 impl Lens {
-    /// Run the checks of the matching contract objects under `credential`.
+    /// Run the checks of the matching contract objects under `credential`, at the table's current
+    /// snapshot or at `reference` (a branch, tag or snapshot id).
     pub async fn check(
         &self,
         contracts: &Contracts,
         contract: Option<&str>,
         table: Option<&str>,
+        reference: Option<&str>,
         credential: CatalogCredential,
         corr: Correlation,
     ) -> Result<Vec<TableReport>> {
@@ -598,8 +603,15 @@ impl Lens {
         let mut reports = Vec::new();
         for (c, o, ns, tbl) in targets {
             reports.push(
-                self.check_object(c, o, &ns, &tbl, credential.clone(), corr.clone())
-                    .await,
+                self.check_object(
+                    c,
+                    o,
+                    (&ns, &tbl),
+                    reference,
+                    credential.clone(),
+                    corr.clone(),
+                )
+                .await,
             );
         }
         Ok(reports)
@@ -609,24 +621,54 @@ impl Lens {
         &self,
         c: &Contract,
         o: &SchemaObject,
-        ns: &[String],
-        tbl: &str,
+        (ns, tbl): (&[String], &str),
+        reference: Option<&str>,
         cred: CatalogCredential,
         corr: Correlation,
     ) -> TableReport {
         let started = Instant::now();
         let display = format!("{}.{tbl}", ns.join("."));
-        let table_ref = format!(
-            "{}.{}.{}",
-            quoted(CATALOG_NAME),
-            quoted(&ns.join(".")),
-            quoted(tbl)
-        );
         let mut results = Vec::new();
-        let loaded = self.load_table(cred.clone(), corr.clone(), ns, tbl).await;
+        let loaded = self
+            .load_table(cred.clone(), corr.clone(), ns, tbl)
+            .await
+            .and_then(|t| {
+                // The snapshot to check: the ref's, or the current one. A ref that does not
+                // resolve is an error, never a fallback to main.
+                let snap = match reference {
+                    None => t.metadata.current_snapshot().cloned(),
+                    Some(r) => Some(
+                        t.metadata
+                            .snapshot_for_ref(r)
+                            .or_else(|| r.parse().ok().and_then(|id| t.metadata.snapshot_by_id(id)))
+                            .cloned()
+                            .ok_or_else(|| {
+                                Error::Sql(format!(
+                                    "{display} has no branch, tag or snapshot '{r}'"
+                                ))
+                            })?,
+                    ),
+                };
+                Ok((t, snap))
+            });
+        // Every rule reads the snapshot the report names, even if the branch moves meanwhile.
+        let table_ref = match loaded.as_ref().ok().and_then(|(_, s)| s.as_ref()) {
+            Some(s) => format!(
+                "{}.{}.{}",
+                quoted(CATALOG_NAME),
+                quoted(&ns.join(".")),
+                quoted(&format!("{tbl}@{}", s.snapshot_id()))
+            ),
+            None => format!(
+                "{}.{}.{}",
+                quoted(CATALOG_NAME),
+                quoted(&ns.join(".")),
+                quoted(tbl)
+            ),
+        };
         let (snapshot_id, exact_count, restricted) = match &loaded {
-            Ok(t) => {
-                let snap = t.metadata.current_snapshot();
+            Ok((t, snap)) => {
+                let snap = snap.as_ref();
                 let summary = snap
                     .map(|s| s.summary().additional_properties.clone())
                     .unwrap_or_default();
@@ -784,6 +826,7 @@ impl Lens {
                 .unwrap_or_else(|| "contract".into()),
             contract_version: c.version.clone(),
             table: display,
+            reference: reference.map(String::from),
             snapshot_id,
             results,
             publishable,

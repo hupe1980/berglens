@@ -66,6 +66,8 @@ export interface Restrictions {
 // Snapshot ids are 64-bit: the API sends them as strings so no JavaScript number rounds them.
 export interface TableRead {
   table: string;
+  /** The branch or tag the query named (`orders@audit`). */
+  ref?: string;
   snapshot_id: string | null;
   planning: string;
   restrictions: Restrictions;
@@ -121,11 +123,19 @@ export interface RuleResult {
 export interface Report {
   contract: string;
   table: string;
+  ref?: string;
   snapshot_id: string | null;
   results: RuleResult[];
   publishable: boolean;
   elapsed_ms: number;
   restricted: boolean;
+}
+export interface Ref {
+  name: string;
+  type: "branch" | "tag";
+  snapshot_id: string | null;
+  timestamp_ms: number | null;
+  records: string | null;
 }
 export interface TableFacts {
   table: string;
@@ -136,6 +146,7 @@ export interface TableFacts {
   schema: { id: number; name: string; type: string; required: boolean; doc?: string | null }[];
   snapshot: { id: string; timestamp_ms: number; operation: string; summary: Record<string, string> } | null;
   snapshots: number;
+  refs: Ref[];
   owner: string | null;
   retention: { max_snapshot_age_ms: string | null; min_snapshots_to_keep: string | null; max_ref_age_ms: string | null };
   planning: string;

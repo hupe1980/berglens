@@ -265,6 +265,30 @@ async fn table_facts(
             "summary": sn.summary().additional_properties,
         })
     });
+    // Branches and tags (TableMetadata keeps refs private; its JSON form has them). `main` first.
+    let mut refs: Vec<serde_json::Value> = serde_json::to_value(md.as_ref())
+        .ok()
+        .and_then(|j| j.get("refs").and_then(|r| r.as_object()).cloned())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(name, r)| {
+            let id = r["snapshot-id"].as_i64();
+            let sn = id.and_then(|id| md.snapshot_by_id(id));
+            serde_json::json!({
+                "name": name,
+                "type": r["type"],
+                "snapshot_id": id.map(|i| i.to_string()),
+                "timestamp_ms": sn.map(|s| s.timestamp_ms()),
+                "records": sn.and_then(|s| s.summary().additional_properties.get("total-records").cloned()),
+            })
+        })
+        .collect();
+    refs.sort_by_key(|r| {
+        (
+            r["name"] != "main",
+            r["name"].as_str().unwrap_or("").to_string(),
+        )
+    });
     let props = md.properties();
     let pick = |k: &str| props.get(k).cloned();
     let full = t.display_name();
@@ -303,6 +327,7 @@ async fn table_facts(
         "schema": schema,
         "snapshot": snapshot,
         "snapshots": md.snapshots().count(),
+        "refs": refs,
         "owner": owner,
         "retention": {
             "max_snapshot_age_ms": pick("history.expire.max-snapshot-age-ms"),
@@ -358,6 +383,9 @@ fn recent_lineage(s: &AppState, table: &str, n: usize) -> Vec<serde_json::Value>
 struct CheckRequest {
     contract: Option<String>,
     table: Option<String>,
+    /// Branch, tag or snapshot id; the current snapshot when absent.
+    #[serde(rename = "ref")]
+    reference: Option<String>,
 }
 
 async fn run_checks(
@@ -365,12 +393,13 @@ async fn run_checks(
     headers: &HeaderMap,
     contract: Option<&str>,
     table: Option<&str>,
+    reference: Option<&str>,
 ) -> std::result::Result<(Correlation, Vec<crate::quality::TableReport>), Problem> {
     let (corr, cred) = s.caller(headers).await?;
     let _slot = s.slot(&corr).await?;
     let reports = s
         .lens
-        .check(&s.contracts, contract, table, cred, corr.clone())
+        .check(&s.contracts, contract, table, reference, cred, corr.clone())
         .await
         .map_err(|e| Problem::new(e, &corr))?;
     s.sinks
@@ -385,7 +414,15 @@ async fn quality_check(
     body: Option<Json<CheckRequest>>,
 ) -> Response {
     let req = body.map(|b| b.0).unwrap_or_default();
-    match run_checks(&s, &headers, req.contract.as_deref(), req.table.as_deref()).await {
+    match run_checks(
+        &s,
+        &headers,
+        req.contract.as_deref(),
+        req.table.as_deref(),
+        req.reference.as_deref(),
+    )
+    .await
+    {
         Ok((corr, reports)) => with_correlation(
             Json(serde_json::json!({ "reports": reports })).into_response(),
             &corr,
@@ -397,15 +434,18 @@ async fn quality_check(
 #[derive(Deserialize)]
 struct VerdictQuery {
     table: String,
+    #[serde(rename = "ref")]
+    reference: Option<String>,
 }
 
-/// Is the table's current snapshot publishable under its contracts?
+/// Is the table's current snapshot — or the snapshot of `ref`, for write-audit-publish —
+/// publishable under its contracts?
 async fn quality_verdict(
     State(s): State<AppState>,
     headers: HeaderMap,
     Query(q): Query<VerdictQuery>,
 ) -> Response {
-    match run_checks(&s, &headers, None, Some(&q.table)).await {
+    match run_checks(&s, &headers, None, Some(&q.table), q.reference.as_deref()).await {
         Ok((corr, reports)) => {
             let failed: Vec<&crate::quality::RuleResult> = reports
                 .iter()
@@ -420,6 +460,7 @@ async fn quality_verdict(
                 .collect();
             let body = serde_json::json!({
                 "table": q.table,
+                "ref": q.reference,
                 "snapshot_id": reports.first().and_then(|r| r.snapshot_id).map(|s| s.to_string()),
                 "publishable": failed.is_empty(),
                 "failed": failed,
@@ -459,7 +500,7 @@ pub async fn schedule_checks(s: AppState, every: std::time::Duration) {
             }
             match s
                 .lens
-                .check(&s.contracts, None, Some(&name), cred, corr)
+                .check(&s.contracts, None, Some(&name), None, cred, corr)
                 .await
             {
                 Ok(reports) => {

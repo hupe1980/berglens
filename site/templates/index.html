@@ -128,7 +128,9 @@
     <p class="section__lede">
       Point berglens at your <a href="https://bitol-io.github.io/open-data-contract-standard/" rel="noopener">ODCS</a> contracts and
       <code>berglens check</code> runs every rule against the lake, failing CI when a blocking rule fails. Row counts come
-      from snapshot metadata when that is exact. Each run becomes an OpenLineage event with data-quality assertions.
+      from snapshot metadata when that is exact. Check a branch before you publish it —
+      <code>berglens check --ref audit</code> — and every rule reads exactly that snapshot. Each run becomes an
+      OpenLineage event with data-quality assertions.
     </p>
     <figure class="shot">
   <a href="{{ get_url(path='screenshots/table.webp', trailing_slash=false) }}" aria-label="Open the full-size screenshot: The table page for sales.orders: snapshot, policy for the caller, retention, schema with masked columns, data contract results and lineage">
@@ -159,8 +161,8 @@ open http://localhost:7070/ui/</code></pre>
       </article>
       <article class="shape">
         <h3>In CI</h3>
-<pre><code class="language-bash">BERGLENS_CONTRACTS=contracts/ berglens check
-# exit 1 when a blocking rule fails</code></pre>
+<pre><code class="language-bash">BERGLENS_CONTRACTS=contracts/ berglens check --ref audit
+# exit 1: the staged branch is not publishable</code></pre>
       </article>
       <article class="shape">
         <h3>For an agent</h3>
