@@ -167,7 +167,8 @@ async fn run(cli: Cli) -> Result<(), Error> {
         Command::Metrics { model, format } => {
             let models = berglens::semantic::Models::load(&cfg.metrics.models)?;
             let list = berglens::semantic::list(&models, model.as_deref());
-            output::write_metrics(&mut std::io::stdout().lock(), &list, format)
+            let verified = berglens::semantic::verified_queries(&models, model.as_deref());
+            output::write_metrics(&mut std::io::stdout().lock(), &list, &verified, format)
         }
         Command::Metric {
             metrics,
@@ -204,6 +205,9 @@ async fn run(cli: Cli) -> Result<(), Error> {
                 .await?;
             for n in &a.lowered.notes {
                 eprintln!("note: {n}");
+            }
+            if let Some(v) = &a.verified {
+                eprintln!("{}", output::verified_line(v));
             }
             let color = std::io::stdout().is_terminal();
             output::write_query(

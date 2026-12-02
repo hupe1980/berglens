@@ -95,6 +95,20 @@ export interface Answer {
   provenance: Provenance;
   sql?: string;
   notes?: string[];
+  /** Set when the query is one an owner verified. */
+  verified?: Verified | null;
+}
+export interface Verified {
+  question: string;
+  verified_by?: string;
+  verified_at?: string;
+}
+/** A question an owner checked, with the Layer 3 query that answers it. */
+export interface VerifiedQuery extends Verified {
+  model: string;
+  name?: string;
+  query: Record<string, unknown>;
+  use_as_onboarding_question?: boolean;
 }
 export interface MetricInfo {
   name: string;

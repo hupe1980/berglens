@@ -12,7 +12,7 @@ what it read. It never writes your tables.
 [![docs](https://img.shields.io/badge/docs-hupe1980.github.io%2Fberglens-1f5fd6)](https://hupe1980.github.io/berglens/)
 [![license](https://img.shields.io/badge/license-Apache--2.0%20OR%20MIT-blue)](#license)
 
-[![berglens answering "total_revenue, total_returns by region": a table, bars, the tables read and the policy applied](https://raw.githubusercontent.com/hupe1980/berglens/main/site/static/screenshots/ask.webp)](https://raw.githubusercontent.com/hupe1980/berglens/main/site/static/screenshots/ask.webp)
+[![berglens answering the verified question "SMB revenue and returns by region": the verified mark, a table, bars, the tables read and the policy applied](https://raw.githubusercontent.com/hupe1980/berglens/main/site/static/screenshots/ask.webp)](https://raw.githubusercontent.com/hupe1980/berglens/main/site/static/screenshots/ask.webp)
 
 📖 **[Documentation](https://hupe1980.github.io/berglens/)** · [Getting started](https://hupe1980.github.io/berglens/docs/getting-started/) · [The UI](https://hupe1980.github.io/berglens/docs/ui/) · [MCP](https://hupe1980.github.io/berglens/docs/mcp/)
 
@@ -29,7 +29,8 @@ what it read. It never writes your tables.
   restrictions applied — from the executed plan, not the question's text.
 - 📊 **Metrics defined once.** Ask `total_revenue by region`; berglens follows Ossie's semantics —
   the model's joins, no double counting, no lost rows — and answers an ambiguous question with the
-  spec's error code instead of a guess.
+  spec's error code instead of a guess. Questions an owner verified come first, and their answers
+  say so.
 - 🤖 **Agents, safely.** An MCP server with `list_metrics`, `search`, `explain`, `query_metric` and
   `check_table` (is this table fresh and sound?), under each user's identity. Raw SQL only with its own scope. No language model inside.
 - ✅ **Contracts as tests, results as lineage.** `berglens check` runs your ODCS rules and fails CI on

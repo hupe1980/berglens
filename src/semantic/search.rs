@@ -23,7 +23,7 @@ const VALUES_PER_FIELD: usize = 5;
 /// One search result.
 #[derive(Debug, Clone, Serialize)]
 pub struct Match {
-    /// `metric`, `field` or `value`.
+    /// `verified`, `metric`, `field` or `value`.
     pub kind: &'static str,
     /// Reference to use in a query.
     pub name: String,
@@ -34,6 +34,9 @@ pub struct Match {
     /// Matching values (kind `value`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub values: Vec<String>,
+    /// The query that answers a verified question (kind `verified`): run it with `query_metric`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub query: Option<serde_json::Value>,
     #[serde(skip)]
     score: u32,
 }
@@ -80,6 +83,21 @@ pub async fn search(
     let mut out: Vec<Match> = Vec::new();
     let mut probes: Vec<(String, &Dataset, &Field, u32)> = Vec::new();
     for m in models.all() {
+        // Questions an owner verified rank first: their answer is the checked one.
+        for v in m.ai_context.verified_queries() {
+            let (s, why) = score(&words, &v.question, &[], "");
+            if s > 0 {
+                out.push(Match {
+                    kind: "verified",
+                    name: v.question.clone(),
+                    model: m.name.clone(),
+                    why: format!("verified question: {why}"),
+                    values: vec![],
+                    query: Some(v.query.clone()),
+                    score: s + 4,
+                });
+            }
+        }
         for d in &m.datasets {
             for x in &d.metrics {
                 let (s, why) = score(
@@ -99,6 +117,7 @@ pub async fn search(
                         model: m.name.clone(),
                         why,
                         values: vec![],
+                        query: None,
                         score: s + 1,
                     });
                 }
@@ -121,6 +140,7 @@ pub async fn search(
                         model: m.name.clone(),
                         why,
                         values: vec![],
+                        query: None,
                         score: s,
                     });
                 }
@@ -147,6 +167,7 @@ pub async fn search(
                     model: m.name.clone(),
                     why,
                     values: vec![],
+                    query: None,
                     score: s + 1,
                 });
             }
@@ -198,6 +219,7 @@ pub async fn search(
                         model,
                         why: format!("values contain “{term}”"),
                         values,
+                        query: None,
                         score: 4,
                     })
                 }

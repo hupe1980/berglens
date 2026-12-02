@@ -529,8 +529,11 @@ struct MetricsListQuery {
 }
 
 async fn metrics_list(State(s): State<AppState>, Query(q): Query<MetricsListQuery>) -> Response {
-    Json(serde_json::json!({ "metrics": semantic::list(&s.models, q.model.as_deref()) }))
-        .into_response()
+    Json(serde_json::json!({
+        "metrics": semantic::list(&s.models, q.model.as_deref()),
+        "verified_queries": semantic::verified_queries(&s.models, q.model.as_deref()),
+    }))
+    .into_response()
 }
 
 fn metric_body(
@@ -553,8 +556,13 @@ async fn metrics_explain(
         None,
         headers.get("x-request-id").and_then(|v| v.to_str().ok()),
     );
-    match metric_body(&body).and_then(|(m, q)| semantic::explain(&s.models, m.as_deref(), &q)) {
-        Ok((model, l)) => Json(serde_json::json!({"model": model, "sql": l.sql, "columns": l.columns, "branches": l.branches, "notes": l.notes})).into_response(),
+    match metric_body(&body).and_then(|(m, q)| {
+        semantic::explain(&s.models, m.as_deref(), &q).map(|(model, l)| {
+            let verified = semantic::verified(&s.models, Some(&model), &q);
+            (model, l, verified)
+        })
+    }) {
+        Ok((model, l, verified)) => Json(serde_json::json!({"model": model, "sql": l.sql, "columns": l.columns, "branches": l.branches, "notes": l.notes, "verified": verified})).into_response(),
         Err(e) => Problem::new(e, &corr).into_response(),
     }
 }
@@ -588,6 +596,7 @@ async fn metrics_query(
                 "provenance": a.output.provenance,
                 "sql": a.lowered.sql,
                 "notes": a.lowered.notes,
+                "verified": a.verified,
             });
             with_correlation(Json(body).into_response(), &corr)
         }

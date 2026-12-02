@@ -1,6 +1,6 @@
 // The question grammar: `<metric>[, <metric>] [by <field>[, <field>]] [where <expression>]`, with short
 // names and synonyms resolved against the loaded models. A line starting with SQL keywords is SQL.
-import type { MetricInfo } from "./api";
+import type { MetricInfo, VerifiedQuery } from "./api";
 
 export interface MetricQuery {
   metrics: string[];
@@ -53,10 +53,25 @@ export function parse(text: string, all: MetricInfo[]): MetricQuery {
 }
 
 export interface Suggestion {
-  kind: "metric" | "by";
+  kind: "verified" | "metric" | "by";
   label: string;
   note?: string;
   value: string;
+}
+
+/** The verified question `text` is, ignoring case and surrounding space. */
+export const findVerified = (text: string, verified: VerifiedQuery[]): VerifiedQuery | undefined =>
+  verified.find((v) => v.question.trim().toLowerCase() === text.trim().toLowerCase());
+
+/** Verified questions containing every typed word, onboarding questions first. */
+export function suggestVerified(text: string, verified: VerifiedQuery[]): Suggestion[] {
+  const words = text.toLowerCase().split(/\s+/).filter((w) => w.length > 1);
+  if (!words.length || isSql(text)) return [];
+  return verified
+    .filter((v) => words.every((w) => v.question.toLowerCase().includes(w)))
+    .sort((a, b) => Number(!!b.use_as_onboarding_question) - Number(!!a.use_as_onboarding_question))
+    .slice(0, 3)
+    .map((v) => ({ kind: "verified", label: v.question, note: v.verified_by ? `verified by ${v.verified_by}` : "verified", value: v.question }));
 }
 
 export function suggest(text: string, all: MetricInfo[]): Suggestion[] {

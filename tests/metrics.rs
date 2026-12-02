@@ -124,3 +124,78 @@ async fn sql_is_shown_and_quoted() {
         "{sql}"
     );
 }
+
+/// An answer is marked verified only when its query is the verified one.
+#[tokio::test]
+async fn verified_answers_are_exact_matches() {
+    let lake = Lake::new().await;
+    let cfg = lake.config(None);
+    let models = Models::load(&cfg.metrics.models).unwrap();
+    let lens = Lens::new(&cfg).unwrap();
+    let mark = |q: Value| {
+        let (lens, models) = (&lens, &models);
+        async move {
+            let corr = Correlation::new(None, None);
+            let cred = lens.identity().for_cli(&corr).await.unwrap();
+            let q = MetricQuery::from_json(&q).unwrap();
+            lens.metric(models, None, &q, cred, corr)
+                .await
+                .unwrap()
+                .verified
+        }
+    };
+    let smb = "customers.segment = 'SMB'";
+    let v = mark(json!({"metrics": ["orders.total_revenue", "returns.total_returns"], "dimensions": ["customers.region"], "filter": smb}))
+        .await
+        .expect("the verified query");
+    assert_eq!(v.question, "SMB revenue and returns by region");
+    assert_eq!(v.verified_by.as_deref(), Some("finance@example.com"));
+    assert_eq!(
+        v.verified_at.as_deref(),
+        Some("2026-12-02T00:00:00Z"),
+        "epoch seconds as a time"
+    );
+    // Order, case, aliases and filter whitespace do not matter …
+    assert!(mark(json!({"metrics": [{"metric": "Returns.Total_Returns", "alias": "r"}, "orders.total_revenue"], "dimensions": ["customers.region"], "filter": "customers.segment   =  'SMB'"})).await.is_some());
+    // … anything else does.
+    for q in [
+        json!({"metrics": ["orders.total_revenue", "returns.total_returns"], "dimensions": ["customers.region"], "filter": "customers.segment = 'ENT'"}),
+        json!({"metrics": ["orders.total_revenue", "returns.total_returns"], "dimensions": ["customers.region"]}),
+        json!({"metrics": ["orders.total_revenue", "returns.total_returns"], "dimensions": ["customers.segment"], "filter": smb}),
+        json!({"metrics": ["orders.total_revenue", "returns.total_returns", "customers.customer_count"], "dimensions": ["customers.region"], "filter": smb}),
+    ] {
+        assert!(mark(q.clone()).await.is_none(), "{q}");
+    }
+    let list = berglens::semantic::verified_queries(&models, None);
+    assert_eq!(list.len(), 2);
+    assert!(list[0].query.use_as_onboarding_question);
+}
+
+/// A verified query that does not compile, or a repeated question, stops the model from loading.
+#[test]
+fn stale_verified_queries_do_not_load() {
+    let base = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/support/shop.ossie.yaml"
+    ))
+    .unwrap();
+    let stale = base.replace(
+        "query: {metrics: [orders.total_revenue], dimensions: [customers.region]}",
+        "query: {metrics: [orders.revenue], dimensions: [customers.region]}",
+    );
+    let e = berglens::semantic::Model::parse(&stale, "shop")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        e.contains("verified question \"Revenue by region\"") && e.contains("E_"),
+        "{e}"
+    );
+    let twice = base.replace(
+        "question: SMB revenue and returns by region",
+        "question: revenue BY region",
+    );
+    let e = berglens::semantic::Model::parse(&twice, "shop")
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("appears twice"), "{e}");
+}

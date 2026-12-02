@@ -4,6 +4,20 @@ name: shop
 description: Orders, returns and visits by customer
 ai_context:
   instructions: Use for revenue and returns analysis.
+  verified_queries:
+    - name: revenue_by_region
+      question: Revenue by region
+      query: {metrics: [orders.total_revenue], dimensions: [customers.region]}
+      verified_by: finance@example.com
+      verified_at: "2026-11-30"
+      use_as_onboarding_question: true
+    - question: SMB revenue and returns by region
+      query:
+        metrics: [orders.total_revenue, returns.total_returns]
+        dimensions: [customers.region]
+        filter: "customers.segment = 'SMB'"
+      verified_by: finance@example.com
+      verified_at: 1796169600
 datasets:
   - name: customers
     source: shop.customers

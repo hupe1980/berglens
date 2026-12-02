@@ -11,17 +11,20 @@ catalog lets *you* see — every request carries your token.
 
 One box. Type a metric in plain words — `total_revenue by region where customers.segment = 'SMB'` —
 or SQL. Suggestions complete metric names (and their synonyms), then the dimensions those metrics
-can be grouped by. The answer comes with a chart when there is one dimension, and with its
-provenance: the SQL that ran, the tables and snapshots read, and the policy that applied.
+can be grouped by. Questions an owner [verified](@/docs/metrics.md#verified-queries) come first,
+both among the examples and in the suggestions, and typing one exactly runs the checked query. The
+answer is marked *Verified*, with who checked it and when, and comes with a chart when there is one
+dimension and with its provenance: the SQL that ran, the tables and snapshots read, and the policy
+that applied.
 
 <figure class="shot">
-<a href="../../screenshots/ask.webp" aria-label="Open the full-size screenshot: Ask: total_revenue and total_returns by region, with a bar chart, the tables read and the policy applied">
+<a href="../../screenshots/ask.webp" aria-label="Open the full-size screenshot: Ask: the verified question SMB revenue and returns by region, marked verified, with a bar chart, the tables read and the policy applied">
 <picture>
 <source srcset="../../screenshots/ask-dark.webp" media="(prefers-color-scheme: dark)">
-<img src="../../screenshots/ask.webp" alt="Ask: total_revenue and total_returns by region, with a bar chart, the tables read and the policy applied" width="2720" height="1720" loading="lazy" decoding="async">
+<img src="../../screenshots/ask.webp" alt="Ask: the verified question SMB revenue and returns by region, marked verified, with a bar chart, the tables read and the policy applied" width="2720" height="1720" loading="lazy" decoding="async">
 </picture>
 </a>
-<figcaption>A metric question. Regions without orders or returns keep their row (Ossie's NULL group).</figcaption>
+<figcaption>A verified question. Regions without orders or returns keep their row (Ossie's NULL group).</figcaption>
 </figure>
 
 An analyst whose view the catalog restricts sees the same table differently — and the page says so:

@@ -502,3 +502,65 @@ async fn check_table_is_not_listed_without_contracts() {
     let (_, _, list) = rpc(&base, Some(&ann), "tools/list", json!({}), None).await;
     assert!(!names(&list).contains(&"check_table".to_string()));
 }
+
+/// Agents find the verified question first, run its query, and get the mark with the answer.
+#[tokio::test]
+async fn verified_questions_come_first_and_answers_say_so() {
+    let lake = Lake::new().await;
+    lake.policy("exchanged-ann", Policy::default());
+    let base = spawn(&exchange(&lake)).await;
+    let ann = token(&lake.issuer(), AUDIENCE, "ann", 300);
+    let (_, _, r) = rpc(
+        &base,
+        Some(&ann),
+        "tools/call",
+        call("search", json!({"query": "revenue region"})),
+        None,
+    )
+    .await;
+    let first = &r["result"]["structuredContent"]["matches"][0];
+    assert_eq!(
+        (first["kind"].clone(), first["name"].clone()),
+        (json!("verified"), json!("Revenue by region")),
+        "{r}"
+    );
+    let query = first["query"].clone();
+    let (_, _, a) = rpc(
+        &base,
+        Some(&ann),
+        "tools/call",
+        call("query_metric", query),
+        None,
+    )
+    .await;
+    let v = &a["result"]["structuredContent"]["verified"];
+    assert_eq!(v["question"], "Revenue by region", "{a}");
+    assert_eq!(v["verified_by"], "finance@example.com");
+    let (_, _, a) = rpc(
+        &base,
+        Some(&ann),
+        "tools/call",
+        call("query_metric", json!({"metrics": ["orders.total_revenue"]})),
+        None,
+    )
+    .await;
+    assert!(
+        a["result"]["structuredContent"]["verified"].is_null(),
+        "{a}"
+    );
+    let (_, _, l) = rpc(
+        &base,
+        Some(&ann),
+        "tools/call",
+        call("list_metrics", json!({})),
+        None,
+    )
+    .await;
+    assert_eq!(
+        l["result"]["structuredContent"]["verified_queries"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+}

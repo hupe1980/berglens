@@ -92,7 +92,7 @@ fn tools(sql: bool, contracts: bool) -> Vec<Tool> {
     let mut v = vec![
         Tool::new(
             "list_metrics",
-            "List the governed metrics and the dimensions each can be grouped by. Start here.",
+            "List the governed metrics, the dimensions each can be grouped by, and the verified queries — questions an owner checked, with the query that answers them. Start here; prefer a verified query when one fits.",
             obj(json!({"type": "object", "properties": {"model": {"type": "string"}}, "additionalProperties": false})),
         )
         .with_raw_output_schema(obj(json!({"type": "object", "properties": {"metrics": {"type": "array"}}, "required": ["metrics"]})))
@@ -113,7 +113,7 @@ fn tools(sql: bool, contracts: bool) -> Vec<Tool> {
         .with_annotations(ro.clone()),
         Tool::new(
             "query_metric",
-            "Answer a metric question: metrics grouped by dimensions with an optional filter. Joins are chosen by the model; rows are never double-counted. Results include provenance (tables, snapshots, restrictions applied).",
+            "Answer a metric question: metrics grouped by dimensions with an optional filter. Joins are chosen by the model; rows are never double-counted. Results include provenance (tables, snapshots, restrictions applied) and, when the query is one an owner verified, `verified` with who and when — say so in your answer.",
             obj(query_schema()),
         )
         .with_raw_output_schema(obj(table_schema()))
@@ -228,7 +228,10 @@ impl McpService {
         match name {
             "list_metrics" => {
                 let model = args.get("model").and_then(Value::as_str);
-                success(json!({"metrics": semantic::list(&s.models, model)}))
+                success(json!({
+                    "metrics": semantic::list(&s.models, model),
+                    "verified_queries": semantic::verified_queries(&s.models, model),
+                }))
             }
             "search" => {
                 let Some(q) = args.get("query").and_then(Value::as_str) else {
@@ -253,7 +256,7 @@ impl McpService {
                 Err(r) => *r,
                 Ok((model, q)) => match semantic::explain(&s.models, model.as_deref(), &q) {
                     Ok((m, l)) => success(
-                        json!({"model": m, "sql": l.sql, "columns": l.columns, "branches": l.branches, "notes": l.notes}),
+                        json!({"model": m, "sql": l.sql, "columns": l.columns, "branches": l.branches, "notes": l.notes, "verified": semantic::verified(&s.models, Some(&m), &q)}),
                     ),
                     Err(e) => from_error(e),
                 },
@@ -265,7 +268,11 @@ impl McpService {
                     .metric(&s.models, model.as_deref(), &q, c.credential, c.correlation)
                     .await
                 {
-                    Ok(a) => success(table(&a.output, Some(&a.lowered.sql))),
+                    Ok(a) => {
+                        let mut v = table(&a.output, Some(&a.lowered.sql));
+                        v["verified"] = json!(a.verified);
+                        success(v)
+                    }
                     Err(e) => from_error(e),
                 },
             },

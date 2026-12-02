@@ -5,14 +5,15 @@
   import DataTable from "../components/DataTable.svelte";
   import Bars from "../components/Bars.svelte";
   import Provenance from "../components/Provenance.svelte";
-  import { ApiError, get, post, type Answer, type MetricInfo } from "../lib/api";
-  import { isSql, parse, suggest, type Suggestion } from "../lib/ask";
+  import { ApiError, get, post, type Answer, type MetricInfo, type VerifiedQuery } from "../lib/api";
+  import { findVerified, isSql, parse, suggest, suggestVerified, type Suggestion } from "../lib/ask";
   import { plural } from "../lib/format";
 
   let { initial = "", onasked = (_q: string) => {} }: { initial?: string; onasked?: (q: string) => void } = $props();
 
   let text = $state("");
   let metrics = $state<MetricInfo[]>([]);
+  let verified = $state<VerifiedQuery[]>([]);
   let suggestions = $state<Suggestion[]>([]);
   let active = $state(-1);
   let open = $state(false);
@@ -21,13 +22,24 @@
   let failure = $state<{ title: string; message: string; reference?: string } | null>(null);
   let input: HTMLInputElement;
 
-  const examples = $derived(
-    metrics.slice(0, 5).map((m) => m.name.split(".").pop() + (m.dimensions.length ? ` by ${m.dimensions[0]!.split(".").pop()}` : "")),
-  );
+  // Verified questions first (onboarding ones before the rest), then one example per metric.
+  const examples = $derived.by(() => {
+    const checked = [...verified]
+      .sort((a, b) => Number(!!b.use_as_onboarding_question) - Number(!!a.use_as_onboarding_question))
+      .slice(0, 3)
+      .map((v) => ({ text: v.question, verified: true }));
+    const plain = metrics
+      .slice(0, 5 - checked.length)
+      .map((m) => ({ text: m.name.split(".").pop() + (m.dimensions.length ? ` by ${m.dimensions[0]!.split(".").pop()}` : ""), verified: false }));
+    return [...checked, ...plain];
+  });
 
   // A shared link asks before the page has the metric list: every question waits for it.
-  const loaded: Promise<MetricInfo[]> = get<{ metrics: MetricInfo[] }>("/v1/metrics")
-    .then((r) => (metrics = r.metrics))
+  const loaded: Promise<MetricInfo[]> = get<{ metrics: MetricInfo[]; verified_queries?: VerifiedQuery[] }>("/v1/metrics")
+    .then((r) => {
+      verified = r.verified_queries ?? [];
+      return (metrics = r.metrics);
+    })
     .catch(() => (metrics = []));
 
   $effect(() => {
@@ -38,12 +50,18 @@
   });
 
   function refresh() {
-    suggestions = suggest(text, metrics);
+    suggestions = [...suggestVerified(text, verified), ...suggest(text, metrics)];
     active = -1;
     open = suggestions.length > 0;
   }
 
   function pick(s: Suggestion) {
+    if (s.kind === "verified") {
+      text = s.value;
+      open = false;
+      ask();
+      return;
+    }
     text = s.value + " ";
     open = false;
     input.focus();
@@ -73,7 +91,12 @@
     failure = null;
     onasked(q);
     try {
-      answer = isSql(q) ? await post<Answer>("/v1/query", { sql: q }) : await post<Answer>("/v1/metrics/query", parse(q, await loaded));
+      await loaded;
+      // A verified question runs exactly the query its owner checked.
+      const v = findVerified(q, verified);
+      answer = isSql(q)
+        ? await post<Answer>("/v1/query", { sql: q })
+        : await post<Answer>("/v1/metrics/query", v ? { model: v.model, ...v.query } : parse(q, metrics));
       if (isSql(q)) answer.sql = q;
     } catch (err) {
       answer = null;
@@ -124,7 +147,7 @@
       <ul id="suggestions" role="listbox" class="suggest glass">
         {#each suggestions as s, i}
           <li id={`suggestion-${i}`} role="option" aria-selected={i === active} onmousedown={(e) => (e.preventDefault(), pick(s))}>
-            <Symbol name={s.kind === "metric" ? "metric" : "folder"} size={14} />
+            <Symbol name={s.kind === "verified" ? "shield-check" : s.kind === "metric" ? "metric" : "folder"} size={14} />
             <span class="mono">{s.label}</span>
             {#if s.note}<span class="muted note">{s.note}</span>{/if}
           </li>
@@ -136,7 +159,11 @@
   {#if !answer && !failure && !busy}
     {#if examples.length}
       <div class="examples" aria-label="Examples">
-        {#each examples as q}<button class="btn" type="button" onclick={() => example(q)}>{q}</button>{/each}
+        {#each examples as q}
+          <button class="btn" class:checked={q.verified} type="button" onclick={() => example(q.text)} title={q.verified ? "A verified question: its answer is the one an owner checked" : undefined}>
+            {#if q.verified}<Symbol name="shield-check" size={14} />{/if}{q.text}
+          </button>
+        {/each}
       </div>
     {/if}
     <p class="hint muted">
@@ -163,6 +190,11 @@
         <h2 id="answer-title" class="section-title">Answer</h2>
         <span class="muted">{plural(answer.provenance.rows, "row")}{answer.provenance.truncated ? " (truncated)" : ""} · {answer.provenance.elapsed_ms} ms</span>
       </div>
+      {#if answer.verified}
+        <p class="verified state allowed">
+          <Symbol name="shield-check" size={12} />Verified answer to “{answer.verified.question}”{answer.verified.verified_by ? ` · by ${answer.verified.verified_by}` : ""}{answer.verified.verified_at ? ` · ${answer.verified.verified_at.slice(0, 10)}` : ""}
+        </p>
+      {/if}
       {#if answer.rows.length}
         <DataTable columns={answer.columns} rows={answer.rows} caption="Answer" />
         <Bars columns={answer.columns} rows={answer.rows} />
@@ -247,6 +279,13 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+  .examples .checked {
+    color: var(--allowed);
+    border-color: color-mix(in srgb, var(--allowed) 35%, transparent);
+  }
+  .verified {
+    margin: 0 0 var(--s3);
   }
   .examples {
     display: flex;

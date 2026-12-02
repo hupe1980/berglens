@@ -13,8 +13,8 @@ berglens itself calls no language model.
 
 | Tool | What it does |
 |---|---|
-| `list_metrics` | metrics and the dimensions each can be grouped by |
-| `search` | metrics and fields by name, description or synonym; dimension values containing the text ("Germany") |
+| `list_metrics` | metrics, the dimensions each can be grouped by, and the verified queries |
+| `search` | verified questions first (with the query that answers them), then metrics and fields by name, description or synonym, and dimension values containing the text ("Germany") |
 | `explain` | the SQL a metric question becomes, and any assumptions — without running it |
 | `query_metric` | rows and provenance for `{dimensions, metrics, filter}` |
 | `check_table` | can this table be trusted right now? Its contract's verdict — rules, freshness, volume change — on the current snapshot or a `ref` (listed when [contracts](@/docs/quality.md) are loaded) |
@@ -23,6 +23,8 @@ berglens itself calls no language model.
 All tools are read-only, declare input and output schemas, and return structured results. Errors are
 tool results with a code — an Ossie code such as `E_AMBIGUOUS_PATH`, or `forbidden` — so the agent can
 fix its call. Value search runs as the user, so a masked column is only searchable in its masked form.
+When a `query_metric` call asks a [verified query](@/docs/metrics.md#verified-queries), the result
+carries `verified` (question, by, at), so the agent can tell the user it is an owner-checked answer.
 
 `check_table` lets an agent say "this table last updated 3 days ago, past its 1-day SLA" instead of
 answering from stale data. It returns `publishable`, the blocking `failed` rules and every result

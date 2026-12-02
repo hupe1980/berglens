@@ -169,12 +169,17 @@ pub fn bytes(n: u64) -> String {
 pub fn write_metrics(
     out: &mut dyn Write,
     metrics: &[crate::semantic::MetricInfo],
+    verified: &[crate::semantic::VerifiedListing],
     format: Format,
 ) -> Result<()> {
     let io = |e: std::io::Error| Error::Engine(format!("writing output: {e}"));
     if format == Format::Json {
         for m in metrics {
             writeln!(out, "{}", serde_json::to_string(m).unwrap()).map_err(io)?;
+        }
+        for v in verified {
+            let line = serde_json::json!({"verified_query": v});
+            writeln!(out, "{line}").map_err(io)?;
         }
         return Ok(());
     }
@@ -193,7 +198,47 @@ pub fn write_metrics(
             writeln!(out, "   {:<width$}  by {}", "", m.dimensions.join(", ")).map_err(io)?;
         }
     }
+    if !verified.is_empty() {
+        writeln!(out, "\nVerified questions").map_err(io)?;
+        for v in verified {
+            writeln!(out, "✓ {}", v.query.question).map_err(io)?;
+            // Validated on load, so it parses.
+            if let Ok(q) = crate::semantic::MetricQuery::from_json(&v.query.query) {
+                let refs = |e: &[crate::semantic::lower::Entry]| {
+                    e.iter()
+                        .map(|x| x.reference.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                let by = refs(&q.dimensions);
+                writeln!(
+                    out,
+                    "   {}{}{}",
+                    refs(&q.metrics),
+                    if by.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" by {by}")
+                    },
+                    q.filter.map(|f| format!(" where {f}")).unwrap_or_default()
+                )
+                .map_err(io)?;
+            }
+        }
+    }
     Ok(())
+}
+
+/// "✓ verified answer: …" for a metric answer whose query an owner checked.
+pub fn verified_line(v: &crate::semantic::Verified) -> String {
+    let mut s = format!("✓ verified answer: “{}”", v.question);
+    match (&v.verified_by, &v.verified_at) {
+        (Some(b), Some(a)) => s.push_str(&format!(" (by {b}, {a})")),
+        (Some(b), None) => s.push_str(&format!(" (by {b})")),
+        (None, Some(a)) => s.push_str(&format!(" ({a})")),
+        (None, None) => {}
+    }
+    s
 }
 
 /// Write the table listing.

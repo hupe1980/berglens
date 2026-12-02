@@ -8,7 +8,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use super::expr;
 use crate::error::{Error, Result};
@@ -65,13 +65,76 @@ pub enum AiContext {
         /// Example questions or queries.
         #[serde(default)]
         examples: Vec<serde_json::Value>,
+        /// Questions with the query an owner checked answers them (model level).
+        #[serde(default)]
+        verified_queries: Vec<VerifiedQuery>,
     },
     /// Absent.
     #[default]
     None,
 }
 
+/// A question and the query an owner checked answers it — Snowflake's verified-query fields, with
+/// an Ossie Layer 3 query in place of SQL.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct VerifiedQuery {
+    /// Short name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// The question, as people ask it.
+    pub question: String,
+    /// A Layer 3 query: `{metrics, dimensions, filter}`.
+    pub query: serde_json::Value,
+    /// Who checked it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_by: Option<String>,
+    /// When: an ISO 8601 date or time, or epoch seconds (as Snowflake writes it).
+    #[serde(
+        default,
+        deserialize_with = "when",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub verified_at: Option<String>,
+    /// Offer it as a starting question.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub use_as_onboarding_question: bool,
+}
+
+/// Epoch seconds become an RFC 3339 time; text is kept as written.
+fn when<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<String>, D::Error> {
+    use serde::de::Error as _;
+    Ok(match Option::<serde_json::Value>::deserialize(d)? {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(s)) => Some(s),
+        Some(serde_json::Value::Number(n)) => {
+            let secs = n
+                .as_i64()
+                .ok_or_else(|| D::Error::custom("verified_at: whole seconds"))?;
+            Some(
+                jiff::Timestamp::from_second(secs)
+                    .map_err(D::Error::custom)?
+                    .to_string(),
+            )
+        }
+        Some(other) => {
+            return Err(D::Error::custom(format!(
+                "verified_at: {other} is neither a date nor epoch seconds"
+            )));
+        }
+    })
+}
+
 impl AiContext {
+    /// Verified queries.
+    pub fn verified_queries(&self) -> &[VerifiedQuery] {
+        match self {
+            Self::Object {
+                verified_queries, ..
+            } => verified_queries,
+            _ => &[],
+        }
+    }
+
     /// Synonyms.
     pub fn synonyms(&self) -> &[String] {
         match self {
@@ -88,6 +151,7 @@ impl AiContext {
                 instructions,
                 synonyms,
                 examples,
+                ..
             } => {
                 let mut s = instructions.clone().unwrap_or_default();
                 for x in synonyms {
@@ -296,7 +360,33 @@ impl Model {
         };
         m.validate()
             .map_err(|e| Error::Config(format!("{origin}: {e}")))?;
+        m.validate_verified()
+            .map_err(|e| Error::Config(format!("{origin}: {e}")))?;
         Ok(m)
+    }
+
+    /// Every verified query must compile against this model, and questions must be unique: a
+    /// stale verified query must not keep its mark.
+    pub fn validate_verified(&self) -> std::result::Result<(), String> {
+        let mut seen = HashSet::new();
+        for v in self.ai_context.verified_queries() {
+            if !seen.insert(v.question.trim().to_lowercase()) {
+                return Err(format!("verified question {:?} appears twice", v.question));
+            }
+            let q = super::lower::MetricQuery::from_json(&v.query).map_err(|e| {
+                format!(
+                    "verified question {:?}: {}: {}",
+                    v.question, e.code, e.message
+                )
+            })?;
+            super::lower::lower(self, &q, crate::session::CATALOG_NAME).map_err(|e| {
+                format!(
+                    "verified question {:?}: {}: {}",
+                    v.question, e.code, e.message
+                )
+            })?;
+        }
+        Ok(())
     }
 
     /// Check what the compiler relies on.

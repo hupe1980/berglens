@@ -49,6 +49,34 @@ Over HTTP, `POST /v1/metrics/query` takes the JSON form
 `{"dimensions": ["customers.region"], "metrics": ["orders.total_revenue"], "filter": "…"}`; in the UI
 and over MCP the same question can be typed or sent as a tool call.
 
+## Verified queries
+
+Some questions have a checked answer. Write them in the model's `ai_context`, with the query that
+answers them (the fields follow Snowflake's verified queries, with an Ossie query in place of SQL):
+
+```yaml
+ai_context:
+  verified_queries:
+    - name: smb_revenue_by_region
+      question: SMB revenue and returns by region
+      query:
+        metrics: [orders.total_revenue, returns.total_returns]
+        dimensions: [customers.region]
+        filter: "customers.segment = 'SMB'"
+      verified_by: finance@example.com
+      verified_at: "2026-11-30"          # or epoch seconds
+      use_as_onboarding_question: true   # offered first in the UI
+```
+
+An answer is marked **verified** (who checked it and when) only when its query *is* a verified one:
+the same metrics and dimensions, in any order and case, and the same filter, give or take
+whitespace. A different filter or one more metric is a different question, so it gets no mark.
+Every verified query is compiled when the model loads, and a stale one (a renamed metric, a
+repeated question) stops the load: a mark must never outlive what it vouched for.
+
+`berglens metrics` lists them, `berglens metric` prints `✓ verified answer: …` when one matches,
+`GET /v1/metrics` returns them as `verified_queries`, and every metric answer carries `verified`.
+
 ## What the semantics guarantee
 
 - **Joins follow the model** along many-to-one relationships; you never write them.

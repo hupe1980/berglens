@@ -44,7 +44,7 @@ async function waitFor(url, ms = 240_000) {
 }
 
 const shots = [
-  { name: "ask", hash: "#/ask?q=" + encodeURIComponent("total_revenue, total_returns by region"), ready: "[aria-labelledby=answer-title]" },
+  { name: "ask", hash: "#/ask?q=" + encodeURIComponent("SMB revenue and returns by region"), ready: "[aria-labelledby=answer-title]" },
   { name: "ask-restricted", hash: "#/ask?q=" + encodeURIComponent("select region, email, card, amount from sales.orders order by amount desc limit 5"), ready: "[aria-labelledby=answer-title]" },
   { name: "tables", hash: "#/tables", ready: "a[href^='#/table/']" },
   { name: "table", hash: "#/table/sales.orders", ready: "[aria-labelledby=t-schema]", click: "button.btn:not(.plain)", after: ".verdict" },

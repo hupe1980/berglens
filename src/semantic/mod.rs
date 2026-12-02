@@ -13,7 +13,7 @@ pub mod search;
 use serde::Serialize;
 
 pub use lower::{Lowered, MetricQuery, OssieError};
-pub use model::{Model, Models};
+pub use model::{Model, Models, VerifiedQuery};
 
 use crate::error::{Error, Result};
 use crate::identity::CatalogCredential;
@@ -29,6 +29,81 @@ pub struct MetricAnswer {
     pub lowered: Lowered,
     /// Model name.
     pub model: String,
+    /// Set when the query is one an owner verified.
+    pub verified: Option<Verified>,
+}
+
+/// The mark on an answer whose query an owner verified.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct Verified {
+    /// The verified question.
+    pub question: String,
+    /// Who checked it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verified_by: Option<String>,
+    /// When.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verified_at: Option<String>,
+}
+
+/// A verified query as listed: the model it belongs to, the question and the query.
+#[derive(Debug, Clone, Serialize)]
+pub struct VerifiedListing {
+    /// Model name.
+    pub model: String,
+    /// The question and its query.
+    #[serde(flatten)]
+    pub query: model::VerifiedQuery,
+}
+
+/// What makes two queries the same question: references compared case-insensitively and in any
+/// order (aliases ignored), the filter with its whitespace collapsed. Nothing looser: a mark on a
+/// different query would lend it an owner's trust.
+fn match_key(q: &MetricQuery) -> (Vec<String>, Vec<String>, Option<String>) {
+    let refs = |v: &[lower::Entry]| {
+        let mut r: Vec<String> = v.iter().map(|e| model::norm(&e.reference)).collect();
+        r.sort();
+        r
+    };
+    let filter = q
+        .filter
+        .as_deref()
+        .map(|f| f.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|f| !f.is_empty());
+    (refs(&q.metrics), refs(&q.dimensions), filter)
+}
+
+/// The verified query `q` equals, if any.
+pub fn verified(models: &Models, model: Option<&str>, q: &MetricQuery) -> Option<Verified> {
+    let m = models.get(model).ok()?;
+    let key = match_key(q);
+    m.ai_context
+        .verified_queries()
+        .iter()
+        .find(|v| MetricQuery::from_json(&v.query).is_ok_and(|vq| match_key(&vq) == key))
+        .map(|v| Verified {
+            question: v.question.clone(),
+            verified_by: v.verified_by.clone(),
+            verified_at: v.verified_at.clone(),
+        })
+}
+
+/// Every verified query of the loaded models (or of one).
+pub fn verified_queries(models: &Models, only: Option<&str>) -> Vec<VerifiedListing> {
+    models
+        .all()
+        .iter()
+        .filter(|m| only.is_none_or(|o| model::norm(o) == model::norm(&m.name)))
+        .flat_map(|m| {
+            m.ai_context
+                .verified_queries()
+                .iter()
+                .map(|v| VerifiedListing {
+                    model: m.name.clone(),
+                    query: v.clone(),
+                })
+        })
+        .collect()
 }
 
 /// A metric as listed to people and agents.
@@ -141,12 +216,14 @@ impl Lens {
         credential: CatalogCredential,
         corr: Correlation,
     ) -> Result<MetricAnswer> {
+        let verified = verified(models, model, q);
         let (model, lowered) = explain(models, model, q)?;
         let output = self.query(credential, corr, &lowered.sql).await?;
         Ok(MetricAnswer {
             output,
             lowered,
             model,
+            verified,
         })
     }
 }

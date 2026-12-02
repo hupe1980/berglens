@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { isSql, parse, suggest } from "./ask";
-import type { MetricInfo } from "./api";
+import { findVerified, isSql, parse, suggest, suggestVerified } from "./ask";
+import type { MetricInfo, VerifiedQuery } from "./api";
 
 const all: MetricInfo[] = [
   { name: "orders.total_revenue", model: "shop", synonyms: ["sales"], dimensions: ["customers.region", "customers.segment", "orders.status"] },
@@ -29,5 +29,22 @@ describe("question grammar", () => {
     expect(suggest("rev", all).map((s) => s.label)).toEqual(["orders.total_revenue", "revenue_per_customer"]);
     expect(suggest("total_returns by r", all).map((s) => s.label)).toEqual(["customers.region", "returns.reason"]);
     expect(suggest("select * from x", all)).toEqual([]);
+  });
+});
+
+
+describe("verified questions", () => {
+  const v: VerifiedQuery[] = [
+    { model: "shop", question: "SMB revenue and returns by region", query: {} },
+    { model: "shop", question: "Revenue by region", query: { metrics: ["orders.total_revenue"] }, verified_by: "finance", use_as_onboarding_question: true },
+  ];
+  it("matches a typed question exactly, ignoring case and space", () => {
+    expect(findVerified("  revenue BY region ", v)?.model).toBe("shop");
+    expect(findVerified("revenue by region where x", v)).toBeUndefined();
+  });
+  it("suggests questions containing every word, onboarding first", () => {
+    expect(suggestVerified("revenue region", v).map((s) => s.label)).toEqual(["Revenue by region", "SMB revenue and returns by region"]);
+    expect(suggestVerified("returns", v)).toHaveLength(1);
+    expect(suggestVerified("select revenue", v)).toEqual([]);
   });
 });
