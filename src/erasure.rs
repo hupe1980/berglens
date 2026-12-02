@@ -31,8 +31,8 @@ pub struct Erasure {
     /// Why `erased` is false although no scanned snapshot matched (restricted view, unscanned).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub caveat: Option<String>,
-    /// Rows matching at `main` now.
-    pub main_rows: u64,
+    /// Rows matching at `main` now; `None` when main's snapshot was not counted.
+    pub main_rows: Option<u64>,
     /// Every retained snapshot that still holds matching rows, newest first.
     pub present_in: Vec<Holding>,
     /// Snapshots scanned / retained.
@@ -85,6 +85,8 @@ struct Ref {
     kind: String,
     snapshot_id: i64,
     max_ref_age_ms: Option<i64>,
+    max_snapshot_age_ms: Option<i64>,
+    min_snapshots_to_keep: Option<usize>,
 }
 
 impl Lens {
@@ -124,19 +126,35 @@ impl Lens {
                     kind: r["type"].as_str().unwrap_or("branch").to_string(),
                     snapshot_id: r["snapshot-id"].as_i64()?,
                     max_ref_age_ms: r["max-ref-age-ms"].as_i64(),
+                    max_snapshot_age_ms: r["max-snapshot-age-ms"].as_i64(),
+                    min_snapshots_to_keep: r["min-snapshots-to-keep"].as_u64().map(|v| v as usize),
                 })
             })
             .collect();
-        // The newest `min_keep` snapshots of main's history are kept whatever their age.
-        let mut protected = Vec::new();
-        let mut next = md.current_snapshot().cloned();
-        while let Some(s) = next.filter(|_| protected.len() < min_keep) {
-            protected.push(s.snapshot_id());
-            next = s
-                .parent_snapshot_id()
-                .and_then(|p| md.snapshot_by_id(p))
-                .cloned();
+        // Each branch keeps the newest `min-snapshots-to-keep` of its history whatever their age,
+        // and the rest until `max-snapshot-age-ms` — its own settings, else the table's.
+        // (snapshot → (branch, position from its head)) for every branch's history.
+        let mut in_branch: std::collections::HashMap<i64, Vec<(usize, usize)>> = Default::default();
+        for (bi, r) in refs.iter().enumerate().filter(|(_, r)| r.kind == "branch") {
+            let mut next = md.snapshot_by_id(r.snapshot_id).cloned();
+            let mut pos = 0;
+            while let Some(s) = next {
+                in_branch
+                    .entry(s.snapshot_id())
+                    .or_default()
+                    .push((bi, pos));
+                pos += 1;
+                next = s
+                    .parent_snapshot_id()
+                    .and_then(|p| md.snapshot_by_id(p))
+                    .cloned();
+            }
         }
+        let missing: Vec<&str> = refs
+            .iter()
+            .filter(|r| md.snapshot_by_id(r.snapshot_id).is_none())
+            .map(|r| r.name.as_str())
+            .collect();
         let current = md.current_snapshot().map(|s| s.snapshot_id());
 
         let mut snaps: Vec<_> = md.snapshots().cloned().collect();
@@ -148,7 +166,7 @@ impl Lens {
             predicate: predicate.clone(),
             erased: false,
             caveat: None,
-            main_rows: 0,
+            main_rows: None,
             present_in: vec![],
             scanned: 0,
             retained,
@@ -193,7 +211,7 @@ impl Lens {
                 })
                 .unwrap_or(0);
             if Some(s.snapshot_id()) == current {
-                out.main_rows = rows;
+                out.main_rows = Some(rows);
             }
             if rows == 0 {
                 continue;
@@ -207,23 +225,42 @@ impl Lens {
                 .iter()
                 .filter(|r| r.snapshot_id == s.snapshot_id())
                 .collect();
-            let (held_by, expires_after) = if Some(s.snapshot_id()) == current {
-                ("main".to_string(), None)
+            // What visibly keeps it: main's head, a ref pointing at it, or only expiry settings.
+            let held_by = if Some(s.snapshot_id()) == current {
+                "main".to_string()
             } else if let Some(r) = pointing.iter().find(|r| r.name != "main") {
-                // A ref holds it until the ref itself expires — never, without an age limit.
-                let limit = r.max_ref_age_ms.or(table_ref_age);
-                (
-                    format!("{} {}", r.kind, r.name),
-                    limit.map(|l| at(s.timestamp_ms().saturating_add(l))),
-                )
-            } else if protected.contains(&s.snapshot_id()) {
-                // Among the newest kept: expirable once newer snapshots push it out.
-                ("expiry".to_string(), None)
+                format!("{} {}", r.kind, r.name)
             } else {
-                (
-                    "expiry".to_string(),
-                    Some(at(s.timestamp_ms().saturating_add(max_age).max(now))),
-                )
+                "expiry".to_string()
+            };
+            // When can it go? Each keeper says until when (None: not yet foreseeable); the
+            // snapshot goes once the last keeper lets it.
+            let ts = s.timestamp_ms();
+            let mut until: Vec<Option<i64>> = Vec::new();
+            for &(bi, pos) in in_branch.get(&s.snapshot_id()).into_iter().flatten() {
+                let b = &refs[bi];
+                if pos < b.min_snapshots_to_keep.unwrap_or(min_keep) {
+                    until.push(None);
+                } else {
+                    until.push(Some(
+                        ts.saturating_add(b.max_snapshot_age_ms.unwrap_or(max_age)),
+                    ));
+                }
+            }
+            for t in pointing.iter().filter(|r| r.kind == "tag") {
+                until.push(
+                    t.max_ref_age_ms
+                        .or(table_ref_age)
+                        .map(|l| ts.saturating_add(l)),
+                );
+            }
+            if until.is_empty() {
+                until.push(Some(ts.saturating_add(max_age))); // in no branch, no tag: next expiry
+            }
+            let expires_after = if until.contains(&None) {
+                None
+            } else {
+                until.into_iter().flatten().max().map(|t| at(t.max(now)))
             };
             out.present_in.push(Holding {
                 snapshot_id: s.snapshot_id(),
@@ -235,7 +272,12 @@ impl Lens {
             });
         }
         let unscanned = retained - out.scanned;
-        out.caveat = if out.restricted {
+        out.caveat = if !missing.is_empty() {
+            Some(format!(
+                "refs {} point at snapshots missing from the metadata",
+                missing.join(", ")
+            ))
+        } else if out.restricted {
             Some("counted over your restricted view: not a proof for the whole table".into())
         } else if unreadable > 0 {
             Some(format!("{unreadable} snapshots could not be read"))

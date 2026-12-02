@@ -221,7 +221,8 @@ export interface Erasure {
   predicate: string;
   erased: boolean;
   caveat?: string;
-  main_rows: number;
+  /** null when main's snapshot was not counted. */
+  main_rows: number | null;
   present_in: { snapshot_id: string; committed_at: string; rows: number; refs: string[]; held_by: string; expires_after?: string }[];
   scanned: number;
   retained: number;

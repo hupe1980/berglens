@@ -79,13 +79,14 @@ impl Alerts {
                         r.table, r.snapshot_id, r.contract
                     );
                     {
+                        // Reserved while in flight, so overlapping checks send it once; released
+                        // again if delivery fails, so the next check retries.
                         let mut sent = self.sent.lock().unwrap();
-                        if sent.contains(&key) {
-                            continue;
-                        }
-                        // Bounded memory: forget everything rather than grow without end.
                         if sent.len() >= 10_000 {
-                            sent.clear();
+                            sent.clear(); // bounded memory: forget rather than grow without end
+                        }
+                        if !sent.insert(key.clone()) {
+                            continue;
                         }
                     }
                     let at = match &r.reference {
@@ -135,15 +136,15 @@ impl Alerts {
                     match self.http.post(url).json(&body).send().await {
                         Ok(resp) if resp.status().is_success() => {
                             delivered += 1;
-                            // Remembered only once delivered: a failed delivery is retried.
-                            self.sent.lock().unwrap().insert(key);
                             crate::telemetry::record_notice(true);
                         }
                         Ok(resp) => {
+                            self.sent.lock().unwrap().remove(&key);
                             crate::telemetry::record_notice(false);
                             tracing::warn!("alert to {}: {}", p.id, resp.status())
                         }
                         Err(e) => {
+                            self.sent.lock().unwrap().remove(&key);
                             crate::telemetry::record_notice(false);
                             tracing::warn!("alert to {}: {}", p.id, crate::catalog::without_url(&e))
                         }

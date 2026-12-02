@@ -142,7 +142,7 @@ async fn unsupported_shapes_are_refused() {
     let lake = Lake::new().await;
     for (sql, code) in [
         (
-            "WITH x AS (SELECT * FROM shop.orders) SELECT AGG(o.total_revenue) FROM shop.orders o",
+            "WITH x AS (SELECT o.order_id FROM shop.orders o JOIN shop.customers c ON c.customer_id = o.customer_id) SELECT AGG(o.total_revenue) FROM x o",
             "E_UNSUPPORTED",
         ),
         (
@@ -168,7 +168,7 @@ async fn unsupported_shapes_are_refused() {
         ),
         (
             "SELECT AGG(x.total_revenue) FROM (SELECT * FROM shop.orders) x",
-            "E_UNSUPPORTED",
+            "E_NAME_NOT_FOUND",
         ),
     ] {
         match run(&lake, None, sql).await {
@@ -216,7 +216,7 @@ async fn restrictions_apply_and_the_sql_that_ran_is_returned() {
         .unwrap();
     assert_eq!(v["rows"], json!([[400.0]]), "{v}");
     assert!(
-        v["sql"].as_str().unwrap().contains("\"__joined\""),
+        v["sql"].as_str().unwrap().contains("joined\" AS (SELECT"),
         "the statement that ran"
     );
     let t = &v["provenance"]["tables"][0];

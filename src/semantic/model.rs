@@ -259,6 +259,10 @@ pub struct Dataset {
     /// AI context.
     #[serde(default)]
     pub ai_context: AiContext,
+    /// Predicates on its fields (by field name) that restrict its source rows: set for a view of
+    /// a dataset (a CTE that filters it), never read from a model file.
+    #[serde(skip)]
+    pub row_filter: Vec<String>,
 }
 
 impl Dataset {

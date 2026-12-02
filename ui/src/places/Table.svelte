@@ -213,7 +213,7 @@
             {:else}
               <span class="state restricted"><Symbol name="warning" size={12} />no match found, but no proof</span>
             {/if}
-            <span class="muted small">main now: {plural(erasure.main_rows, "row")}</span>
+            <span class="muted small">main now: {erasure.main_rows === null ? "not counted" : plural(erasure.main_rows, "row")}</span>
           </p>
           {#if erasure.present_in.length}
             <ul class="holdings">

@@ -79,22 +79,29 @@ statement and runs it like any query, under your identity and restrictions. `POS
 returns that statement as `sql`, and the Ask page shows it. It works in `berglens query`, the
 HTTP API and MCP `query_sql`. A statement without `AGG()` runs as written.
 
-**Conformance.** berglens runs Apache Ossie's 43 relational compliance cases on every build. 35
-give the expected table. The other 8 are refused with an error code, never answered wrongly.
-Supported: one SELECT over model relations (and tables), with any joins, `WHERE`, `GROUP BY`
-expressions or `GROUP BY ALL`, `HAVING`, `ORDER BY` and `LIMIT`, and `AGG()` of dataset-scoped
-metrics, including inside expressions. Refused for now:
-- measures carried through CTEs or subqueries;
-- `AGG()` inside a `WHERE` subquery;
-- `ROLLUP`, `CUBE` and grouping sets;
-- model-scoped metrics in `AGG()`.
+**Conformance.** berglens runs Apache Ossie's 43 relational compliance cases on every build. 42
+give the expected table; the last, a correlated subquery, is refused with an error code. None is
+answered wrongly. Supported:
+- one SELECT over model relations (and tables), with any joins, `WHERE`, `GROUP BY` expressions or
+  `GROUP BY ALL`, `HAVING`, `ORDER BY` and `LIMIT`, and `AGG()` of dataset-scoped metrics, also
+  inside expressions;
+- CTEs that project, rename and filter one model relation: the measures travel with it, and the
+  CTE's `WHERE` restricts the rows they count;
+- `AGG()` in derived tables and in subqueries of `WHERE`, `HAVING` or the select list;
+- `UNION`, `INTERSECT` and `EXCEPT` of such SELECTs;
+- `ROLLUP`, `CUBE` and `GROUPING SETS`, one grouping per set (rolled-up columns are `NULL`).
+
+Refused for now: correlated subqueries, CTEs that join, `DISTINCT`, `QUALIFY` and other clauses
+beyond those above, and model-scoped metrics in `AGG()`.
 
 | Code | When |
 |---|---|
 | `E_MEASURE_NOT_AGGREGATED` | a measure used outside `AGG()` |
 | `E_NOT_GROUPED` | a column that is neither grouped nor inside `AGG()` |
 | `E_AGG_IN_WHERE`, `E_AGG_IN_GROUP_BY` | `AGG()` where an aggregate cannot be |
+| `E_AGGREGATE_OUTSIDE_AGG` | a plain aggregate (`SUM(…)`) next to `AGG()`: aggregate measures with `AGG()` only |
 | `E_AMBIGUOUS` | `AGG(m)` when several relations have a measure `m` |
+| `E_NO_ROW_IDENTITY` | `AGG()` of a dataset without a `primary_key`: each row must count once |
 | `E_UNSUPPORTED` | a shape outside the supported subset |
 
 ## Verified queries
@@ -152,4 +159,3 @@ first applicable code in the specification's order:
 
 Restrictions apply as everywhere: a metric over a restricted table counts only the rows you may see.
 
-Not yet: Ossie's relational layer (`AGG()` over measure columns in free SQL).

@@ -129,5 +129,5 @@ async fn relational_compliance_cases() {
     assert!(wrong.is_empty(), "wrong answers:\n{}", wrong.join("\n\n"));
     // Pinned: coverage may only grow. Refused today: measures through CTEs or subqueries,
     // AGG in a WHERE subquery, ROLLUP, derived tables.
-    assert!(passed.len() >= 35, "{} passed", passed.len());
+    assert!(passed.len() >= 42, "{} passed", passed.len());
 }

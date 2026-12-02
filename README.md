@@ -29,7 +29,7 @@ what it read. It never writes your tables.
   restrictions applied — from the executed plan, not the question's text.
 - 🧮 **Measures in SQL.** `SELECT c.region, AGG(o.revenue) FROM shop.customers c JOIN shop.orders o …`:
   Ossie's relational interface, no double counting across joins. Checked against Apache Ossie's
-  compliance cases: 35 of 43 exact, the rest refused, none wrong.
+  compliance cases: 42 of 43 exact, the last (a correlated subquery) refused, none wrong.
 - 📊 **Metrics defined once.** Ask `total_revenue by region`; berglens follows Ossie's semantics —
   the model's joins, no double counting, no lost rows — and answers an ambiguous question with the
   spec's error code instead of a guess. Questions an owner verified come first, and their answers

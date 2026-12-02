@@ -28,10 +28,13 @@ it:
 | Held by | Until |
 |---|---|
 | `main` | the rows are deleted from the table |
-| a branch or tag | the ref is removed, or its age passes `max-ref-age-ms` (on the ref, or `history.expire.max-ref-age-ms`) |
-| expiry | the snapshot is older than `history.expire.max-snapshot-age-ms` (default 5 days) and not among the newest `history.expire.min-snapshots-to-keep` (default 1) |
+| a tag | the tag is removed, or its age passes `max-ref-age-ms` (on the tag, or `history.expire.max-ref-age-ms`) |
+| a branch's history | it is no longer among the branch's newest `min-snapshots-to-keep` and older than its `max-snapshot-age-ms` (each set on the branch, else `history.expire.min-snapshots-to-keep`, default 1, and `history.expire.max-snapshot-age-ms`, default 5 days) |
+| expiry | in no branch's history: older than `history.expire.max-snapshot-age-ms` |
 
-Expiry times are estimates: they hold only if an expiry job runs.
+A snapshot in several branches' histories, or also tagged, stays until the last of them lets it go.
+Expiry times are estimates: they hold only if an expiry job runs. When `main`'s current snapshot
+could not be counted (time budget), the result says so instead of showing 0 rows.
 
 **The verdict is strict.** It says *erased* only when every retained snapshot was scanned, none
 matched, and your view of the table is unrestricted. Otherwise it gives the reason: a count over a

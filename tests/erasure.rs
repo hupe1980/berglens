@@ -23,7 +23,7 @@ async fn where_a_subject_is_still_readable() {
     let lake = Lake::new().await;
     // id 8 exists only in the audit branch's snapshot.
     let e = erasure(&lake, None, "id = 8").await;
-    assert_eq!(e.main_rows, 0);
+    assert_eq!(e.main_rows, Some(0));
     assert!(!e.erased, "{e:?}");
     assert_eq!(e.present_in.len(), 1);
     assert_eq!(e.present_in[0].held_by, "branch audit");
@@ -35,7 +35,7 @@ async fn where_a_subject_is_still_readable() {
 
     // id 2 is on main, in every snapshot since the first: held by main, the tag and expiry.
     let e = erasure(&lake, None, "id = 2").await;
-    assert_eq!(e.main_rows, 1);
+    assert_eq!(e.main_rows, Some(1));
     let held: Vec<&str> = e.present_in.iter().map(|h| h.held_by.as_str()).collect();
     assert!(
         held.contains(&"main") && held.contains(&"tag v1") && held.contains(&"branch audit"),
@@ -132,5 +132,26 @@ async fn over_http_and_from_the_cli() {
     assert!(
         text.contains("❌ not erased") && text.contains("held by branch audit until it is removed"),
         "{text}"
+    );
+}
+
+/// A snapshot stays until the last branch whose history holds it lets it go — with that branch's
+/// own retention, not only the table's.
+#[tokio::test]
+async fn branch_retention_decides_expiry() {
+    let lake = Lake::new().await;
+    lake.edit_metadata("sales", "events", |md| {
+        md["refs"].as_object_mut().unwrap().remove("v1");
+        md["refs"]["audit"]["max-snapshot-age-ms"] = json!(10 * 86_400_000i64);
+        md["properties"] = json!({"history.expire.max-snapshot-age-ms": "1000"});
+    });
+    // id 1 is in every snapshot; the first is neither main's nor audit's head.
+    let e = erasure(&lake, None, "id = 1").await;
+    let first = e.present_in.last().unwrap();
+    assert_eq!(first.held_by, "expiry", "{e:?}");
+    let until: jiff::Timestamp = first.expires_after.as_deref().unwrap().parse().unwrap();
+    assert!(
+        until > jiff::Timestamp::now() + jiff::SignedDuration::from_hours(9 * 24),
+        "audit keeps it ten days, not the table's one second: {until}"
     );
 }

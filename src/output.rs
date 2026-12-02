@@ -277,10 +277,10 @@ pub fn write_erasure(
         }
     };
     writeln!(out, "🧹 {} where {}", e.table, e.predicate).map_err(io)?;
-    let main = if e.main_rows == 0 {
-        paint("32", "0 rows")
-    } else {
-        paint("31", &rows(e.main_rows))
+    let main = match e.main_rows {
+        Some(0) => paint("32", "0 rows"),
+        Some(n) => paint("31", &rows(n)),
+        None => paint("2", "not counted"),
     };
     writeln!(out, "   main now: {main}").map_err(io)?;
     if e.erased {
