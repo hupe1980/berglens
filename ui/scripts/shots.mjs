@@ -3,7 +3,8 @@
 // enforced, not a mock. Starts the demo fixture (`cargo test --test demo -- --ignored`), drives a locally
 // installed Chrome (puppeteer-core never downloads one), and writes WebP files to site/static/screenshots/.
 
-import { existsSync, mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { spawn, execFileSync } from "node:child_process";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -95,6 +96,43 @@ try {
       await page.waitForSelector(shots[0].ready, { timeout: 30_000 });
       await page.screenshot({ path: join(repo, "site/static/og.png"), type: "png" });
     }
+    await page.close();
+  }
+  // The MCP app view as a host shows it: the page answers ui/initialize with a theme and sends a
+  // real answer from the demo server as the tool result.
+  const answer = await fetch(`${base}/v1/metrics/query`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ metrics: ["orders.total_revenue", "returns.total_returns"], dimensions: ["customers.region"], filter: "customers.segment = 'SMB'" }),
+  }).then((r) => r.json());
+  const dist = join(repo, "ui/dist");
+  const viewFile = join(tmpdir(), `berglens-view-${process.pid}.html`);
+  writeFileSync(
+    viewFile,
+    `<!doctype html><html lang="en"><head><meta charset="utf-8"><style>${readFileSync(join(dist, "view.css"), "utf8")}</style></head>` +
+      `<body><div id="app"></div><script>${readFileSync(join(dist, "view.js"), "utf8")}</script></body></html>`,
+  );
+  for (const scheme of ["light", "dark"]) {
+    const page = await browser.newPage();
+    await page.setViewport({ width: 760, height: 400, deviceScaleFactor: 2 });
+    await page.evaluateOnNewDocument(
+      (theme, result) => {
+        window.addEventListener("message", (e) => {
+          const m = e.data;
+          if (m?.method === "ui/initialize") window.postMessage({ jsonrpc: "2.0", id: m.id, result: { hostContext: { theme } } }, "*");
+          if (m?.method === "ui/notifications/initialized")
+            window.postMessage({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: result } }, "*");
+        });
+      },
+      scheme,
+      answer,
+    );
+    await page.goto(`file://${viewFile}`, { waitUntil: "load" });
+    await page.waitForSelector("table", { timeout: 30_000 });
+    await new Promise((r) => setTimeout(r, 300));
+    const file = join(out, `mcp-app${scheme === "dark" ? "-dark" : ""}.webp`);
+    await page.screenshot({ path: file, type: "webp", quality: 88, fullPage: true });
+    console.log("wrote", file);
     await page.close();
   }
   await browser.close();

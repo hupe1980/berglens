@@ -10,7 +10,8 @@ function block(selector: RegExp): Record<string, string> {
   return Object.fromEntries([...m[1]!.matchAll(/--([a-z0-9-]+):\s*([^;]+);/g)].map((x) => [x[1]!, x[2]!.trim()]));
 }
 const light = block(/^:root \{([\s\S]*?)\n\}/m);
-const dark = { ...light, ...block(/@media \(prefers-color-scheme: dark\) \{\s*:root \{([\s\S]*?)\}/) };
+const dark = { ...light, ...block(/@media \(prefers-color-scheme: dark\) \{\s*:root:not\(\[data-theme="light"\]\) \{([\s\S]*?)\}/) };
+const forcedDark = { ...light, ...block(/:root\[data-theme="dark"\] \{([\s\S]*?)\}/) };
 
 type RGBA = [number, number, number, number];
 function parse(v: string): RGBA {
@@ -62,3 +63,10 @@ describe.each([
     expect(ratio(tokens, fg!, ...layers)).toBeGreaterThanOrEqual(4.5);
   });
 });
+
+describe("a host-chosen theme", () => {
+  it("forces the same dark tokens as the system preference", () => {
+    expect(forcedDark).toEqual(dark);
+  });
+});
+

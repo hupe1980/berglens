@@ -5,7 +5,8 @@
   import { isRestricted, type Provenance } from "../lib/api";
   import { bytes, plural } from "../lib/format";
 
-  let { provenance: p, sql = undefined }: { provenance: Provenance; sql?: string } = $props();
+  // `link` off where the UI's own pages are not reachable (an MCP host's frame).
+  let { provenance: p, sql = undefined, link = true }: { provenance: Provenance; sql?: string; link?: boolean } = $props();
   let copied = $state(false);
   const restricted = $derived(p.tables.some((t) => isRestricted(t.restrictions)));
 
@@ -24,7 +25,7 @@
       <ul>
         {#each p.tables as t}
           <li>
-            <a class="mono" href={`#/table/${encodeURIComponent(t.table)}`}>{t.table}</a>
+            {#if link}<a class="mono" href={`#/table/${encodeURIComponent(t.table)}`}>{t.table}</a>{:else}<span class="mono">{t.table}</span>{/if}
             {#if t.ref}<span class="ref mono">@{t.ref}</span>{/if}
             <span class="muted mono">@ {t.snapshot_id ?? "no snapshot"}</span>
             <span class="muted">{plural(t.files, "file read")} · {bytes(t.bytes)} · {t.planning} planning</span>

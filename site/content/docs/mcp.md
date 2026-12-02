@@ -31,6 +31,34 @@ answering from stale data. It returns `publishable`, the blocking `failed` rules
 with `actual`, `expected` and `unit`, all computed over the user's own rows. The SQL it runs comes
 from your contracts, not from the agent, so it needs no SQL scope.
 
+## Answers you can see
+
+In hosts that support [MCP Apps](https://modelcontextprotocol.io/extensions/apps/overview), such as
+Claude, ChatGPT, VS Code and Goose, an answer is not only text for the model. `query_metric`,
+`query_sql` and `check_table` name a view (`ui://berglens/answer`), and the host shows it next to
+the conversation:
+- the verified mark, the table and the bars;
+- the tables and snapshots read, and the policy that applied;
+- the SQL, folded;
+- or, for a check, the verdict and every rule.
+
+The person sees what berglens returned, not the model's retelling of it.
+
+<figure class="shot">
+<a href="../../screenshots/mcp-app.webp" aria-label="Open the full-size screenshot: A verified answer rendered as an MCP app view">
+<picture>
+<source srcset="../../screenshots/mcp-app-dark.webp" media="(prefers-color-scheme: dark)">
+<img src="../../screenshots/mcp-app.webp" alt="The MCP app view: the verified mark, a table and bars of revenue and returns by region, tables read and the policy applied" width="1520" height="1312" loading="lazy" decoding="async">
+</picture>
+</a>
+<figcaption>The answer an agent got, as the person in the chat sees it.</figcaption>
+</figure>
+
+The view is one self-contained page, with its script and styles inlined. It loads nothing and sends
+nothing, so the host's strictest default policy is enough. Values render as text, whatever a cell
+contains. It follows the host's light or dark theme. Hosts without apps get the same text and
+structured results as before.
+
 ## Connecting
 
 ```json

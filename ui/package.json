@@ -5,7 +5,7 @@
   "version": "0.0.0",
   "description": "berglens's UI: built to flat files the binary embeds at compile time. Nothing is fetched from another origin.",
   "scripts": {
-    "build": "vite build",
+    "build": "vite build && vite build -c vite.view.config.ts",
     "dev": "vite",
     "check": "svelte-check --tsconfig ./tsconfig.json",
     "test": "vitest run",

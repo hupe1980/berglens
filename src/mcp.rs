@@ -27,6 +27,33 @@ use crate::server::AppState;
 use crate::session::QueryOutput;
 use crate::trace::Correlation;
 
+/// The MCP app view that renders answers and verdicts in hosts that support MCP Apps.
+pub const VIEW_URI: &str = "ui://berglens/answer";
+/// Its MIME type (MCP Apps 2026-01-26).
+pub const VIEW_MIME: &str = "text/html;profile=mcp-app";
+
+/// The view page, when this build has the UI.
+fn view() -> Option<String> {
+    #[cfg(feature = "ui")]
+    {
+        crate::ui::app_view()
+    }
+    #[cfg(not(feature = "ui"))]
+    {
+        None
+    }
+}
+
+/// `_meta` naming the view, for a tool whose result it can render (the flat key is for hosts on
+/// the pre-release form).
+fn view_meta() -> Option<rmcp::model::MetaObject> {
+    view()?;
+    let mut m = rmcp::model::MetaObject::new();
+    m.0.insert("ui".into(), json!({"resourceUri": VIEW_URI}));
+    m.0.insert("ui/resourceUri".into(), json!(VIEW_URI));
+    Some(m)
+}
+
 /// The scope that unlocks `query_sql`.
 pub const SQL_SCOPE: &str = "berglens:sql";
 
@@ -220,6 +247,13 @@ fn tools(metrics: bool, products: bool, checkable: &[String], sql: bool) -> Vec<
             .with_annotations(ro.clone()),
         );
     }
+    if let Some(meta) = view_meta() {
+        for t in v.iter_mut() {
+            if matches!(t.name.as_ref(), "query_metric" | "check_table") {
+                t.meta = Some(meta.clone());
+            }
+        }
+    }
     if sql {
         v.push(
             Tool::new(
@@ -230,6 +264,9 @@ fn tools(metrics: bool, products: bool, checkable: &[String], sql: bool) -> Vec<
             .with_raw_output_schema(obj(table_schema()))
             .with_annotations(ro),
         );
+        if let (Some(meta), Some(t)) = (view_meta(), v.last_mut()) {
+            t.meta = Some(meta);
+        }
     }
     v
 }
@@ -517,7 +554,20 @@ impl McpService {
 
 impl ServerHandler for McpService {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+        let mut caps = if view().is_some() {
+            ServerCapabilities::builder()
+                .enable_tools()
+                .enable_resources()
+                .build()
+        } else {
+            ServerCapabilities::builder().enable_tools().build()
+        };
+        if view().is_some() {
+            let mut ext = rmcp::model::ExtensionCapabilities::new();
+            ext.insert("io.modelcontextprotocol/ui".into(), Default::default());
+            caps.extensions = Some(ext);
+        }
+        ServerConfig::new(caps)
             .with_server_info(Implementation::new("berglens", env!("CARGO_PKG_VERSION")))
             .with_instructions(
                 "berglens answers questions over an Iceberg lakehouse under the user's own permissions. \
@@ -525,6 +575,46 @@ impl ServerHandler for McpService {
                  and query_metric to get numbers. check_table tells whether a table's data can be trusted \
                  (contract rules, freshness, volume). Errors carry codes and remedies; fix the query and retry.",
             )
+    }
+
+    async fn list_resources(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<rmcp::model::ListResourcesResult, rmcp::ErrorData> {
+        let items = match view() {
+            Some(_) => vec![
+                rmcp::model::Resource::new(VIEW_URI, "answer")
+                    .with_title("berglens answer")
+                    .with_description("Renders query_metric, query_sql and check_table results.")
+                    .with_mime_type(VIEW_MIME),
+            ],
+            None => vec![],
+        };
+        Ok(rmcp::model::ListResourcesResult::with_all_items(items))
+    }
+
+    async fn read_resource(
+        &self,
+        request: rmcp::model::ReadResourceRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<rmcp::model::ReadResourceResponse, rmcp::ErrorData> {
+        match view() {
+            Some(html) if request.uri == VIEW_URI => {
+                let mut meta = rmcp::model::MetaObject::new();
+                meta.0.insert("ui".into(), json!({"prefersBorder": true}));
+                Ok(rmcp::model::ReadResourceResult::new(vec![
+                    rmcp::model::ResourceContents::text(html, VIEW_URI)
+                        .with_mime_type(VIEW_MIME)
+                        .with_meta(meta),
+                ])
+                .into())
+            }
+            _ => Err(rmcp::ErrorData::resource_not_found(
+                format!("no resource {}", request.uri),
+                None,
+            )),
+        }
     }
 
     async fn list_tools(

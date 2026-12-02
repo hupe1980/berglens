@@ -34,7 +34,8 @@ what it read. It never writes your tables.
 - 🤖 **Agents, safely.** MCP servers you define in config, each a few tools bound to models or
   tables: `list_metrics`, `search`, `explain`, `query_metric`, `check_table` (is this table fresh
   and sound?), and raw SQL on its own server. Each agent sees only the tools and tables its user
-  can reach. Edits to models and contracts go live without a restart. Raw SQL only with its own scope. No language model inside.
+  can reach. Edits to models and contracts go live without a restart. In hosts with MCP Apps
+  (Claude, ChatGPT, VS Code), answers render as the same table, mark and provenance you see in the UI. Raw SQL only with its own scope. No language model inside.
 - ✅ **Contracts as tests, results as lineage.** `berglens check` runs your ODCS rules and fails CI on
   a blocking failure, and `--ref audit` checks a branch before you publish it (write-audit-publish).
   Freshness SLAs and row-count changes come from Iceberg's own snapshot history. Every run is an

@@ -564,3 +564,91 @@ async fn verified_questions_come_first_and_answers_say_so() {
         2
     );
 }
+
+/// MCP Apps: answers and verdicts name a view, and the view is one self-contained page.
+#[cfg(feature = "ui")]
+#[tokio::test]
+async fn answers_come_with_an_app_view() {
+    let lake = Lake::new().await;
+    lake.policy("exchanged-ann", Policy::default());
+    let mut c = exchange(&lake);
+    c.quality.contracts = vec![
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/support/events.odcs.yaml"
+        )
+        .into(),
+    ];
+    let base = spawn(&c).await;
+    let ann = token_with_scope(
+        &lake.issuer(),
+        AUDIENCE,
+        "ann",
+        300,
+        "berglens:metrics berglens:sql",
+    );
+    let (_, _, list) = rpc(&base, Some(&ann), "tools/list", json!({}), None).await;
+    let ui = |name: &str| {
+        list["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == name)
+            .map(|t| t["_meta"]["ui"]["resourceUri"].clone())
+            .unwrap()
+    };
+    if ui("query_metric").is_null() {
+        eprintln!("the UI is not built: no app view to check");
+        return;
+    }
+    for t in ["query_metric", "query_sql", "check_table"] {
+        assert_eq!(ui(t), json!("ui://berglens/answer"), "{t}");
+    }
+    assert!(
+        ui("list_metrics").is_null(),
+        "only tools whose result the view renders"
+    );
+
+    let (_, _, r) = rpc(&base, Some(&ann), "resources/list", json!({}), None).await;
+    let res = &r["result"]["resources"][0];
+    assert_eq!(
+        (res["uri"].clone(), res["mimeType"].clone()),
+        (
+            json!("ui://berglens/answer"),
+            json!("text/html;profile=mcp-app")
+        ),
+        "{r}"
+    );
+
+    let (_, _, r) = rpc(
+        &base,
+        Some(&ann),
+        "resources/read",
+        json!({"uri": "ui://berglens/answer", "name": "ui://berglens/answer"}),
+        None,
+    )
+    .await;
+    let page = &r["result"]["contents"][0];
+    assert_eq!(page["mimeType"], "text/html;profile=mcp-app", "{r}");
+    assert_eq!(page["_meta"]["ui"]["prefersBorder"], true);
+    let html = page["text"].as_str().unwrap();
+    assert!(
+        html.starts_with("<!doctype html>")
+            && html.contains("<script>")
+            && html.contains("ui/initialize")
+    );
+    assert!(
+        !html.contains(" src=") && !html.contains("<link"),
+        "self-contained: no network"
+    );
+
+    let (_, _, r) = rpc(
+        &base,
+        Some(&ann),
+        "resources/read",
+        json!({"uri": "ui://berglens/nope", "name": "ui://berglens/nope"}),
+        None,
+    )
+    .await;
+    assert!(r["error"].is_object(), "{r}");
+}

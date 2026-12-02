@@ -112,3 +112,19 @@ fn content_type(name: &str) -> &'static str {
         _ => "application/octet-stream",
     }
 }
+
+/// The MCP app view (`ui://berglens/answer`) as one self-contained HTML page — `view.js` and
+/// `view.css` inlined, since hosts allow the view no network — or `None` when the UI is not built.
+pub fn app_view() -> Option<String> {
+    let js = std::str::from_utf8(find("view.js")?).ok()?;
+    let css = std::str::from_utf8(find("view.css")?).ok()?;
+    // Inline text must not end its own element.
+    let js = js.replace("</script", "<\\/script");
+    let css = css.replace("</style", "<\\/style");
+    Some(format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
+<title>berglens</title><style>{css}</style></head><body><div id=\"app\"></div>\
+<script>{js}</script></body></html>"
+    ))
+}
