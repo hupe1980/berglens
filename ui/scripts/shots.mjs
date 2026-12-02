@@ -48,6 +48,7 @@ const shots = [
   { name: "ask-restricted", hash: "#/ask?q=" + encodeURIComponent("select region, email, card, amount from sales.orders order by amount desc limit 5"), ready: "[aria-labelledby=answer-title]" },
   { name: "tables", hash: "#/tables", ready: "a[href^='#/table/']" },
   { name: "table", hash: "#/table/sales.orders", ready: "[aria-labelledby=t-schema]", click: "button.btn:not(.plain)", after: ".verdict" },
+  { name: "health", hash: "#/health", ready: ".rows" },
   { name: "table-refs", hash: "#/table/sales.events", ready: "[aria-labelledby=t-refs]", click: "button[aria-label='Run contract checks on audit']", after: ".verdict" },
 ];
 

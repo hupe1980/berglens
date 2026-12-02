@@ -1,8 +1,9 @@
 <script lang="ts">
   // A table: its contract, owner, quality results, lineage, policy, retention — and what is not tracked.
   import Symbol from "../components/Symbol.svelte";
-  import { ApiError, get, isRestricted, post, type Report, type RuleResult, type TableFacts } from "../lib/api";
-  import { age, bytes, duration, num, plural, unitSeconds } from "../lib/format";
+  import Rules from "../components/Rules.svelte";
+  import { ApiError, get, isRestricted, post, type Report, type TableFacts } from "../lib/api";
+  import { bytes, duration, num, plural } from "../lib/format";
 
   let { name }: { name: string } = $props();
   let facts = $state<TableFacts | null>(null);
@@ -50,15 +51,6 @@
   const failures = (rs: Report[]) => rs.flatMap((r) => r.results).filter((x) => x.blocking && (x.status === "failed" || x.status === "error")).length;
   const others = $derived((facts?.refs ?? []).filter((r) => r.name !== "main"));
 
-  // "12.5 %", "3.2 d", "10": the measured value in the rule's unit.
-  const measured = (x: RuleResult) => {
-    if (x.actual === undefined) return "—";
-    const per = unitSeconds(x.unit);
-    if (per) return age(x.actual * per);
-    return `${num(x.actual)}${x.unit === "percent" ? " %" : x.unit && x.unit !== "rows" ? ` ${x.unit}` : ""}`;
-  };
-  const icon = (s: string, blocking: boolean) => (s === "passed" ? "check" : s === "skipped" ? "chevron-right" : s === "failed" && !blocking ? "info" : "xmark");
-  const tone = (s: string, blocking: boolean) => (s === "passed" ? "allowed" : s === "failed" && !blocking ? "restricted" : s === "skipped" ? "" : "denied");
 </script>
 
 <div class="table">
@@ -187,16 +179,7 @@
               {#if r.ref}<span class="chip mono">@{r.ref}</span>{/if}
               <span class="muted small">snapshot {r.snapshot_id ?? "—"} · {r.elapsed_ms} ms</span>
             </p>
-            <ul class="rules">
-              {#each r.results as x}
-                <li>
-                  <span class={`state ${tone(x.status, x.blocking)}`}><Symbol name={icon(x.status, x.blocking)} size={12} />{x.status}</span>
-                  <span class="mono">{x.rule}</span>
-                  <span class="muted">{measured(x)} · expected {x.expected}{x.source === "metadata" ? " · from metadata" : ""}</span>
-                  {#if x.message}<span class="muted small">{x.message}</span>{/if}
-                </li>
-              {/each}
-            </ul>
+            <Rules results={r.results} />
           {/each}
         {:else}
           <p class="muted">No contract covers this table.</p>

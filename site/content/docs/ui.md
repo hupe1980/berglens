@@ -71,6 +71,25 @@ one has **Query**, which opens Ask on `"table@ref"`, and, when a contract covers
 
 Erasure requests are not tracked yet; the page says so rather than implying a table is clean.
 
+## Health
+
+**Health** answers "is anything broken right now?". It checks every table a data contract covers, as
+you and under your restrictions, and lists the broken ones first. Each row shows the verdict, how
+fresh the table is ("updated 3.2 h ago"), how much the last write changed it ("+50 % since the last
+snapshot"), the failing rules by name, and a link to the table. Expand a row for every result. The
+page runs the checks when it opens, four tables at a time, and never caches them: another user's
+restrictions give other numbers.
+
+<figure class="shot">
+<a href="../../screenshots/health.webp" aria-label="Open the full-size screenshot: The Health page with one table not publishable">
+<picture>
+<source srcset="../../screenshots/health-dark.webp" media="(prefers-color-scheme: dark)">
+<img src="../../screenshots/health.webp" alt="The Health page: sales.orders not publishable with three failing rules named; sales.events publishable, updated seconds ago, +100 % since the last snapshot" width="2720" height="1720" loading="lazy" decoding="async">
+</picture>
+</a>
+<figcaption>Broken first: what fails, how fresh, how much the last write changed.</figcaption>
+</figure>
+
 ## Security
 
 The UI is static files embedded in the binary. It loads nothing from another origin, keeps the token

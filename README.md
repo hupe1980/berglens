@@ -54,7 +54,7 @@ export BERGLENS_TOKEN=…                                      # your token for 
 
 berglens tables                                              # 🔒 marks restricted tables
 berglens query "select region, count(*) from sales.orders group by region"
-berglens serve && open http://127.0.0.1:7070/ui/            # the UI
+berglens serve && open http://127.0.0.1:7070/ui/            # the UI: Ask, Tables, Health
 ```
 
 ```text
@@ -81,6 +81,8 @@ berglens check --ref audit              # the staged branch, before it is publis
 
 For an agent, run `berglens serve --identity exchange` and point the MCP client at
 `https://<host>/mcp`.
+
+[![Health: every contracted table checked now — broken first, with freshness and volume change](https://raw.githubusercontent.com/hupe1980/berglens/main/site/static/screenshots/health.webp)](https://raw.githubusercontent.com/hupe1980/berglens/main/site/static/screenshots/health.webp)
 
 [![The table page: snapshot, policy for you, retention, schema with masked columns, contract results and lineage](https://raw.githubusercontent.com/hupe1980/berglens/main/site/static/screenshots/table.webp)](https://raw.githubusercontent.com/hupe1980/berglens/main/site/static/screenshots/table.webp)
 

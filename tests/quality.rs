@@ -177,3 +177,71 @@ async fn scheduler_checks_only_when_the_snapshot_changes() {
         "one run for the one table; later ticks see the same snapshot"
     );
 }
+
+/// Checking everything (the Health page) runs live for each caller: no caller sees another's
+/// aggregates.
+#[tokio::test]
+async fn check_all_is_computed_per_caller() {
+    let lake = Lake::new().await;
+    lake.policy(
+        "eu",
+        Policy {
+            restrictions: Some(json!({"required-row-filter": {"type": "eq", "left": {"type": "reference", "id": 2}, "right": "EU"}})),
+            only_table: Some("sales.orders".into()),
+            ..Default::default()
+        },
+    );
+    let mut c = cfg(&lake);
+    c.quality.contracts.push(
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/support/events.odcs.yaml"
+        )
+        .into(),
+    );
+    let app = router(AppState::new(&c).unwrap());
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    let all = |token: Option<&'static str>| {
+        let base = base.clone();
+        async move {
+            let mut r = reqwest::Client::new()
+                .post(format!("{base}/v1/quality/check"))
+                .json(&json!({}));
+            if let Some(t) = token {
+                r = r.bearer_auth(t);
+            }
+            r.send().await.unwrap().json::<Value>().await.unwrap()
+        }
+    };
+    let rows = |v: &Value| -> (bool, Value) {
+        let orders = v["reports"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["table"] == "sales.orders")
+            .unwrap();
+        let n = orders["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["rule"] == "orders.rows")
+            .unwrap()["actual"]
+            .clone();
+        (orders["restricted"].as_bool().unwrap(), n)
+    };
+    let everyone = all(None).await;
+    assert_eq!(
+        everyone["reports"].as_array().unwrap().len(),
+        2,
+        "{everyone}"
+    );
+    assert_eq!(rows(&everyone), (false, json!(10.0)));
+    assert_eq!(rows(&all(Some("eu")).await), (true, json!(5.0)));
+    assert_eq!(
+        rows(&all(None).await),
+        (false, json!(10.0)),
+        "nothing carried over"
+    );
+}

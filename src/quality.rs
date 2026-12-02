@@ -877,17 +877,13 @@ impl Lens {
                 _ => "no contract object matches".into(),
             }));
         }
-        let mut reports = Vec::new();
-        for (c, o, ns, tbl) in targets {
-            reports.push(
-                self.check_object(
-                    c,
-                    o,
-                    (&ns, &tbl),
-                    reference,
-                    credential.clone(),
-                    corr.clone(),
-                )
+        // Four objects at a time: a whole-lake check stays bounded, and the order is kept.
+        let mut reports = Vec::with_capacity(targets.len());
+        for chunk in targets.chunks(4) {
+            reports.extend(
+                futures::future::join_all(chunk.iter().map(|(c, o, ns, tbl)| {
+                    self.check_object(c, o, (ns, tbl), reference, credential.clone(), corr.clone())
+                }))
                 .await,
             );
         }
@@ -989,9 +985,19 @@ impl Lens {
         // Manifest null counts, read at most once per report.
         let mut nulls: Option<Option<NullStats>> = None;
         for (rule, column, prop) in rules {
+            // berglens's own custom rules are named by what they measure (`rowCountChange`).
+            let own = (rule.engine.as_deref() == Some("berglens"))
+                .then(|| {
+                    rule.implementation
+                        .as_ref()
+                        .and_then(Value::as_str)
+                        .map(String::from)
+                })
+                .flatten();
             let metric = rule
                 .metric
                 .clone()
+                .or(own)
                 .unwrap_or_else(|| rule.kind.clone().unwrap_or_else(|| "sql".into()));
             let id = rule.id.clone().unwrap_or_else(|| match &prop {
                 Some(p) => format!("{}.{p}.{metric}", o.name),
