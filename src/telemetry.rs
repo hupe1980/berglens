@@ -85,13 +85,24 @@ pub fn record_reports(reports: &[TableReport]) {
             &r.checks_not_publishable
         }
         .fetch_add(1, Ordering::Relaxed);
-        if rep.describes_table && rep.reference.is_none() {
+        // Only a complete run of the current snapshot says whether it is publishable: an error
+        // (a timeout, an expired token) says nothing either way.
+        let complete = rep
+            .results
+            .iter()
+            .all(|x| x.status != crate::quality::Status::Error);
+        if rep.describes_table && rep.reference.is_none() && complete {
             r.publishable
                 .lock()
                 .unwrap()
                 .insert((rep.table.clone(), rep.contract.clone()), rep.publishable);
         }
     }
+}
+
+/// Keep only the publishable gauges whose (table, contract) still exists (after a reload).
+pub fn retain_publishable(keep: impl Fn(&(String, String)) -> bool) {
+    REGISTRY.publishable.lock().unwrap().retain(|k, _| keep(k));
 }
 
 /// A notice to a product owner.

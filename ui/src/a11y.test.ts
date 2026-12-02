@@ -21,7 +21,7 @@ const routes: Record<string, unknown> = {
     snapshot: { id: 1, timestamp_ms: 0, operation: "append", summary: { "total-records": "10" } }, snapshots: 1, owner: "sales-eng",
     retention: { max_snapshot_age_ms: null, min_snapshots_to_keep: null, max_ref_age_ms: null }, planning: "client",
     restrictions: { row_filter: true, row_filter_columns: ["region"], masks: [["email", "mask-alphanum"]] },
-    contracts: [{ id: "orders-contract", version: "1.0.0", object: "orders", rules: 4 }], metrics: ["orders.total_revenue"], lineage: [], erasures: { tracked: false },
+    contracts: [{ id: "orders-contract", version: "1.0.0", object: "orders", rules: 4 }], metrics: ["orders.total_revenue"], lineage: [],
   },
 };
 
@@ -71,7 +71,7 @@ describe("accessibility", () => {
   it("a table", async () => {
     const root = await at("#/table/sales.orders");
     expect(root.textContent).toContain("orders-contract");
-    expect(root.textContent).toContain("not tracked yet");
+    expect(root.textContent).toContain("Erasure check");
     expect(await violations(root)).toEqual([]);
   });
 });

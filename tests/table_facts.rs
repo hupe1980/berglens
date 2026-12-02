@@ -46,7 +46,6 @@ async fn table_facts_under_the_callers_identity() {
     );
     assert!(!t.to_string().contains("EU-SECRET"), "no filter literals");
     assert_eq!(t["contracts"][0]["id"], "orders-contract");
-    assert_eq!(t["erasures"]["tracked"], false);
     assert_eq!(t["refs"][0]["name"], "main");
 
     let e: Value = reqwest::get(format!("{base}/v1/tables/sales/events"))

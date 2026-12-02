@@ -149,11 +149,13 @@ fn dedup(mut v: Vec<&str>) -> Vec<&str> {
     v
 }
 
-/// `ns."table@snapshot-id=<id>"`: how to read one snapshot in SQL.
+/// `"ns"."table@snapshot-id=<id>"`: how to read one snapshot in SQL — namespace and table each one
+/// quoted identifier (a multi-level namespace is one schema name), quotes doubled.
 pub fn pinned_name(table: &str, snapshot_id: i64) -> String {
+    let q = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
     match table.rsplit_once('.') {
-        Some((ns, t)) => format!("{ns}.\"{t}@snapshot-id={snapshot_id}\""),
-        None => format!("\"{table}@snapshot-id={snapshot_id}\""),
+        Some((ns, t)) => format!("{}.{}", q(ns), q(&format!("{t}@snapshot-id={snapshot_id}"))),
+        None => q(&format!("{table}@snapshot-id={snapshot_id}")),
     }
 }
 
@@ -247,6 +249,81 @@ pub fn verified_line(v: &crate::semantic::Verified) -> String {
         (None, None) => {}
     }
     s
+}
+
+/// Write an erasure check: the verdict, main, then every snapshot still holding the rows.
+pub fn write_erasure(
+    out: &mut dyn Write,
+    e: &crate::erasure::Erasure,
+    format: Format,
+    color: bool,
+) -> Result<()> {
+    let io = |e: std::io::Error| Error::Engine(format!("writing output: {e}"));
+    if format == Format::Json {
+        return writeln!(out, "{}", serde_json::to_string(e).unwrap()).map_err(io);
+    }
+    let paint = |code: &str, s: &str| {
+        if color {
+            format!("\x1b[{code}m{s}\x1b[0m")
+        } else {
+            s.to_string()
+        }
+    };
+    let rows = |n: u64| {
+        if n == 1 {
+            "1 row".into()
+        } else {
+            format!("{n} rows")
+        }
+    };
+    writeln!(out, "🧹 {} where {}", e.table, e.predicate).map_err(io)?;
+    let main = if e.main_rows == 0 {
+        paint("32", "0 rows")
+    } else {
+        paint("31", &rows(e.main_rows))
+    };
+    writeln!(out, "   main now: {main}").map_err(io)?;
+    if e.erased {
+        writeln!(
+            out,
+            "   {} — no retained snapshot holds a matching row ({} scanned)",
+            paint("32", "✅ erased"),
+            e.scanned
+        )
+        .map_err(io)?;
+    } else if e.present_in.is_empty() {
+        writeln!(out, "   ⚠️  no match found, but no proof either").map_err(io)?;
+    } else {
+        let n = e.present_in.len();
+        writeln!(
+            out,
+            "   {} — readable in {n} snapshot{}:",
+            paint("31", "❌ not erased"),
+            if n == 1 { "" } else { "s" }
+        )
+        .map_err(io)?;
+        for h in &e.present_in {
+            let until = match (h.held_by.as_str(), &h.expires_after) {
+                ("main", _) => "on main".to_string(),
+                (_, Some(t)) if h.held_by == "expiry" => format!("expires after {t}"),
+                ("expiry", None) => "kept among the newest snapshots for now".into(),
+                (by, Some(t)) => format!("held by {by} until {t}"),
+                (by, None) => format!("held by {by} until it is removed"),
+            };
+            writeln!(
+                out,
+                "     {}  {}  {:<8}  {until}",
+                h.snapshot_id,
+                &h.committed_at[..h.committed_at.len().min(10)],
+                rows(h.rows)
+            )
+            .map_err(io)?;
+        }
+    }
+    if let Some(c) = &e.caveat {
+        writeln!(out, "   {}", paint("2", &format!("note: {c}"))).map_err(io)?;
+    }
+    Ok(())
 }
 
 /// Write the data products: one block each, its ports and their tables.

@@ -2,7 +2,7 @@
   // A table: its contract, owner, quality results, lineage, policy, retention — and what is not tracked.
   import Symbol from "../components/Symbol.svelte";
   import Rules from "../components/Rules.svelte";
-  import { ApiError, get, isRestricted, post, type LastPublishable, type Report, type TableFacts } from "../lib/api";
+  import { ApiError, get, isRestricted, post, type Erasure, type LastPublishable, type Report, type TableFacts } from "../lib/api";
   import { bytes, duration, num, plural } from "../lib/format";
 
   let { name }: { name: string } = $props();
@@ -13,6 +13,36 @@
   let checkFailure = $state<string | null>(null);
   let refVerdicts = $state<Record<string, Report[]>>({});
   let last = $state<LastPublishable | null>(null);
+  let subject = $state("");
+  let erasure = $state<Erasure | null>(null);
+  let erasing = $state(false);
+  let erasureFailure = $state<string | null>(null);
+
+  // Where rows matching the predicate are still readable: main and every retained snapshot.
+  async function checkErasure(e: Event) {
+    e.preventDefault();
+    if (!facts || !subject.trim()) return;
+    erasing = true;
+    erasureFailure = null;
+    try {
+      erasure = await post<Erasure>("/v1/erasure", { table: facts.table, where: subject });
+    } catch (err) {
+      erasure = null;
+      erasureFailure = err instanceof ApiError ? err.message : String(err);
+    } finally {
+      erasing = false;
+    }
+  }
+  const until = (h: Erasure["present_in"][number]) =>
+    h.held_by === "main"
+      ? "on main"
+      : h.held_by === "expiry"
+        ? h.expires_after
+          ? `expires after ${new Date(h.expires_after).toLocaleString()}`
+          : "kept among the newest snapshots for now"
+        : h.expires_after
+          ? `held by ${h.held_by} until ${new Date(h.expires_after).toLocaleString()}`
+          : `held by ${h.held_by} until it is removed`;
   let finding = $state(false);
 
   // The newest snapshot of main that passes: what to read while main is broken.
@@ -127,7 +157,6 @@
         <dl>
           <dt>Snapshot age</dt><dd>{duration(facts.retention.max_snapshot_age_ms) ?? "catalog default"}</dd>
           <dt>Keep at least</dt><dd>{facts.retention.min_snapshots_to_keep ?? "catalog default"}</dd>
-          <dt>Erasures</dt><dd><span class="chip">not tracked yet</span></dd>
         </dl>
       </section>
     </div>
@@ -165,6 +194,45 @@
         <p class="muted small">Read any of them with <span class="mono">"{name.slice(name.lastIndexOf(".") + 1)}@ref"</span>. Checking a branch before it is published is write-audit-publish; the policy for you applies to every snapshot.</p>
       </section>
     {/if}
+
+    <section class="card" aria-labelledby="t-erasure">
+      <h2 class="section-title" id="t-erasure"><Symbol name="eye-slash" size={12} /> Erasure check</h2>
+      <form class="erasure" onsubmit={checkErasure}>
+        <label for="erasure-where" class="sr-only">Rows of the subject, as a condition on this table's columns</label>
+        <input id="erasure-where" class="mono" bind:value={subject} placeholder="customer_id = 'C1'" autocomplete="off" spellcheck="false" />
+        <button class="btn" type="submit" disabled={erasing || !subject.trim()}>{erasing ? "Checking…" : "Is it gone?"}</button>
+      </form>
+      {#if erasureFailure}<p class="state denied" role="alert"><Symbol name="warning" size={12} />{erasureFailure}</p>{/if}
+      {#if erasure}
+        <div aria-live="polite">
+          <p class="verdict">
+            {#if erasure.erased}
+              <span class="state allowed"><Symbol name="check" size={12} />erased — in none of {erasure.scanned} retained snapshots</span>
+            {:else if erasure.present_in.length}
+              <span class="state denied"><Symbol name="xmark" size={12} />still readable in {plural(erasure.present_in.length, "snapshot")}</span>
+            {:else}
+              <span class="state restricted"><Symbol name="warning" size={12} />no match found, but no proof</span>
+            {/if}
+            <span class="muted small">main now: {plural(erasure.main_rows, "row")}</span>
+          </p>
+          {#if erasure.present_in.length}
+            <ul class="holdings">
+              {#each erasure.present_in as h}
+                <li>
+                  <span class="mono small">{h.snapshot_id}</span>
+                  <span class="muted small">{new Date(h.committed_at).toLocaleDateString()}</span>
+                  <span>{plural(h.rows, "row")}</span>
+                  <span class={`state ${h.held_by === "expiry" ? "restricted" : "denied"}`}>{until(h)}</span>
+                </li>
+              {/each}
+            </ul>
+          {/if}
+          {#if erasure.caveat}<p class="muted small">{erasure.caveat}</p>{/if}
+        </div>
+      {:else}
+        <p class="muted small">Deleting rows does not erase them: older snapshots keep them until expiry removes those snapshots, and tags keep them for as long as the tag exists. Checks main and every retained snapshot, and counts rows without showing them.</p>
+      {/if}
+    </section>
 
     <section class="card" aria-labelledby="t-schema">
       <h2 class="section-title" id="t-schema"><Symbol name="table" size={12} /> Schema · {plural(facts.schema.length, "column")}</h2>
@@ -361,6 +429,20 @@
   }
   a:hover {
     text-decoration: underline;
+  }
+  .erasure {
+    display: flex;
+    gap: var(--s2);
+    margin-bottom: var(--s3);
+  }
+  .erasure input {
+    flex: 1;
+  }
+  .holdings li {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 10px;
+    align-items: center;
   }
   .actions-row {
     display: flex;

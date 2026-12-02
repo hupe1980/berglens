@@ -234,13 +234,14 @@ impl AppState {
         self.sinks
             .emit(reports, self.lens.catalog().base().as_str())
             .await;
-        self.alerts
-            .notify(
-                reports,
-                &self.defs.get().products,
-                &self.defs.get().contracts,
-            )
-            .await;
+        // Notices go out in the background: a slow receiver never holds the caller or a slot.
+        // One definitions snapshot for the whole report.
+        let (alerts, defs, reports) = (self.alerts.clone(), self.defs.get(), reports.to_vec());
+        tokio::spawn(async move {
+            alerts
+                .notify(&reports, &defs.products, &defs.contracts)
+                .await;
+        });
     }
 
     /// Wait for a query slot, within the time budget.
@@ -291,6 +292,16 @@ pub async fn watch_definitions(s: AppState, every: std::time::Duration) {
             crate::products::Products::load(products),
         ) {
             (Ok(models), Ok(contracts), Ok(products)) => {
+                // Gauges of contracts that are gone go with them.
+                let targets: std::collections::HashSet<(String, String)> = contracts
+                    .targets(None, None)
+                    .into_iter()
+                    .map(|(c, _, ns, t)| {
+                        let id = c.id.clone().or_else(|| c.name.clone()).unwrap_or_default();
+                        (format!("{}.{t}", ns.join(".")), id)
+                    })
+                    .collect();
+                crate::telemetry::retain_publishable(|k| targets.contains(k));
                 s.defs.set(Definitions {
                     models,
                     contracts,
@@ -339,6 +350,7 @@ pub fn router(state: AppState) -> Router {
             "/v1/quality/last-publishable",
             get(quality_last_publishable),
         )
+        .route("/v1/erasure", post(erasure_check))
         .route("/v1/products", get(products_list))
         .route("/v1/products/{id}", get(product_one));
     if state.mcp_enabled() {
@@ -509,6 +521,37 @@ async fn mcp_auth(
         sql,
     });
     next.run(req).await
+}
+
+#[derive(Deserialize)]
+struct ErasureRequest {
+    table: String,
+    #[serde(rename = "where")]
+    predicate: String,
+}
+
+/// Where rows matching a predicate are still readable: main and every retained snapshot.
+async fn erasure_check(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<ErasureRequest>,
+) -> Response {
+    let (corr, cred) = match s.caller(&headers).await {
+        Ok(v) => v,
+        Err(p) => return p.into_response(),
+    };
+    let _slot = match s.slot(&corr).await {
+        Ok(p) => p,
+        Err(p) => return p.into_response(),
+    };
+    match s
+        .lens
+        .erasure(&req.table, &req.predicate, cred, corr.clone())
+        .await
+    {
+        Ok(v) => with_correlation(Json(v).into_response(), &corr),
+        Err(e) => Problem::new(e, &corr).into_response(),
+    }
 }
 
 #[derive(Deserialize)]
@@ -698,7 +741,6 @@ async fn table_facts(
         "metrics": metrics,
         "lineage": lineage,
         "products": products,
-        "erasures": {"tracked": false},
     });
     with_correlation(Json(body).into_response(), &corr)
 }

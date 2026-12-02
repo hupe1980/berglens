@@ -195,6 +195,18 @@ impl McpServer {
 /// per level and case-sensitive: `*` matches within one level (`sales.*` is every table directly in
 /// `sales`, not in `sales.eu`), `**` matches one or more levels (`sales.**`).
 pub fn table_matches(pattern: &str, table: &str) -> bool {
+    let (ns, t) = table.rsplit_once('.').unwrap_or(("", table));
+    let ns: Vec<&str> = if ns.is_empty() {
+        vec![]
+    } else {
+        ns.split('.').collect()
+    };
+    table_matches_parts(pattern, &ns, t)
+}
+
+/// [`table_matches`] on a namespace's levels and a table name kept apart, so a table name that
+/// contains a dot is never read as another namespace level.
+pub fn table_matches_parts(pattern: &str, namespace: &[&str], table: &str) -> bool {
     fn levels(p: &[&str], t: &[&str]) -> bool {
         match (p.first(), t.first()) {
             (None, None) => true,
@@ -221,9 +233,19 @@ pub fn table_matches(pattern: &str, table: &str) -> bool {
         }
         true
     }
-    let p: Vec<&str> = pattern.split('.').collect();
-    let t: Vec<&str> = table.split('.').collect();
-    levels(&p, &t)
+    let Some((ns_pattern, table_pattern)) = pattern.rsplit_once('.') else {
+        return false;
+    };
+    let p: Vec<&str> = ns_pattern.split('.').collect();
+    if table_pattern == "**" {
+        // Any depth below: namespace levels and the table together, the table name kept whole.
+        let mut path = namespace.to_vec();
+        path.push(table);
+        let mut full = p;
+        full.push("**");
+        return levels(&full, &path);
+    }
+    levels(&p, namespace) && segment(table_pattern, table)
 }
 
 impl McpSettings {
@@ -639,5 +661,8 @@ mod table_pattern_tests {
         assert!(!m("sales.orders", "sales.orders2"));
         assert!(m("sales.o*s", "sales.orders"));
         assert!(!m("sales.o*s", "sales.o"));
+        // A dot in a table name is not a namespace level.
+        assert!(!super::table_matches_parts("a.b.*", &["a"], "b.secret"));
+        assert!(super::table_matches_parts("a.*", &["a"], "b.secret"));
     }
 }

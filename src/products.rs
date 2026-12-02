@@ -269,8 +269,12 @@ impl Products {
                 )));
             }
             for u in p.alert_urls() {
+                // Webhook URLs often carry a secret: errors name the file and the reason only.
                 let url = url::Url::parse(u).map_err(|e| {
-                    Error::Config(format!("{}: observability url {u:?}: {e}", f.display()))
+                    Error::Config(format!(
+                        "{}: an observability url is invalid: {e}",
+                        f.display()
+                    ))
                 })?;
                 crate::config::require_secure(&url, "observability")
                     .map_err(|e| Error::Config(format!("{}: {e}", f.display())))?;

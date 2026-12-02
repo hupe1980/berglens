@@ -113,18 +113,44 @@ fn content_type(name: &str) -> &'static str {
     }
 }
 
+/// `</tag` in any letter case becomes `<\/tag`, which neither HTML nor JS/CSS reads as an end tag.
+fn escape_end_tag(text: &str, tag: &str) -> String {
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    for (at, _) in lower.match_indices(tag) {
+        out.push_str(&text[last..at]);
+        out.push_str("<\\/");
+        last = at + 2;
+    }
+    out.push_str(&text[last..]);
+    out
+}
+
 /// The MCP app view (`ui://berglens/answer`) as one self-contained HTML page — `view.js` and
 /// `view.css` inlined, since hosts allow the view no network — or `None` when the UI is not built.
 pub fn app_view() -> Option<String> {
     let js = std::str::from_utf8(find("view.js")?).ok()?;
     let css = std::str::from_utf8(find("view.css")?).ok()?;
-    // Inline text must not end its own element.
-    let js = js.replace("</script", "<\\/script");
-    let css = css.replace("</style", "<\\/style");
+    // Inline text must not end its own element — in any letter case.
+    let js = escape_end_tag(js, "</script");
+    let css = escape_end_tag(css, "</style");
     Some(format!(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
 <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
 <title>berglens</title><style>{css}</style></head><body><div id=\"app\"></div>\
 <script>{js}</script></body></html>"
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn end_tags_are_escaped_in_any_case() {
+        assert_eq!(
+            super::escape_end_tag("a</script>b</SCRIPT x>", "</script"),
+            "a<\\/script>b<\\/SCRIPT x>"
+        );
+        assert_eq!(super::escape_end_tag("no tag", "</script"), "no tag");
+    }
 }

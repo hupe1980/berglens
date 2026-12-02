@@ -85,6 +85,7 @@ Exit codes: `0` ok · `1` query or catalog error, or blocking checks failed · `
 | `GET /v1/tables`, `GET /v1/tables/{namespace}/{table}` | visible tables; one table's facts |
 | `GET /v1/metrics`, `POST /v1/metrics/query`, `POST /v1/metrics/explain` | metrics |
 | `GET /v1/quality/last-publishable?table=&depth=` | the newest snapshot of main that passes |
+| `POST /v1/erasure` `{table, where}` | where rows matching a predicate are still readable |
 | `GET /v1/products`, `GET /v1/products/{id}` | data products, with only the tables you can read |
 | `POST /v1/quality/check` `{contract?, table?, ref?}`, `GET /v1/quality/verdict?table=&ref=` | data contracts; `ref` checks a branch, tag or snapshot |
 | `/mcp`, `/.well-known/oauth-protected-resource` | MCP |

@@ -72,7 +72,9 @@ one has **Query**, which opens Ask on `"table@ref"`, and, when a contract covers
 <figcaption>Branch audit is checked before it is published: two blocking failures, so it is not merged.</figcaption>
 </figure>
 
-Erasure requests are not tracked yet; the page says so rather than implying a table is clean.
+The **Erasure check** card takes a condition such as `customer_id = 'C1'` and shows every retained
+snapshot that still holds matching rows, and what keeps it there (see
+[erasure check](@/docs/erasure.md)).
 
 ## Health
 

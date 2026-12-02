@@ -2,10 +2,12 @@
 //!
 //! After a check run, every report that is not publishable — and describes the table itself (it
 //! loaded, without read restrictions; not one caller's view or access) — goes to the observability
-//! management ports of the products offering its table. A notice carries a one-line `text` (Slack
-//! and Teams incoming webhooks render it) and the blocking results; never sample values. Each
-//! failing (url, table, ref, snapshot, contract) is sent once per process, and delivery failures
-//! are logged, never raised.
+//! management ports of the products offering its table — for the current snapshot or a named branch
+//! or tag, never for a snapshot id picked from history. Only rules that ran and failed notify. A
+//! notice carries a one-line `text` (Slack and Teams incoming webhooks render it) and the failed
+//! rules' ids, values and expectations — never engine messages, which can quote row values. Each
+//! failing (url, table, snapshot, contract) is delivered once per process; a failed delivery is
+//! retried by the next check. Delivery failures are logged, never raised.
 
 use std::collections::HashSet;
 use std::sync::Mutex;
@@ -48,19 +50,43 @@ impl Alerts {
             .iter()
             .filter(|r| !r.publishable && r.describes_table)
         {
-            let failed: Vec<_> = r
+            // History picked by id is not news; branches and tags are.
+            if r.reference
+                .as_deref()
+                .is_some_and(|x| x.starts_with("snapshot-id=") || x.parse::<i64>().is_ok())
+            {
+                continue;
+            }
+            // Rules that ran and failed: an error describes the moment, not the table. Engine
+            // messages stay out — they can quote row values.
+            let failed: Vec<serde_json::Value> = r
                 .results
                 .iter()
-                .filter(|x| x.blocking && matches!(x.status, Status::Failed | Status::Error))
+                .filter(|x| x.blocking && x.status == Status::Failed)
+                .map(|x| {
+                    json!({"rule": x.rule, "metric": x.metric, "dimension": x.dimension,
+                           "actual": x.actual, "expected": x.expected, "unit": x.unit})
+                })
                 .collect();
+            if failed.is_empty() {
+                continue;
+            }
             for p in products.offering(&r.table, contracts) {
                 for url in p.alert_urls() {
+                    // One notice per failing snapshot, however the ref was spelt.
                     let key = format!(
-                        "{url}\u{1f}{}\u{1f}{:?}\u{1f}{:?}\u{1f}{}",
-                        r.table, r.reference, r.snapshot_id, r.contract
+                        "{url}\u{1f}{}\u{1f}{:?}\u{1f}{}",
+                        r.table, r.snapshot_id, r.contract
                     );
-                    if !self.sent.lock().unwrap().insert(key) {
-                        continue;
+                    {
+                        let mut sent = self.sent.lock().unwrap();
+                        if sent.contains(&key) {
+                            continue;
+                        }
+                        // Bounded memory: forget everything rather than grow without end.
+                        if sent.len() >= 10_000 {
+                            sent.clear();
+                        }
                     }
                     let at = match &r.reference {
                         Some(x) => format!("{}@{x}", r.table),
@@ -69,9 +95,17 @@ impl Alerts {
                     let rules: Vec<String> = failed
                         .iter()
                         .take(5)
-                        .map(|x| match x.actual {
-                            Some(a) => format!("{} {a} (expected {})", x.rule, x.expected),
-                            None => format!("{} could not be evaluated", x.rule),
+                        .map(|x| {
+                            let actual = match x["actual"].as_f64() {
+                                Some(a) if a.fract() == 0.0 => format!("{a:.0}"),
+                                Some(a) => format!("{a}"),
+                                None => "—".into(),
+                            };
+                            format!(
+                                "{} {actual} (expected {})",
+                                x["rule"].as_str().unwrap_or(""),
+                                x["expected"].as_str().unwrap_or("")
+                            )
                         })
                         .collect();
                     let more = failed.len().saturating_sub(5);
@@ -101,6 +135,8 @@ impl Alerts {
                     match self.http.post(url).json(&body).send().await {
                         Ok(resp) if resp.status().is_success() => {
                             delivered += 1;
+                            // Remembered only once delivered: a failed delivery is retried.
+                            self.sent.lock().unwrap().insert(key);
                             crate::telemetry::record_notice(true);
                         }
                         Ok(resp) => {

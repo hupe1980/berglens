@@ -142,6 +142,7 @@ async fn walking_history_notifies_nobody() {
     .unwrap();
     assert_eq!(v["behind"], 1, "{v}");
     assert!(v["snapshot_id"].is_string(), "64-bit ids travel as strings");
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     assert!(got.lock().unwrap().is_empty(), "the walk notified someone");
 
     // A regular check of the broken main does notify: the receiver works.
@@ -151,6 +152,12 @@ async fn walking_history_notifies_nobody() {
         .send()
         .await
         .unwrap();
+    for _ in 0..50 {
+        if !got.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
     assert_eq!(got.lock().unwrap().len(), 1);
 
     let r = reqwest::get(format!(
@@ -185,5 +192,5 @@ async fn the_cli_says_what_to_read() {
         text.contains("is the last publishable snapshot — 1 snapshot behind main"),
         "{text}"
     );
-    assert!(text.contains(r#"sales."events@snapshot-id="#), "{text}");
+    assert!(text.contains(r#""sales"."events@snapshot-id="#), "{text}");
 }

@@ -133,9 +133,10 @@ impl Lens {
         l
     }
 
-    /// Whether this lens may resolve `ns.table`.
-    fn allows(&self, table: &str) -> bool {
-        allows(self.scope.as_deref().map(Vec::as_slice), table)
+    /// Whether this lens may resolve `table` in the dotted namespace `ns`.
+    fn allows(&self, ns: &str, table: &str) -> bool {
+        let levels: Vec<String> = ns.split('.').map(str::to_string).collect();
+        allows(self.scope.as_deref().map(Vec::as_slice), &levels, table)
     }
 
     /// The same lens with a lower row cap (never a higher one).
@@ -294,7 +295,10 @@ impl Lens {
         scored.sort();
         let close: Vec<String> = scored
             .into_iter()
-            .filter(|(d, c)| *d <= short.len().max(3) / 2 + 1 && self.allows(c))
+            .filter(|(d, c)| {
+                *d <= short.len().max(3) / 2 + 1
+                    && c.rsplit_once('.').is_some_and(|(ns, t)| self.allows(ns, t))
+            })
             .take(3)
             .map(|(_, c)| c)
             .collect();
@@ -352,7 +356,7 @@ impl Lens {
         let listing = if listing {
             let mut all = list_all(&session).await?;
             for (ns, tables) in all.iter_mut() {
-                tables.retain(|t| self.allows(&format!("{ns}.{t}")));
+                tables.retain(|t| self.allows(ns, t));
             }
             all.retain(|_, t| !t.is_empty() || self.scope.is_none());
             Some(all)
@@ -513,9 +517,13 @@ struct LensCatalog {
     scope: Option<Arc<Vec<String>>>,
 }
 
-/// Whether `ns.table` is inside `scope` (no scope: everything).
-fn allows(scope: Option<&[String]>, table: &str) -> bool {
-    scope.is_none_or(|s| s.iter().any(|p| crate::config::table_matches(p, table)))
+/// Whether `table` in namespace `ns` is inside `scope` (no scope: everything).
+fn allows(scope: Option<&[String]>, ns: &[String], table: &str) -> bool {
+    let ns: Vec<&str> = ns.iter().map(String::as_str).collect();
+    scope.is_none_or(|s| {
+        s.iter()
+            .any(|p| crate::config::table_matches_parts(p, &ns, table))
+    })
 }
 
 impl CatalogProvider for LensCatalog {
@@ -559,13 +567,14 @@ impl SchemaProvider for LensSchema {
 
     async fn table(&self, name: &str) -> datafusion::error::Result<Option<Arc<dyn TableProvider>>> {
         // Outside the lens's scope a table does not exist — whatever the caller could load.
-        let base = name.split_once('@').map_or(name, |(b, _)| b);
+        // The base is what the ref fallback below loads: split at the same (last) `@`.
+        let base = name.rsplit_once('@').map_or(name, |(b, _)| b);
         let scope = self.scope.as_deref().map(Vec::as_slice);
-        if !allows(scope, &format!("{}.{base}", self.key)) {
+        if !allows(scope, &self.namespace, base) {
             return Ok(None);
         }
         // A table literally named `x@y` is looked up only when that name itself is in scope.
-        let literal_ok = allows(scope, &format!("{}.{name}", self.key));
+        let literal_ok = allows(scope, &self.namespace, name);
         let key = (self.key.clone(), name.to_string());
         if let Some(t) = self.loaded.lock().unwrap().get(&key) {
             return Ok(Some(t.clone()));

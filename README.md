@@ -45,6 +45,8 @@ what it read. It never writes your tables.
 - 📦 **Data products.** ODPS products with their owner, purpose, support channels, and the tables
   behind each output port, checked against their contracts. A failing table tells its owner, in
   their channel, once. For people in the UI, for agents over MCP.
+- 🧹 **Erasure you can prove.** `berglens erasure --where "customer_id = 'C1'"` shows every retained
+  snapshot, branch and tag that still holds a subject's rows, and when expiry can remove them.
 - 🛰️ **Arrow Flight SQL** for ADBC, pandas, Polars and BI tools. One binary, any REST catalog.
 
 [![An analyst's answer: only EU rows, emails masked, cards showing the last four digits](https://raw.githubusercontent.com/hupe1980/berglens/main/site/static/screenshots/ask-restricted.webp)](https://raw.githubusercontent.com/hupe1980/berglens/main/site/static/screenshots/ask-restricted.webp)
@@ -105,6 +107,7 @@ For an agent, run `berglens serve --identity exchange` and point the MCP client 
 | [SQL and provenance](https://hupe1980.github.io/berglens/docs/sql/) | branches, tags, time travel, pruning, budgets |
 | [Data contracts](https://hupe1980.github.io/berglens/docs/quality/) | rules, verdict API, write-audit-publish, OpenLineage |
 | [Data products](https://hupe1980.github.io/berglens/docs/products/) | ODPS products, owners, ports and their tables |
+| [Erasure check](https://hupe1980.github.io/berglens/docs/erasure/) | where deleted rows are still readable, and until when |
 | [Flight SQL and Grafana](https://hupe1980.github.io/berglens/docs/flight-grafana/) | ADBC, pandas, dashboards |
 | [Configuration](https://hupe1980.github.io/berglens/docs/configuration/) | every setting, the HTTP API, exit codes |
 | [Operating](https://hupe1980.github.io/berglens/docs/operating/) | Prometheus/OTel metrics, alert rules, health, logs |

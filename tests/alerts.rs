@@ -11,6 +11,18 @@ use berglens::server::{AppState, router};
 use serde_json::{Value, json};
 use support::{Lake, Policy};
 
+/// Notices are sent in the background: wait until `n` arrived (or a second passed).
+async fn settle(got: &Arc<Mutex<Vec<Value>>>, n: usize) -> Vec<Value> {
+    for _ in 0..50 {
+        if got.lock().unwrap().len() >= n {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    got.lock().unwrap().clone()
+}
+
 /// A webhook receiver that keeps what it gets.
 async fn receiver() -> (String, Arc<Mutex<Vec<Value>>>) {
     let got: Arc<Mutex<Vec<Value>>> = Arc::default();
@@ -94,7 +106,7 @@ async fn a_failing_table_notifies_its_owner_once() {
     check(&base, "sales.orders", None).await;
     check(&base, "sales.events", None).await; // publishable: nothing to say
 
-    let got = got.lock().unwrap().clone();
+    let got = settle(&got, 1).await;
     assert_eq!(got.len(), 1, "one notice for one failing snapshot: {got:?}");
     let n = &got[0];
     assert_eq!(
@@ -119,12 +131,11 @@ async fn a_failing_table_notifies_its_owner_once() {
         text.contains("orders.region.duplicates 8 (expected = 0)"),
         "{text}"
     );
+    let failed = n["failed"].as_array().unwrap();
+    assert!(!failed.is_empty());
     assert!(
-        n["failed"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|x| x["blocking"] == true)
+        failed.iter().all(|x| x.get("message").is_none()),
+        "no engine text, which can quote row values: {n}"
     );
     assert!(
         !n.to_string().contains("user1@example.org"),
@@ -156,7 +167,7 @@ async fn restricted_runs_never_notify() {
         (json!(false), json!(true)),
         "{r}"
     );
-    assert!(got.lock().unwrap().is_empty());
+    assert!(settle(&got, 1).await.is_empty());
 }
 
 #[test]
@@ -211,5 +222,96 @@ async fn a_caller_who_cannot_load_the_table_notifies_nobody() {
     let base = spawn(&config(&lake, product(&dir, &hook))).await;
     let r = check(&base, "sales.orders", Some("hid")).await;
     assert_eq!(r["reports"][0]["publishable"], false, "{r}");
-    assert!(got.lock().unwrap().is_empty());
+    assert!(settle(&got, 1).await.is_empty());
+}
+
+/// A receiver that answers 500 to the first notice, then 200.
+async fn flaky_receiver() -> (String, Arc<Mutex<Vec<Value>>>) {
+    let got: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let sink = got.clone();
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let app = axum::Router::new().route(
+        "/hook",
+        post(move |axum::Json(v): axum::Json<Value>| {
+            let (sink, calls) = (sink.clone(), calls.clone());
+            async move {
+                if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    return axum::http::StatusCode::INTERNAL_SERVER_ERROR;
+                }
+                sink.lock().unwrap().push(v);
+                axum::http::StatusCode::OK
+            }
+        }),
+    );
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/hook", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    (url, got)
+}
+
+/// A notice the receiver did not take is sent again by the next check.
+#[tokio::test]
+async fn a_failed_delivery_is_retried() {
+    let lake = Lake::new().await;
+    let (hook, got) = flaky_receiver().await;
+    let dir = tempfile::tempdir().unwrap();
+    let base = spawn(&config(&lake, product(&dir, &hook))).await;
+    check(&base, "sales.orders", None).await;
+    assert!(
+        settle(&got, 1).await.is_empty(),
+        "the first delivery failed"
+    );
+    check(&base, "sales.orders", None).await;
+    assert_eq!(settle(&got, 1).await.len(), 1);
+}
+
+/// History picked by snapshot id, and rules that could not run, are not news.
+#[tokio::test]
+async fn history_and_errors_notify_nobody() {
+    let lake = Lake::new().await;
+    let (hook, got) = receiver().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = config(&lake, product(&dir, &hook));
+    // A contract for events whose only blocking rule cannot be evaluated.
+    let broken = dir.path().join("broken.odcs.yaml");
+    std::fs::write(
+        &broken,
+        "apiVersion: v3.2.0\nkind: DataContract\nid: events-contract\nservers:\n  - {server: lake, type: iceberg, namespace: sales}\nschema:\n  - name: events\n    quality:\n      - {id: broken, type: sql, query: \"SELECT 'x' FROM {object}\", mustBe: 0}\n",
+    )
+    .unwrap();
+    c.quality.contracts = vec![
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/support/orders.odcs.yaml"
+        )
+        .into(),
+        broken,
+    ];
+    let base = spawn(&c).await;
+    let r = check(&base, "sales.events", None).await;
+    assert_eq!(r["reports"][0]["publishable"], false, "{r}");
+    // An old snapshot of the failing orders table, picked by id.
+    let lens = berglens::session::Lens::new(&c).unwrap();
+    let corr = berglens::trace::Correlation::new(None, None);
+    let cred = lens.identity().for_cli(&corr).await.unwrap();
+    let t = lens
+        .load_table(cred, corr, &["sales".to_string()], "orders")
+        .await
+        .unwrap();
+    let id = t.metadata.current_snapshot().unwrap().snapshot_id();
+    let r: Value = reqwest::Client::new()
+        .post(format!("{base}/v1/quality/check"))
+        .json(&json!({"table": "sales.orders", "ref": format!("snapshot-id={id}")}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r["reports"][0]["publishable"], false, "{r}");
+    assert!(
+        settle(&got, 1).await.is_empty(),
+        "{:?}",
+        got.lock().unwrap()
+    );
 }

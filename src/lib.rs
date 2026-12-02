@@ -24,6 +24,7 @@ pub mod alerts;
 pub mod budget;
 pub mod catalog;
 pub mod config;
+pub mod erasure;
 pub mod error;
 pub mod flight;
 pub mod identity;

@@ -1,0 +1,57 @@
++++
+title = "Erasure check"
+description = "Prove a GDPR erasure on Apache Iceberg: where a subject's deleted rows are still readable in retained snapshots, branches and tags, and when expiry can remove them — counts only, under your identity."
+weight = 24
++++
+
+Deleting a subject's rows from an Iceberg table does not erase them. Every retained snapshot still
+holds them until snapshot expiry removes it, and a tag or branch holds its snapshot for as long as
+it exists. To answer a request under GDPR article 17 you need to know where the data can still be
+read, and until when.
+
+```bash
+berglens erasure --table shop.customers --where "customer_id = 'C1'"
+```
+
+```text
+🧹 shop.customers where customer_id = 'C1'
+   main now: 0 rows
+   ❌ not erased — readable in 2 snapshots:
+     6512379044412345678  2026-11-28  1 row     expires after 2026-12-03T09:12:00Z
+     3284720416937932575  2026-11-20  1 row     held by tag v1 until it is removed
+```
+
+berglens counts the matching rows at `main` and in every retained snapshot, newest first (at most
+50, within one request's time budget). For each snapshot that still has them, it says what keeps
+it:
+
+| Held by | Until |
+|---|---|
+| `main` | the rows are deleted from the table |
+| a branch or tag | the ref is removed, or its age passes `max-ref-age-ms` (on the ref, or `history.expire.max-ref-age-ms`) |
+| expiry | the snapshot is older than `history.expire.max-snapshot-age-ms` (default 5 days) and not among the newest `history.expire.min-snapshots-to-keep` (default 1) |
+
+Expiry times are estimates: they hold only if an expiry job runs.
+
+**The verdict is strict.** It says *erased* only when every retained snapshot was scanned, none
+matched, and your view of the table is unrestricted. Otherwise it gives the reason: a count over a
+row-filtered or masked view proves nothing about the whole table, and an unscanned snapshot proves
+nothing either. The command exits 0 only when the data is erased, so it can run as a compliance
+check.
+
+**It shows no data.** The result has counts per snapshot, never values. The predicate is a single
+condition on the table's columns: no subquery, aggregate, window or second statement. It runs under
+your identity, like every query.
+
+<figure class="shot">
+<a href="../../screenshots/erasure.webp" aria-label="Open the full-size screenshot: The erasure check on a table page">
+<picture>
+<source srcset="../../screenshots/erasure-dark.webp" media="(prefers-color-scheme: dark)">
+<img src="../../screenshots/erasure.webp" alt="Erasure check for id = 8: main has 0 rows, still readable in 1 snapshot held by branch audit until it is removed" width="2152" height="326" loading="lazy" decoding="async">
+</picture>
+</a>
+<figcaption>Gone from main, still readable in a branch.</figcaption>
+</figure>
+
+The same check is `POST /v1/erasure {"table": "…", "where": "…"}`, and the **Erasure check** card on
+each table's page in the UI.

@@ -172,7 +172,6 @@ export interface TableFacts {
   lineage: { time: string; type: string; job: string; run: string; version?: string; passed: number; failed: number }[];
   /** Data products that offer this table. */
   products?: { id: string; name: string }[];
-  erasures: { tracked: boolean };
 }
 
 export const isRestricted = (r: Restrictions) => r.row_filter || r.masks.length > 0;
@@ -213,5 +212,18 @@ export interface LastPublishable {
   committed_at?: string;
   behind: number;
   checked: number;
+  restricted: boolean;
+}
+
+/** Where rows matching a predicate are still readable. */
+export interface Erasure {
+  table: string;
+  predicate: string;
+  erased: boolean;
+  caveat?: string;
+  main_rows: number;
+  present_in: { snapshot_id: string; committed_at: string; rows: number; refs: string[]; held_by: string; expires_after?: string }[];
+  scanned: number;
+  retained: number;
   restricted: boolean;
 }

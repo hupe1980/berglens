@@ -48,9 +48,10 @@ const shots = [
   { name: "ask", hash: "#/ask?q=" + encodeURIComponent("SMB revenue and returns by region"), ready: "[aria-labelledby=answer-title]" },
   { name: "ask-restricted", hash: "#/ask?q=" + encodeURIComponent("select region, email, card, amount from sales.orders order by amount desc limit 5"), ready: "[aria-labelledby=answer-title]" },
   { name: "tables", hash: "#/tables", ready: "a[href^='#/table/']" },
-  { name: "table", hash: "#/table/sales.orders", ready: "[aria-labelledby=t-schema]", click: "button.btn:not(.plain)", after: ".verdict" },
+  { name: "table", hash: "#/table/sales.orders", ready: "[aria-labelledby=t-schema]", click: "[aria-labelledby=t-contract] .actions-row .btn", after: ".verdict" },
   { name: "health", hash: "#/health", ready: ".rows" },
   { name: "products", hash: "#/products", ready: ".product", click: ".product .check", after: ".tables .state" },
+  { name: "erasure", hash: "#/table/sales.events", ready: "#erasure-where", fill: ["#erasure-where", "id = 8"], click: ".erasure button", after: ".holdings", element: "[aria-labelledby=t-erasure]" },
   { name: "table-refs", hash: "#/table/sales.events", ready: "[aria-labelledby=t-refs]", click: "button[aria-label='Run contract checks on audit']", after: ".verdict" },
 ];
 
@@ -76,6 +77,7 @@ try {
     for (const s of shots) {
       await page.goto(`${base}/ui/${s.hash}`, { waitUntil: "networkidle0" });
       await page.waitForSelector(s.ready, { timeout: 30_000 });
+      if (s.fill) await page.type(s.fill[0], s.fill[1]);
       if (s.click) {
         await page.click(s.click);
         await page.waitForSelector(s.after, { timeout: 30_000 });
@@ -87,7 +89,8 @@ try {
       });
       await new Promise((r) => setTimeout(r, 150));
       const file = join(out, `${s.name}${scheme === "dark" ? "-dark" : ""}.webp`);
-      await page.screenshot({ path: file, type: "webp", quality: 88 });
+      if (s.element) await (await page.$(s.element)).screenshot({ path: file, type: "webp", quality: 88 });
+      else await page.screenshot({ path: file, type: "webp", quality: 88 });
       console.log("wrote", file);
     }
     if (scheme === "light") {

@@ -476,6 +476,12 @@ impl McpService {
                 };
                 let reference = args.get("ref").and_then(Value::as_str);
                 let last = args.get("last_publishable").and_then(Value::as_bool) == Some(true);
+                if last && reference.is_some() {
+                    return failure(
+                        "invalid-arguments",
+                        "last_publishable walks main; it takes no ref".into(),
+                    );
+                }
                 if !self.server.covers(table) {
                     return failure(
                         "forbidden",

@@ -19,6 +19,7 @@ weight = 3
 - MCP Apps: answers and verdicts render as a view inside the host.
 - MCP servers defined in config, each tool bound to models or tables; live reload of definitions.
 - Prometheus metrics (OpenTelemetry-compatible), owner notices on failing tables.
+- Erasure check across retained snapshots, branches and tags.
 - The web UI: Ask, Tables, a table's page, Products, Health.
 
 ## Not by design
@@ -29,7 +30,6 @@ Writing tables · being a catalog · running a language model · a lineage serve
 
 - Ossie's relational layer (`AGG()` in SQL).
 - A Postgres-wire endpoint (for BI tools without Flight SQL).
-- Tracking erasure requests.
 - Results as Iceberg tables.
 
 Limitations today: data files must be Parquet; S3-compatible storage, HTTP(S) pre-signed files and

@@ -823,7 +823,7 @@ fn last_data_commit(t: &LoadedTable, s: &SnapshotRef) -> std::result::Result<i64
 
 /// `"iceberg"."ns"."table"`, or `"…"."table@snapshot-id=<id>"` pinned to a snapshot (never a ref
 /// or a table that happens to be named like one).
-fn pinned(ns: &[String], tbl: &str, snapshot: Option<i64>) -> String {
+pub(crate) fn pinned(ns: &[String], tbl: &str, snapshot: Option<i64>) -> String {
     let name = match snapshot {
         Some(id) => format!("{tbl}@snapshot-id={id}"),
         None => tbl.to_string(),
@@ -918,16 +918,23 @@ impl Lens {
                 break;
             }
             let at = format!("snapshot-id={}", snap.snapshot_id());
-            let reports = self
-                .check(
+            // The walk as a whole keeps to one time budget, not one per check.
+            let Ok(reports) = tokio::time::timeout_at(
+                deadline.into(),
+                self.check(
                     contracts,
                     None,
                     Some(table),
                     Some(&at),
                     credential.clone(),
                     corr.clone(),
-                )
-                .await?;
+                ),
+            )
+            .await
+            else {
+                break;
+            };
+            let reports = reports?;
             out.checked += 1;
             if reports.iter().all(|r| r.publishable) {
                 out.snapshot_id = Some(snap.snapshot_id());

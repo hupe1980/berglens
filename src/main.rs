@@ -93,6 +93,19 @@ enum Command {
         #[arg(long, value_enum, default_value_t = Format::Table)]
         format: Format,
     },
+    /// Where rows matching a predicate are still readable: main and every retained snapshot. Exit 0
+    /// when they are gone everywhere, 1 when not.
+    Erasure {
+        /// The table (`namespace.table`).
+        #[arg(long)]
+        table: String,
+        /// The subject, as a condition on the table's columns (`customer_id = 'C1'`).
+        #[arg(long = "where", value_name = "PREDICATE")]
+        predicate: String,
+        /// Output format (table or json).
+        #[arg(long, value_enum, default_value_t = Format::Table)]
+        format: Format,
+    },
     /// List the data products (ODPS): owners, purpose and the tables behind their output ports.
     Products {
         /// Output format (table or json).
@@ -326,6 +339,27 @@ async fn run(cli: Cli) -> Result<(), Error> {
                 Err(Error::ChecksFailed(failed))
             } else {
                 Ok(())
+            }
+        }
+        Command::Erasure {
+            table,
+            predicate,
+            format,
+        } => {
+            let lens = Lens::new(&cfg)?;
+            let corr = Correlation::new(None, None);
+            let cred = lens.identity().for_cli(&corr).await?;
+            let e = lens.erasure(&table, &predicate, cred, corr).await?;
+            output::write_erasure(
+                &mut std::io::stdout().lock(),
+                &e,
+                format,
+                std::io::stdout().is_terminal(),
+            )?;
+            if e.erased {
+                Ok(())
+            } else {
+                Err(Error::ChecksFailed(1))
             }
         }
         Command::Products { format } => {
