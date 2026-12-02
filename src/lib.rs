@@ -41,6 +41,7 @@ pub mod semantic;
 pub mod server;
 pub mod session;
 pub mod storage;
+pub mod telemetry;
 pub mod trace;
 #[cfg(feature = "ui")]
 pub mod ui;

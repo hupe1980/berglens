@@ -55,6 +55,9 @@ contracts = ["contracts/"]                    # *.odcs.yaml
 products = ["products/"]                      # *.odps.yaml (ODPS data products)
 interval = "15m"                              # serve, service identity: changed tables and freshness SLAs
 
+[telemetry]
+listen = "127.0.0.1:9464"                     # Prometheus /metrics (unauthenticated); unset: off
+
 [lineage]
 jsonl = "/var/lib/berglens/lineage.jsonl"
 url = "https://marquez.example/api/v1/lineage"

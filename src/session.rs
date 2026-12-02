@@ -155,17 +155,33 @@ impl Lens {
         let started = Instant::now();
         let deadline = started + self.budget.timeout;
         let timeout = self.budget.timeout;
-        match tokio::time::timeout(timeout, self.run(credential, corr, sql, started, deadline))
-            .await
-        {
-            Ok(r) => r.map_err(|e| match e {
-                Error::Budget(BudgetExceeded::Time(_)) => {
-                    Error::Budget(BudgetExceeded::Time(timeout))
-                }
-                other => other,
-            }),
-            Err(_) => Err(Error::Budget(BudgetExceeded::Time(timeout))),
+        let out =
+            match tokio::time::timeout(timeout, self.run(credential, corr, sql, started, deadline))
+                .await
+            {
+                Ok(r) => r.map_err(|e| match e {
+                    Error::Budget(BudgetExceeded::Time(_)) => {
+                        Error::Budget(BudgetExceeded::Time(timeout))
+                    }
+                    other => other,
+                }),
+                Err(_) => Err(Error::Budget(BudgetExceeded::Time(timeout))),
+            };
+        use crate::telemetry::{Outcome, record_query};
+        match &out {
+            Ok(o) => record_query(
+                Outcome::Ok,
+                started.elapsed(),
+                o.provenance.rows,
+                o.provenance.files(),
+                o.provenance.bytes(),
+            ),
+            Err(Error::ReadOnly(_) | Error::Restriction { .. }) => {
+                record_query(Outcome::Refused, started.elapsed(), 0, 0, 0)
+            }
+            Err(_) => record_query(Outcome::Error, started.elapsed(), 0, 0, 0),
         }
+        out
     }
 
     async fn run(

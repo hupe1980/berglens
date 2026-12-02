@@ -66,4 +66,4 @@ pages = ["restrictions", "identity", "quality", "products"]
 
 [[extra.nav]]
 title = "Run it"
-pages = ["configuration", "security"]
+pages = ["configuration", "operating", "security"]

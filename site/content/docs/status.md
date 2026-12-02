@@ -17,6 +17,7 @@ weight = 3
   snapshot, verdict API, write-audit-publish checks on branches, scheduler, OpenLineage events.
 - ODPS 1.1 data products: owners, ports, tables, checks; MCP `list_products` and `describe_product`.
 - MCP servers defined in config, each tool bound to models or tables; live reload of definitions.
+- Prometheus metrics (OpenTelemetry-compatible), owner notices on failing tables.
 - The web UI: Ask, Tables, a table's page, Products, Health.
 
 ## Not by design

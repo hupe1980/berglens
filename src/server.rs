@@ -230,6 +230,7 @@ impl AppState {
 
     /// After a check run: its lineage events, then notices to the owners of failing tables.
     pub async fn report(&self, reports: &[crate::quality::TableReport]) {
+        crate::telemetry::record_reports(reports);
         self.sinks
             .emit(reports, self.lens.catalog().base().as_str())
             .await;
@@ -295,10 +296,12 @@ pub async fn watch_definitions(s: AppState, every: std::time::Duration) {
                     contracts,
                     products,
                 });
+                crate::telemetry::record_reload(true);
                 tracing::info!("definitions reloaded");
                 eprintln!("   reloaded models, contracts and products");
             }
             (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
+                crate::telemetry::record_reload(false);
                 tracing::warn!("definitions not reloaded: {e}");
                 eprintln!("   not reloaded, keeping the previous definitions: {e}");
             }
@@ -1006,6 +1009,14 @@ pub async fn serve(cfg: Config) -> Result<()> {
         tokio::spawn(async move {
             if let Err(e) = crate::flight::serve(lens, f, n).await {
                 tracing::error!("flight sql stopped: {e}");
+            }
+        });
+    }
+    if let Some(t) = cfg.telemetry.listen {
+        eprintln!("   metrics  http://{t}/metrics  (Prometheus)");
+        tokio::spawn(async move {
+            if let Err(e) = crate::telemetry::serve(t).await {
+                tracing::error!("telemetry stopped: {e}");
             }
         });
     }

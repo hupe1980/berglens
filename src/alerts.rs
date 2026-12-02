@@ -1,7 +1,7 @@
 //! Telling a product's owner when its data fails.
 //!
-//! After a check run, every report that is not publishable — and was computed without read
-//! restrictions, so it describes the table and not one caller's view — goes to the observability
+//! After a check run, every report that is not publishable — and describes the table itself (it
+//! loaded, without read restrictions; not one caller's view or access) — goes to the observability
 //! management ports of the products offering its table. A notice carries a one-line `text` (Slack
 //! and Teams incoming webhooks render it) and the blocking results; never sample values. Each
 //! failing (url, table, ref, snapshot, contract) is sent once per process, and delivery failures
@@ -44,7 +44,10 @@ impl Alerts {
         contracts: &Contracts,
     ) -> usize {
         let mut delivered = 0;
-        for r in reports.iter().filter(|r| !r.publishable && !r.restricted) {
+        for r in reports
+            .iter()
+            .filter(|r| !r.publishable && r.describes_table)
+        {
             let failed: Vec<_> = r
                 .results
                 .iter()
@@ -96,9 +99,16 @@ impl Alerts {
                         "failed": failed,
                     });
                     match self.http.post(url).json(&body).send().await {
-                        Ok(resp) if resp.status().is_success() => delivered += 1,
-                        Ok(resp) => tracing::warn!("alert to {}: {}", p.id, resp.status()),
+                        Ok(resp) if resp.status().is_success() => {
+                            delivered += 1;
+                            crate::telemetry::record_notice(true);
+                        }
+                        Ok(resp) => {
+                            crate::telemetry::record_notice(false);
+                            tracing::warn!("alert to {}: {}", p.id, resp.status())
+                        }
                         Err(e) => {
+                            crate::telemetry::record_notice(false);
                             tracing::warn!("alert to {}: {}", p.id, crate::catalog::without_url(&e))
                         }
                     }

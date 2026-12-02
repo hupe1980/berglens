@@ -31,6 +31,16 @@ pub struct Config {
     pub quality: QualitySettings,
     /// Where results go.
     pub lineage: LineageSettings,
+    /// Operational telemetry.
+    pub telemetry: TelemetrySettings,
+}
+
+/// Operational telemetry.
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields, default)]
+pub struct TelemetrySettings {
+    /// Serve Prometheus `/metrics` here (unauthenticated: bind a private address); unset = off.
+    pub listen: Option<SocketAddr>,
 }
 
 /// Data-contract checks.

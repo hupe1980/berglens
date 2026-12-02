@@ -105,6 +105,7 @@ For an agent, run `berglens serve --identity exchange` and point the MCP client 
 | [Data products](https://hupe1980.github.io/berglens/docs/products/) | ODPS products, owners, ports and their tables |
 | [Flight SQL and Grafana](https://hupe1980.github.io/berglens/docs/flight-grafana/) | ADBC, pandas, dashboards |
 | [Configuration](https://hupe1980.github.io/berglens/docs/configuration/) | every setting, the HTTP API, exit codes |
+| [Operating](https://hupe1980.github.io/berglens/docs/operating/) | Prometheus/OTel metrics, alert rules, health, logs |
 | [Security model](https://hupe1980.github.io/berglens/docs/security/) | what is guaranteed, and how |
 
 ## 🛠️ Develop

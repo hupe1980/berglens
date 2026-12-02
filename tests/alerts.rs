@@ -194,3 +194,22 @@ async fn alert_urls_are_never_shown() {
             .contains("SECRET")
     );
 }
+
+/// A caller who cannot load the table learns nothing about it — and pages nobody.
+#[tokio::test]
+async fn a_caller_who_cannot_load_the_table_notifies_nobody() {
+    let lake = Lake::new().await;
+    lake.policy(
+        "hid",
+        Policy {
+            hidden: vec!["sales.orders".into()],
+            ..Default::default()
+        },
+    );
+    let (hook, got) = receiver().await;
+    let dir = tempfile::tempdir().unwrap();
+    let base = spawn(&config(&lake, product(&dir, &hook))).await;
+    let r = check(&base, "sales.orders", Some("hid")).await;
+    assert_eq!(r["reports"][0]["publishable"], false, "{r}");
+    assert!(got.lock().unwrap().is_empty());
+}

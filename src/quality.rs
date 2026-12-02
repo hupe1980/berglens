@@ -378,6 +378,10 @@ pub struct TableReport {
     pub elapsed_ms: u64,
     /// Whether the caller's view was restricted.
     pub restricted: bool,
+    /// Whether the report describes the table itself: it loaded, without restrictions. Only such
+    /// reports notify owners or set the publishable gauge.
+    #[serde(skip)]
+    pub describes_table: bool,
 }
 
 /// Loaded contracts.
@@ -1163,6 +1167,7 @@ impl Lens {
             finished_at: jiff::Timestamp::now().to_string(),
             elapsed_ms: started.elapsed().as_millis() as u64,
             restricted,
+            describes_table: loaded.is_ok() && !restricted,
         }
     }
 
