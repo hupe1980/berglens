@@ -4,6 +4,22 @@ description = "Run berglens in production: Prometheus and OpenTelemetry metrics 
 weight = 41
 +++
 
+## Container image
+
+```bash
+docker run --rm -p 7070:7070 \
+  -e BERGLENS_CATALOG=https://catalog.example/api/catalog \
+  -e BERGLENS_IDENTITY=exchange \
+  -v "$PWD/berglens.toml:/etc/berglens/berglens.toml:ro" \
+  ghcr.io/hupe1980/berglens:latest
+```
+
+The image holds the release's static binaries on a distroless base, runs as `nonroot`, for amd64
+and arm64. Tags: `<version>`, `<major>.<minor>`, `latest` (never a pre-release). It runs
+`serve --listen 0.0.0.0:7070`, which needs an identity mode (see [Identity](@/docs/identity.md)).
+Mount `berglens.toml` and its `models/`, `contracts/`, `products/` in `/etc/berglens`. Ports: 7070
+(HTTP, UI, MCP), 32010 (Flight SQL), 9464 (`/metrics`), each only when configured.
+
 ## Metrics
 
 ```toml

@@ -12,6 +12,10 @@ use berglens::session::Lens;
 use berglens::trace::Correlation;
 use clap::{Parser, Subcommand};
 
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 /// A read-only lens onto Apache Iceberg.
 #[derive(Parser)]
 #[command(name = "berglens", version, about, long_about = None)]

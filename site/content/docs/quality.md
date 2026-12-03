@@ -70,14 +70,12 @@ slaProperties:
 | `frequency` (`fy`) | now − the last commit that added data | metadata |
 | `retention` (`re`) | now − the oldest `element` (an element is required) | scan |
 
-Units: `s`, `min`, `h`, `d`, `w`, `mo` (30 days), `y` (365 days), and their spelled-out forms.
-`element` is `object.column`, or just the column in a one-object contract; it may be a date or a
-timestamp. "A commit that added data" is an `append` or `overwrite` in the snapshot's history, so
-compactions and deletes do not make a stale table look fresh. The age is reported in the SLA's unit
-(`3.2 d`). If the element is masked for you, or NULL in every row, its age cannot be measured, and
-the result is an error. An unknown unit, a missing value or an
-element berglens cannot resolve is an error. Other SLA properties, such as availability, are not
-about the data, so berglens does not check them.
+Units: `s`, `min`, `h`, `d`, `w`, `mo` (30 days), `y` (365 days), or spelled out. `element` is
+`object.column` (just the column in a one-object contract), a date or timestamp. Only `append` and
+`overwrite` commits count as new data, so compactions and deletes never make a stale table look
+fresh. The age is reported in the SLA's unit (`3.2 d`). A masked or all-NULL element, an unknown
+unit or an unresolvable element is an error. SLA properties that are not about the data, such as
+availability, are not checked.
 
 A table that stops committing never gets a new snapshot. The [scheduler](#scheduled-checks-and-lineage)
 therefore re-checks tables with a freshness SLA on every interval, not only when they change.

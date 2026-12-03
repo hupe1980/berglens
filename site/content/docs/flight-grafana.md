@@ -35,4 +35,4 @@ berglens's HTTP API:
 - **Header** `Authorization: Bearer <token>` (a service token, or the viewer's token)
 - **Rows** `rows`, **columns** from `columns`
 
-Each panel sees what that token may see. A native Postgres-wire endpoint is planned.
+Each panel sees what that token may see.

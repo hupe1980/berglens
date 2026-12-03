@@ -14,3 +14,7 @@ Start with [Getting started](@/docs/getting-started.md): one command, no configu
 what you get, look at [the UI](@/docs/ui.md). Before you put real data behind it, read
 [Read restrictions](@/docs/restrictions.md) and [Identity](@/docs/identity.md) — they are why the
 answers can be trusted.
+
+**Scope.** berglens reads: it never writes tables, is not a catalog, runs no language model and
+keeps no lineage store of its own. Data files are Parquet, on S3-compatible storage, behind HTTP(S)
+pre-signed URLs, or local (development).

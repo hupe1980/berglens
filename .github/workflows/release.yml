@@ -1,0 +1,352 @@
+name: Release
+
+# Binaries, a container image, the crate, a GitHub release and the Homebrew formula, all from a
+# `v*` tag.
+#
+# **Jobs run in order of increasing irreversibility**, strictly serially:
+#
+#     verify -> binaries -> image -> crates.io -> GitHub release -> Homebrew tap -> brew install
+#
+# A GHCR tag and a GitHub release can be deleted; **a crates.io version cannot** (the number is
+# burned even after a yank), so it goes as late as possible. The GitHub release is the
+# announcement: it must not exist for a version whose image or crate never shipped. The tap follows
+# the release whose archives it points at.
+#
+# **One UI bundle.** `verify` builds and tests the UI once; every binary, the image and the crate
+# embed that same `ui/dist` (`BERGLENS_REQUIRE_UI=1` fails a build without it).
+#
+# **Nothing is cross-compiled or emulated.** Each binary is built on a runner of its own
+# architecture; Linux binaries are static musl, so one archive runs on any distribution, and the
+# image is assembled from them rather than compiled again.
+#
+# `workflow_dispatch` is a rehearsal: everything is built and verified, nothing is published.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # `ci.yml` runs on branches and pull requests, not tags: without this, a tag on an unmerged or
+  # force-pushed commit would publish untested code to a registry that never forgets.
+  verify:
+    name: Verify the tag
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Reclaim runner disk
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+
+      - name: The tag names the crate's version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          crate="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          if [ "${GITHUB_REF_NAME#v}" != "$crate" ]; then
+            echo "::error::tag $GITHUB_REF_NAME, but Cargo.toml says $crate"
+            exit 1
+          fi
+          grep -q "^## \[$crate\]" CHANGELOG.md || { echo "::error::CHANGELOG.md has no [$crate] section"; exit 1; }
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - name: UI — check, test, build
+        working-directory: ui
+        run: |
+          npm ci --no-audit --no-fund
+          npm run check
+          npm test
+          npm run build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ui-dist
+          path: ui/dist
+          if-no-files-found: error
+
+      # substrait (Flight SQL) generates its code with prost-build.
+      - name: Install protoc
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq protobuf-compiler
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --all-features --all-targets --locked -- -D warnings
+      - run: cargo test --all-features --locked
+        env:
+          BERGLENS_REQUIRE_UI: "1"
+      # `cargo publish` verifies too, but only once it is already uploading. --allow-dirty: ui/dist
+      # is git-ignored build output the crate carries on purpose.
+      - run: cargo package --locked --allow-dirty
+        env:
+          BERGLENS_REQUIRE_UI: "1"
+      - name: The Homebrew formula renders
+        run: |
+          for t in aarch64-apple-darwin aarch64-unknown-linux-musl x86_64-unknown-linux-musl; do
+            printf '%064d  berglens-v0.0.0-%s.tar.gz\n' 0 "$t"
+          done > /tmp/sums
+          packaging/homebrew/formula.sh 0.0.0 /tmp/sums | ruby -c
+
+  binaries:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    needs: [verify]
+    strategy:
+      fail-fast: false
+      matrix:
+        # Linux for hosts and the image; macOS arm64 for Homebrew. Windows and Intel Macs:
+        # `cargo install berglens`.
+        include:
+          - { target: x86_64-unknown-linux-musl, os: ubuntu-latest }
+          - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm }
+          - { target: aarch64-apple-darwin, os: macos-latest }
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          name: ui-dist
+          path: ui/dist
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      # C dependencies (aws-lc, ring, zstd, mimalloc) are compiled here, so a musl target needs a
+      # musl toolchain even on a runner of its own architecture. cmake and pkg-config are named
+      # because the arm64 images are slimmer. protoc: substrait (Flight SQL) generates its code
+      # with prost-build.
+      - name: Install the musl toolchain and protoc
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq musl-tools musl-dev cmake pkg-config protobuf-compiler
+      - name: Install protoc
+        if: runner.os == 'macOS'
+        run: brew install protobuf
+
+      # --locked: built from exactly the dependency versions CI tested.
+      - name: Build
+        run: cargo build --release --locked --target ${{ matrix.target }}
+        env:
+          BERGLENS_REQUIRE_UI: "1"
+
+      - name: Smoke test
+        run: |
+          bin="target/${{ matrix.target }}/release/berglens"
+          "$bin" --version
+          file "$bin"
+
+      - name: Package
+        shell: bash
+        run: |
+          name="berglens-${{ github.ref_name }}-${{ matrix.target }}"
+          mkdir "$name"
+          cp "target/${{ matrix.target }}/release/berglens" README.md LICENSE-APACHE LICENSE-MIT "$name/"
+          tar czf "$name.tar.gz" "$name"
+          # macOS has `shasum`, not `sha256sum`; both print `<hash>  <file>`.
+          shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: berglens-${{ matrix.target }}
+          path: |
+            *.tar.gz
+            *.tar.gz.sha256
+          if-no-files-found: error
+
+  image:
+    name: Container image
+    runs-on: ubuntu-latest
+    needs: [binaries]
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v5
+      # No QEMU: the Dockerfile only copies files.
+      - uses: docker/setup-buildx-action@v3
+
+      # Only the binary archives: an unfiltered download also takes artifacts this job never asked
+      # for (the build record build-push-action uploads, the UI bundle).
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: berglens-*
+          path: artifacts
+          merge-multiple: true
+
+      - name: Stage the binaries buildx copies
+        run: |
+          mkdir -p dist
+          # TARGETARCH is Docker's spelling, not Rust's.
+          for pair in x86_64-unknown-linux-musl:amd64 aarch64-unknown-linux-musl:arm64; do
+            target="${pair%:*}"; arch="${pair#*:}"
+            tar xzf artifacts/berglens-*-"$target".tar.gz
+            mv berglens-*-"$target"/berglens "dist/berglens-$arch"
+          done
+          chmod +x dist/*
+          ls -l dist
+
+      - uses: docker/login-action@v3
+        if: github.event_name != 'workflow_dispatch'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            # Only tags trigger this workflow, so `latest` keys off the tag; never a pre-release.
+            type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: ${{ github.event_name != 'workflow_dispatch' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+
+  # The irreversible step, by Trusted Publishing: no token is stored. The job's GitHub OIDC token is
+  # exchanged for a short-lived crates.io token, revoked when the job ends. crates.io → berglens →
+  # Settings → Trusted Publishing names this repository, `release.yml` and environment `crates-io`.
+  # Actions are pinned by commit because this job can publish.
+  publish:
+    name: Publish to crates.io
+    runs-on: ubuntu-latest
+    needs: [image]
+    if: github.event_name != 'workflow_dispatch' && startsWith(github.ref, 'refs/tags/v')
+    environment: crates-io
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ui-dist
+          path: ui/dist
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      # cargo publish builds the packaged crate: substrait needs protoc.
+      - name: Install protoc
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq protobuf-compiler
+      - uses: rust-lang/crates-io-auth-action@c6f97d42243bad5fab37ca0427f495c86d5b1a18 # v1.0.5
+        id: auth
+      # The crate carries ui/dist, so `cargo install berglens` embeds the UI without Node.
+      - run: cargo publish --locked --allow-dirty
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+          BERGLENS_REQUIRE_UI: "1"
+
+  release:
+    name: GitHub release
+    runs-on: ubuntu-latest
+    needs: [publish]
+    if: github.event_name != 'workflow_dispatch' && startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: berglens-*
+          path: artifacts
+          merge-multiple: true
+      # The notes are the version's CHANGELOG section.
+      - name: Release notes
+        run: |
+          awk -v v="${GITHUB_REF_NAME#v}" '
+            $0 ~ "^## \\[" v "\\]" { on = 1; next }
+            on && /^## \[/ { exit }
+            on && !/^\[[^]]+\]: / { print }
+          ' CHANGELOG.md > notes.md
+          cat notes.md
+      # One file too, so `sha256sum -c checksums.txt` works next to the downloads.
+      - name: Checksums
+        run: cat artifacts/*.tar.gz.sha256 | tee artifacts/checksums.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            artifacts/*.tar.gz
+            artifacts/*.tar.gz.sha256
+            artifacts/checksums.txt
+          body_path: notes.md
+          prerelease: ${{ contains(github.ref_name, '-') }}
+
+  # Formula/berglens.rb in hupe1980/homebrew-tap (not for pre-releases). Needs the `homebrew`
+  # environment with HOMEBREW_APP_ID and HOMEBREW_APP_PRIVATE_KEY: a GitHub App installed on the tap
+  # only, with contents: write. Actions are pinned by commit because this job holds that token.
+  tap:
+    name: Homebrew tap
+    runs-on: ubuntu-latest
+    needs: [release]
+    if: github.event_name != 'workflow_dispatch' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')
+    environment: homebrew
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: berglens-*
+          path: artifacts
+          merge-multiple: true
+      - uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        id: app-token
+        with:
+          app-id: ${{ secrets.HOMEBREW_APP_ID }}
+          private-key: ${{ secrets.HOMEBREW_APP_PRIVATE_KEY }}
+          owner: hupe1980
+          repositories: homebrew-tap
+          permission-contents: write
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: hupe1980/homebrew-tap
+          token: ${{ steps.app-token.outputs.token }}
+          path: tap
+          persist-credentials: true
+      - name: Update the formula
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          mkdir -p tap/Formula
+          cat artifacts/*.tar.gz.sha256 > checksums.txt
+          packaging/homebrew/formula.sh "$version" checksums.txt > tap/Formula/berglens.rb
+          cd tap
+          if [ -n "$(git status --porcelain)" ]; then
+            git config user.name "berglens release"
+            git config user.email "berglens-release@users.noreply.github.com"
+            git add Formula/berglens.rb
+            git commit -m "berglens $version"
+            git push
+          fi
+
+  # The published formula installs, passes its own test (the UI is embedded) and reports the tag.
+  brew:
+    name: Homebrew install
+    runs-on: macos-latest
+    needs: [tap]
+    steps:
+      - run: |
+          brew install hupe1980/tap/berglens
+          brew test berglens
+          [ "$(berglens --version)" = "berglens ${GITHUB_REF_NAME#v}" ]

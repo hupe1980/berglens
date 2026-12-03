@@ -127,11 +127,9 @@
     <h2 class="section__title">Data contracts as tests. Results as lineage.</h2>
     <p class="section__lede">
       Point berglens at your <a href="https://bitol-io.github.io/open-data-contract-standard/" rel="noopener">ODCS</a> contracts and
-      <code>berglens check</code> runs every rule against the lake, failing CI when a blocking rule fails. Row counts come
-      from snapshot metadata when that is exact; freshness SLAs and row-count changes come from the table's own
-      snapshot history. Check a branch before you publish it —
-      <code>berglens check --ref audit</code> — and every rule reads exactly that snapshot. Each run becomes an
-      OpenLineage event with data-quality assertions.
+      <code>berglens check</code> runs every rule against the lake and fails CI on a blocking failure. Freshness and
+      volume come from the table's own snapshot history; <code>--ref audit</code> checks a branch before you publish it.
+      Each run is an OpenLineage event.
     </p>
     <figure class="shot">
   <a href="{{ get_url(path='screenshots/table.webp', trailing_slash=false) }}" aria-label="Open the full-size screenshot: The table page for sales.orders: snapshot, policy for the caller, retention, schema with masked columns, data contract results and lineage">
@@ -151,7 +149,8 @@
     <div class="shapes">
       <article class="shape">
         <h3>From the terminal</h3>
-<pre><code class="language-bash">berglens query --catalog https://catalog.example \
+<pre><code class="language-bash">brew install hupe1980/tap/berglens
+berglens query --catalog https://catalog.example \
   "select region, count(*) from sales.orders group by 1"</code></pre>
       </article>
       <article class="shape">

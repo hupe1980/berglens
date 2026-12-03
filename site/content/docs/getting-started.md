@@ -11,8 +11,20 @@ catalog and data files from object storage. It never writes either.
 ## Install
 
 ```bash
-cargo install berglens        # Rust 1.95 or later
+brew install hupe1980/tap/berglens   # macOS (Apple Silicon) and Linux (x86_64, arm64)
+cargo install berglens               # anywhere Rust 1.95+ builds; the UI comes with the crate
 ```
+
+`brew upgrade berglens` moves to a new release. Every release also carries one archive per
+platform (`berglens-v<version>-<target>.tar.gz`, a static binary on Linux) with a `.sha256` beside
+it and all of them in `checksums.txt`:
+
+```bash
+sha256sum -c checksums.txt --ignore-missing
+```
+
+The container image is `ghcr.io/hupe1980/berglens` (amd64 and arm64, distroless, non-root): see
+[Operating berglens](@/docs/operating.md#container-image).
 
 ## Ask from the terminal
 

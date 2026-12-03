@@ -60,3 +60,4 @@ rustc-ice-*.txt
 /ui/dist/
 # Docs site build output.
 /site/public/
+/dist/

@@ -74,41 +74,32 @@ one-to-many joins above would double a plain `SUM` of returns (the chasm trap); 
 Filters and grouping slice measures like any aggregate, and a group with no source rows gets the
 aggregate's empty-input value (`0` for counts, `NULL` for sums).
 
-berglens expands such a statement with the specification's reference strategy into one SQL
-statement and runs it like any query, under your identity and restrictions. `POST /v1/query`
-returns that statement as `sql`, and the Ask page shows it. It works in `berglens query`, the
-HTTP API and MCP `query_sql`. A statement without `AGG()` runs as written.
+berglens expands the statement by the specification's reference strategy into one SQL statement
+and runs it under your identity and restrictions, in `berglens query`, `POST /v1/query` (which
+returns it as `sql`) and MCP `query_sql`. A statement without `AGG()` runs as written.
 
-**Conformance.** berglens runs Apache Ossie's 43 relational compliance cases on every build, and
-all 43 give the expected table. Supported:
-- one SELECT over model relations (and tables), with any joins, `WHERE`, `GROUP BY` expressions or
-  `GROUP BY ALL`, `HAVING`, `ORDER BY` and `LIMIT`, and `AGG()` of dataset-scoped metrics, also
-  inside expressions;
-- CTEs that project, rename and filter one model relation: the measures travel with it, and the
-  CTE's `WHERE` restricts the rows they count;
-- `AGG()` in derived tables and in subqueries of `WHERE`, `HAVING` or the select list —
-  correlated ones too, when they refer to the enclosing query by equalities (`WHERE x.deptno =
-  e.deptno`): evaluated once per key, a key without rows getting the value over no rows (`0` for
-  a count). A subquery that binds a name itself (`FROM scott.emp x` inside an outer `x`) means its
-  own relation, as in SQL;
-- `UNION`, `INTERSECT` and `EXCEPT` of such SELECTs;
-- `ROLLUP`, `CUBE` and `GROUPING SETS`, one grouping per set (rolled-up columns are `NULL`).
+All 43 of Apache Ossie's relational compliance cases give the expected table; they run on every
+build. Supported:
+- joins, `WHERE`, `GROUP BY` (expressions or `ALL`), `HAVING`, `ORDER BY`, `LIMIT`; `AGG()` inside
+  expressions;
+- CTEs that project, rename and filter one model relation — the measures travel with it;
+- `AGG()` in derived tables and subqueries, correlated ones by equalities (`WHERE x.deptno =
+  e.deptno`): a key without rows gets the value over no rows;
+- `UNION`, `INTERSECT`, `EXCEPT`; `ROLLUP`, `CUBE`, `GROUPING SETS`.
 
-Refused for now: other correlations (`<`, `OR`, a grouped subquery, the enclosing query named in
-the subquery's FROM or select list), a subquery in `ORDER BY` (select it and order by its alias),
-CTEs that join, `DISTINCT`, `QUALIFY` and other clauses beyond those above, and model-scoped
-metrics in `AGG()`.
+Refused: other correlations (`<`, `OR`, grouped), a subquery in `ORDER BY` (order by its alias
+instead), CTEs that join, `DISTINCT`, `QUALIFY`, model-scoped metrics in `AGG()`.
 
 | Code | When |
 |---|---|
 | `E_MEASURE_NOT_AGGREGATED` | a measure used outside `AGG()` |
 | `E_NOT_GROUPED` | a column that is neither grouped nor inside `AGG()` |
 | `E_AGG_IN_WHERE`, `E_AGG_IN_GROUP_BY` | `AGG()` where an aggregate cannot be |
-| `E_AGGREGATE_OUTSIDE_AGG` | a plain aggregate (`SUM(…)`) next to `AGG()`: aggregate measures with `AGG()` only |
+| `E_AGGREGATE_OUTSIDE_AGG` | a plain aggregate (`SUM(…)`) next to `AGG()` |
 | `E_AMBIGUOUS` | `AGG(m)` when several relations have a measure `m` |
-| `E_NO_ROW_IDENTITY` | `AGG()` of a dataset without a `primary_key`: each row must count once |
-| `E_AMBIGUOUS_CORRELATION` | a correlated subquery compares a string with a non-string: `'010'` and `'10'` would both equal `10`, so there is no single answer |
-| `E_UNSUPPORTED` | a shape outside the supported subset |
+| `E_NO_ROW_IDENTITY` | `AGG()` of a dataset without a `primary_key` |
+| `E_AMBIGUOUS_CORRELATION` | a correlation compares a string with a non-string (`'010'` and `'10'` both equal `10`) |
+| `E_UNSUPPORTED` | a refused shape |
 
 ## Verified queries
 

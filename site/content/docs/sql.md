@@ -27,13 +27,12 @@ name the current columns. Provenance names the ref.
 
 ## Pruning
 
-On a table with no restrictions for you, berglens turns your filters into an Iceberg predicate, so
-planning skips files and row groups that cannot match: a top-level column compared with a literal of exactly
-its type (integers, strings, booleans, dates, timestamps), `IN`, `IS [NOT] NULL`, `LIKE 'prefix%'`,
-combined with `AND`, `OR`, `NOT`. Each filter still runs on every row read, so pruning only skips
-data the filter would drop anyway. Columns that a file may not store are never pruned on, because
-the reader fills them in: identity-partition sources and columns with an initial default. `EXPLAIN` shows `pruned` on such a scan, and `files` in the
-provenance shows the saving.
+On a table with no restrictions for you, filters become an Iceberg predicate, so planning skips
+files and row groups that cannot match: a top-level column compared with a literal of its exact
+type, `IN`, `IS [NOT] NULL`, `LIKE 'prefix%'`, combined with `AND`, `OR`, `NOT`. Every filter still
+runs on each row read. Columns a file may not store (identity-partition sources, columns with an
+initial default) are never pruned on. `EXPLAIN` shows `pruned`; `files` in the provenance shows the
+saving.
 
 A restricted table is never pruned: your filter must not run before the catalog's row filter
 and masks (see [read restrictions](@/docs/restrictions.md)).

@@ -1,0 +1,3 @@
+# The image copies prebuilt binaries only.
+*
+!dist/

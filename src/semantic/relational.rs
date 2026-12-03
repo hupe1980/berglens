@@ -7,12 +7,12 @@
 //! restrictions, budgets and provenance unchanged:
 //!
 //! - each model relation becomes a CTE of its fields over its source table;
-//! - `__<n>joined` (`<n>` numbers the expansions, nested ones included): the FROM with its joins and WHERE, the grouping expressions (`__g{i}`), each
-//!   measure relation's row identity (`__k_*`: its primary key, else all its fields) and the fields
-//!   its measures read;
-//! - `__spine`: the distinct groups;
-//! - per measure, `__m{k}`: the measure over one row per source-row identity per group, and
-//!   `__e{k}`: its empty-input value;
+//! - `__<n>joined` (`<n>` numbers the expansions, nested ones included): the FROM with its joins
+//!   and WHERE, the grouping expressions (`__g{i}`), each measure relation's row identity (its
+//!   primary key) and the fields its measures read;
+//! - `__<n>spine`: the distinct groups;
+//! - per measure, `__<n>m{k}`: the measure over one row per source-row identity per group, and
+//!   `__<n>e{k}`: its empty-input value;
 //! - the final SELECT: the spine, each measure joined on the group with `IS NOT DISTINCT FROM`.
 //!
 //! Supported: SELECTs over model relations (and plain tables) with any joins, WHERE, GROUP BY
@@ -53,9 +53,7 @@ fn refuse(code: &'static str, message: impl Into<String>) -> Error {
 fn unsupported(what: &str) -> Error {
     refuse(
         "E_UNSUPPORTED",
-        format!(
-            "not supported with AGG() yet: {what}. Use one SELECT over model relations with joins, WHERE, GROUP BY (or GROUP BY ALL), HAVING, ORDER BY and LIMIT"
-        ),
+        format!("not supported with AGG(): {what} (see the supported shapes in the metrics guide)"),
     )
 }
 
@@ -1262,7 +1260,7 @@ fn expand_select(models: &Models, mut query: Query, catalog: &str) -> Result<Str
         expr::rewrite_references(&mut e, &mut |p| {
             let name = p.last().cloned().unwrap_or_default();
             if p.len() > 1 && norm(&p[0]) != norm(&r.ds.name) {
-                return Err(format!("metric {}.{} reads another dataset: model-scoped metrics are not supported with AGG() yet", r.ds.name, m.name));
+                return Err(format!("metric {}.{} reads another dataset: model-scoped metrics are not supported with AGG()", r.ds.name, m.name));
             }
             if r.ds.field(&name).is_none() {
                 return Err(format!("metric {}.{} reads {name}, which is not a field", r.ds.name, m.name));

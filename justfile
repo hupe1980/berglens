@@ -40,3 +40,40 @@ ci:
     cargo test --all-features
     @if command -v cargo-deny >/dev/null; then cargo deny check advisories bans licenses sources; else echo "cargo-deny not installed: skipped (CI runs it)"; fi
     cargo package --allow-dirty --no-verify --quiet
+
+# ============================================================================
+# Release (`.github/workflows/release.yml` runs on a `v*` tag)
+# ============================================================================
+
+# Everything a release verifies before anything irreversible: the gate, then the crate as
+# crates.io would receive it, built from the packaged copy with the UI embedded
+pre-release: ui ci formula-check
+    BERGLENS_REQUIRE_UI=1 cargo package --locked --allow-dirty
+
+# The container image, the way the release builds it: a static musl binary (compiled in a musl
+# container, so this works on macOS too), then a distroless image around it
+image tag="berglens:dev": ui
+    mkdir -p dist
+    docker run --rm -v "$PWD":/src:ro -v "$PWD/dist":/out -w /src \
+        -e CARGO_TARGET_DIR=/tmp/target -e BERGLENS_REQUIRE_UI=1 rust:1.95-alpine sh -c '\
+            apk add --no-cache musl-dev cmake make perl protobuf-dev >/dev/null && \
+            cargo build --release --locked && \
+            cp /tmp/target/release/berglens \
+               /out/berglens-$(uname -m | sed "s/x86_64/amd64/;s/aarch64/arm64/")'
+    docker build -t {{tag}} .
+
+# Render the Homebrew formula with dummy checksums and check its Ruby
+formula-check:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    sums="$(mktemp)"
+    for t in aarch64-apple-darwin aarch64-unknown-linux-musl x86_64-unknown-linux-musl; do
+      printf '%064d  berglens-v0.0.0-%s.tar.gz\n' 0 "$t"
+    done > "$sums"
+    packaging/homebrew/formula.sh 0.0.0 "$sums" | ruby -c
+    # A missing checksum must fail the render, never ship a formula without it.
+    grep -v x86_64 "$sums" > "$sums.short"
+    if packaging/homebrew/formula.sh 0.0.0 "$sums.short" >/dev/null 2>&1; then
+      echo "formula.sh rendered without the x86_64 checksum" >&2; exit 1
+    fi
+    echo "a missing checksum fails the render"

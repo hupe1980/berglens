@@ -25,6 +25,7 @@ include = [
     "/ui/tsconfig.json",
     "/ui/vite.config.ts",
     "/README.md",
+    "/CHANGELOG.md",
     "/LICENSE-*",
     "/Cargo.toml",
 ]
@@ -77,6 +78,11 @@ tonic = "0.14"
 # Its dependency resolves to 0.5.10 (DataFusion 55) unless pinned: a second DataFusion in the build.
 datafusion-federation = "=0.5.5"
 
+# The release binaries are static musl builds; musl's allocator serialises threads, and the query
+# engine allocates on every batch. Other targets keep the system allocator.
+[target.'cfg(target_env = "musl")'.dependencies]
+mimalloc = { version = "0.1", default-features = false }
+
 [dev-dependencies]
 arrow-flight = { version = "58", features = ["flight-sql"] }
 tempfile = "3"
@@ -91,3 +97,5 @@ linker_messages = "allow"
 [profile.release]
 lto = "thin"
 codegen-units = 1
+# 143 MB → 109 MB; panics keep their messages.
+strip = "symbols"

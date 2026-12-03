@@ -54,7 +54,7 @@ tagline = "governed answers from your Iceberg lake"
 # name which weights belong together.
 [[extra.nav]]
 title = "Start here"
-pages = ["getting-started", "ui", "status"]
+pages = ["getting-started", "ui"]
 
 [[extra.nav]]
 title = "Ask"
