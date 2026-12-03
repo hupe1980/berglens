@@ -15,18 +15,19 @@
 //!   `__e{k}`: its empty-input value;
 //! - the final SELECT: the spine, each measure joined on the group with `IS NOT DISTINCT FROM`.
 //!
-//! Supported: one SELECT over model relations (and plain tables) with any joins, WHERE, GROUP BY
+//! Supported: SELECTs over model relations (and plain tables) with any joins, WHERE, GROUP BY
 //! expressions, HAVING, ORDER BY and LIMIT, `AGG()` of dataset-scoped metrics in the select list,
-//! HAVING and ORDER BY. Anything else with `AGG()` is refused, never answered with plain-SQL
-//! semantics.
+//! HAVING and ORDER BY; CTEs that project, rename and filter one relation (views); derived tables
+//! and subqueries, correlated ones by equality keys; set operations; ROLLUP, CUBE and GROUPING
+//! SETS. Anything else with `AGG()` is refused, never answered with plain-SQL semantics.
 
 use std::collections::BTreeMap;
 use std::ops::ControlFlow;
 
 use sqlparser::ast::{
-    Distinct, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, ObjectNamePart,
-    OrderByKind, Query, SelectItem, SetExpr, Statement, TableFactor, visit_expressions,
-    visit_expressions_mut,
+    BinaryOperator, Distinct, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr,
+    ObjectNamePart, OrderByKind, Query, SelectItem, SetExpr, Statement, TableFactor,
+    visit_expressions, visit_expressions_mut,
 };
 use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::Parser;
@@ -380,9 +381,25 @@ fn expand_query(models: &Models, mut query: Query, catalog: &str) -> Result<Stri
     match &mut *query.body {
         SetExpr::Select(select) => {
             prepare(select, models, catalog)?;
+            let sub_in_order = query.order_by.as_ref().is_some_and(|ob| {
+                visit_expressions(ob, |e| match e {
+                    Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } => {
+                        ControlFlow::Break(())
+                    }
+                    _ => ControlFlow::Continue(()),
+                })
+                .is_break()
+            });
+            if sub_in_order {
+                return Err(unsupported(
+                    "a subquery in ORDER BY: select it and order by its alias",
+                ));
+            }
+            let in_order = query.order_by.as_ref().is_some_and(has_agg);
             let sets = grouping_sets(select)?;
-            if !has_agg(&query) {
-                // Every measure was inside a subquery, now expanded.
+            if !has_agg(&**select) && !in_order {
+                // Every measure was inside a subquery, now expanded: this SELECT reads rows.
+                inline_from(select, models, catalog)?;
                 return Ok(query.to_string());
             }
             if let Some(sets) = sets {
@@ -427,6 +444,14 @@ fn prepare_query(q: &mut Query, models: &Models, catalog: &str) -> Result<()> {
 fn inline_query(q: &mut Query, models: &Models, catalog: &str) -> Result<()> {
     if let SetExpr::Select(select) = &mut *q.body {
         prepare(select, models, catalog)?;
+        inline_from(select, models, catalog)?;
+    }
+    Ok(())
+}
+
+/// Replace the model relations of a SELECT's FROM by their datasets' rows.
+fn inline_from(select: &mut sqlparser::ast::Select, models: &Models, catalog: &str) -> Result<()> {
+    {
         for twj in &mut select.from {
             for t in std::iter::once(&mut twj.relation)
                 .chain(twj.joins.iter_mut().map(|j| &mut j.relation))
@@ -457,8 +482,39 @@ fn prepare(select: &mut sqlparser::ast::Select, models: &Models, catalog: &str) 
             }
         }
     }
-    let mut failure = None;
-    let mut visit = |e: &mut Expr| {
+    if let Some(w) = &mut select.selection {
+        prepare_exprs(w, models, catalog)?;
+    }
+    if let Some(h) = &mut select.having {
+        prepare_exprs(h, models, catalog)?;
+    }
+    for item in &mut select.projection {
+        if let SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } = item {
+            prepare_exprs(e, models, catalog)?;
+        }
+    }
+    Ok(())
+}
+
+/// Expand, decorrelate or inline every subquery in a node's expressions.
+fn prepare_exprs(
+    node: &mut impl sqlparser::ast::VisitMut,
+    models: &Models,
+    catalog: &str,
+) -> Result<()> {
+    let flow = visit_expressions_mut(node, |e: &mut Expr| {
+        if let Expr::Subquery(q) = e
+            && has_agg(&**q)
+        {
+            match decorrelate(q, models, catalog) {
+                Ok(Some(flat)) => {
+                    *e = flat;
+                    return ControlFlow::Continue(());
+                }
+                Ok(None) => {}
+                Err(err) => return ControlFlow::Break(err),
+            }
+        }
         let q = match e {
             Expr::Subquery(q)
             | Expr::Exists { subquery: q, .. }
@@ -467,24 +523,13 @@ fn prepare(select: &mut sqlparser::ast::Select, models: &Models, catalog: &str) 
         };
         match prepare_query(q, models, catalog) {
             Ok(()) => ControlFlow::Continue(()),
-            Err(err) => {
-                failure = Some(err);
-                ControlFlow::Break(())
-            }
+            Err(err) => ControlFlow::Break(err),
         }
-    };
-    if let Some(w) = &mut select.selection {
-        let _ = visit_expressions_mut(w, &mut visit);
+    });
+    match flow {
+        ControlFlow::Break(err) => Err(err),
+        ControlFlow::Continue(()) => Ok(()),
     }
-    if let Some(h) = &mut select.having {
-        let _ = visit_expressions_mut(h, &mut visit);
-    }
-    for item in &mut select.projection {
-        if let SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } = item {
-            let _ = visit_expressions_mut(e, &mut visit);
-        }
-    }
-    failure.map_or(Ok(()), Err)
 }
 
 /// The grouping sets of `GROUP BY [plain, …] ROLLUP(…) | CUBE(…) | GROUPING SETS(…)`, each the full
@@ -526,6 +571,276 @@ fn grouping_sets(select: &sqlparser::ast::Select) -> Result<Option<Vec<Vec<Expr>
             .map(|v| plain.iter().cloned().chain(v).collect())
             .collect(),
     ))
+}
+
+/// The names a SELECT's FROM binds: each relation's alias, else its last name part.
+fn aliases(select: &sqlparser::ast::Select) -> Vec<String> {
+    let mut out = Vec::new();
+    for twj in &select.from {
+        for t in std::iter::once(&twj.relation).chain(twj.joins.iter().map(|j| &j.relation)) {
+            let name = match t {
+                TableFactor::Table { name, alias, .. } => match alias {
+                    Some(a) => Some(expr::norm_ident(&a.name)),
+                    None => name.0.last().map(|p| match p {
+                        ObjectNamePart::Identifier(id) => expr::norm_ident(id),
+                        other => other.to_string(),
+                    }),
+                },
+                TableFactor::Derived { alias, .. } => {
+                    alias.as_ref().map(|a| expr::norm_ident(&a.name))
+                }
+                _ => None,
+            };
+            out.extend(name);
+        }
+    }
+    out
+}
+
+/// Raised at run time when a correlation compares a string with a non-string (see [`decorrelate`]).
+pub const AMBIGUOUS: &str = "E_AMBIGUOUS_CORRELATION";
+
+/// The prefix of a held subquery's placeholder: a control character no SQL text carries.
+const MARKER: &str = "\u{1}sq";
+
+/// Whether an expression names an identifier with the placeholder's control character.
+fn mentions_marker(e: &Expr) -> bool {
+    let mut hit = false;
+    let _ = visit_expressions(e, |x| {
+        let ids: Vec<&sqlparser::ast::Ident> = match x {
+            Expr::Identifier(i) => vec![i],
+            Expr::CompoundIdentifier(p) => p.iter().collect(),
+            _ => vec![],
+        };
+        if ids.iter().any(|i| i.value.contains('\u{1}')) {
+            hit = true;
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    });
+    hit
+}
+
+/// Sets aside the outermost subqueries of an expression, each replaced by a placeholder.
+struct Hold(Vec<Expr>);
+
+impl sqlparser::ast::VisitorMut for Hold {
+    type Break = ();
+    fn pre_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<()> {
+        if matches!(
+            e,
+            Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. }
+        ) {
+            let n = self.0.len();
+            let held = std::mem::replace(
+                e,
+                Expr::Identifier(sqlparser::ast::Ident::new(format!("{MARKER}{n}"))),
+            );
+            self.0.push(held);
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// Every name a query binds in a FROM, at any depth: aliases, else tables' last name parts.
+fn bound_names(q: &impl sqlparser::ast::Visit) -> Vec<String> {
+    struct B(Vec<String>);
+    impl sqlparser::ast::Visitor for B {
+        type Break = ();
+        fn pre_visit_table_factor(&mut self, t: &TableFactor) -> ControlFlow<()> {
+            let name = match t {
+                TableFactor::Table { name, alias, .. } => match alias {
+                    Some(a) => Some(expr::norm_ident(&a.name)),
+                    None => name.0.last().map(|p| match p {
+                        ObjectNamePart::Identifier(id) => expr::norm_ident(id),
+                        other => other.to_string(),
+                    }),
+                },
+                TableFactor::Derived { alias, .. } => {
+                    alias.as_ref().map(|a| expr::norm_ident(&a.name))
+                }
+                _ => None,
+            };
+            self.0.extend(name);
+            ControlFlow::Continue(())
+        }
+    }
+    let mut b = B(Vec::new());
+    let _ = q.visit(&mut b);
+    b.0
+}
+
+/// The top-level conjuncts of a predicate.
+fn conjuncts(e: &Expr, out: &mut Vec<Expr>) {
+    match e {
+        Expr::BinaryOp {
+            left,
+            op: BinaryOperator::And,
+            right,
+        } => {
+            conjuncts(left, out);
+            conjuncts(right, out);
+        }
+        Expr::Nested(inner) => conjuncts(inner, out),
+        other => out.push(other.clone()),
+    }
+}
+
+/// A scalar subquery with `AGG()` that is correlated only by equalities `inner = outer` in its
+/// WHERE (Ossie a14): evaluated once per correlation key — the inner sides become its grouping —
+/// and looked up by the outer values. A key without inner rows gets the subquery's value over no
+/// rows (0 for a count, NULL for a sum), as the correlated subquery would. `None` when it is not
+/// correlated; refused when it is correlated in any other way.
+fn decorrelate(q: &Query, models: &Models, catalog: &str) -> Result<Option<Expr>> {
+    let SetExpr::Select(s) = &*q.body else {
+        return Ok(None);
+    };
+    // Names the subquery binds, nested queries included: a qualifier outside them is the
+    // enclosing query's.
+    let known = bound_names(q);
+    let names = |e: &Expr, outer: bool| {
+        let mut hit = false;
+        let _ = visit_expressions(e, |x| {
+            let is_outer = match x {
+                Expr::CompoundIdentifier(p) if p.len() == 2 => {
+                    !known.contains(&expr::norm_ident(&p[0]))
+                }
+                Expr::CompoundIdentifier(_) | Expr::Identifier(_) => false,
+                _ => return ControlFlow::Continue(()),
+            };
+            if is_outer == outer {
+                hit = true;
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        });
+        hit
+    };
+    let mut all = Vec::new();
+    if let Some(w) = &s.selection {
+        conjuncts(w, &mut all);
+    }
+    let (corr, rest): (Vec<Expr>, Vec<Expr>) = all.into_iter().partition(|c| names(c, true));
+    let shape = || {
+        unsupported(
+            "a correlated subquery other than one AGG() value correlated by equalities (inner = outer) in its WHERE",
+        )
+    };
+    // The enclosing query may be named in the WHERE's equalities only, never in the FROM or the
+    // select list.
+    let elsewhere = {
+        let mut e = s.clone();
+        e.selection = None;
+        let mut hit = false;
+        let _ = visit_expressions(&e, |x| {
+            if let Expr::CompoundIdentifier(p) = x
+                && p.len() == 2
+                && !known.contains(&expr::norm_ident(&p[0]))
+            {
+                hit = true;
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        });
+        hit
+    };
+    if elsewhere {
+        return Err(shape());
+    }
+    if corr.is_empty() {
+        return Ok(None);
+    }
+    let no_grouping = matches!(&s.group_by, GroupByExpr::Expressions(g, _) if g.is_empty());
+    let value = match s.projection.as_slice() {
+        [SelectItem::UnnamedExpr(v) | SelectItem::ExprWithAlias { expr: v, .. }] => v,
+        _ => return Err(shape()),
+    };
+    if q.with.is_some()
+        || q.order_by.is_some()
+        || q.limit_clause.is_some()
+        || q.fetch.is_some()
+        || !no_grouping
+        || s.having.is_some()
+        || s.distinct.is_some()
+    {
+        return Err(shape());
+    }
+    let mut pairs: Vec<(Expr, Expr)> = Vec::new();
+    for c in corr {
+        let Expr::BinaryOp {
+            left,
+            op: BinaryOperator::Eq,
+            right,
+        } = c
+        else {
+            return Err(shape());
+        };
+        // One side reads only the subquery's relations, the other only the enclosing query's.
+        let pure = |e: &Expr, outer: bool| names(e, outer) && !names(e, !outer);
+        let pair = if pure(&left, false) && pure(&right, true) {
+            (*left, *right)
+        } else if pure(&right, false) && pure(&left, true) {
+            (*right, *left)
+        } else {
+            return Err(shape());
+        };
+        pairs.push(pair);
+    }
+    let from: Vec<String> = s.from.iter().map(|t| t.to_string()).collect();
+    let from = from.join(", ");
+    let keys: Vec<String> = pairs.iter().map(|(i, _)| i.to_string()).collect();
+    let rest: Vec<String> = rest.iter().map(|c| format!("({c})")).collect();
+    let grouped = format!(
+        "SELECT {value} AS \"__v\", {} FROM {from}{} GROUP BY {}",
+        keys.iter()
+            .enumerate()
+            .map(|(k, i)| format!("{i} AS \"__ck{k}\""))
+            .collect::<Vec<_>>()
+            .join(", "),
+        if rest.is_empty() {
+            String::new()
+        } else {
+            format!(" WHERE {}", rest.join(" AND "))
+        },
+        keys.join(", ")
+    );
+    let empty = format!("SELECT {value} AS \"__v\" FROM {from} WHERE FALSE");
+    let grouped = expand_query(models, parse_query(&grouped)?, catalog)?;
+    let empty = expand_query(models, parse_query(&empty)?, catalog)?;
+    let on: Vec<String> = pairs
+        .iter()
+        .enumerate()
+        .map(|(k, (_, o))| format!("\"__c\".\"__ck{k}\" = {o}"))
+        .collect();
+    // `=` between a string and a non-string parses the string, so distinct keys ('010', '10')
+    // can equal one outer value (10) — and the engine then repeats outer rows. Each key pair's
+    // kinds (string or not) must agree; otherwise the statement fails with
+    // E_AMBIGUOUS_CORRELATION. Other coercions (widths, dates to timestamps) keep keys distinct.
+    // The subqueries sit side by side: the engine decorrelates each, not one nested in another.
+    let on = on.join(" AND ");
+    let kind = |e: &str| format!("CASE WHEN arrow_typeof({e}) LIKE '%Utf8%' THEN 's' ELSE 'n' END");
+    let inner_kinds: Vec<String> = (0..pairs.len())
+        .map(|k| kind(&format!("\"__c\".\"__ck{k}\"")))
+        .collect();
+    let outer_kinds: Vec<String> = pairs.iter().map(|(_, o)| kind(&o.to_string())).collect();
+    let outer_values: Vec<String> = pairs
+        .iter()
+        .map(|(_, o)| format!("COALESCE(CAST({o} AS VARCHAR), 'NULL')"))
+        .collect();
+    let sql = format!(
+        "CASE WHEN (SELECT MAX(CONCAT({ik})) FROM ({grouped}) AS \"__c\") <> CONCAT({ok}) \
+         THEN CAST(CONCAT('{AMBIGUOUS}: a correlated subquery compares a string with a non-string \
+         (outer value ', {ov}, '); correlate columns of one kind') AS INT) \
+         WHEN COALESCE((SELECT COUNT(*) FROM ({grouped}) AS \"__c\" WHERE {on}), 0) = 0 \
+         THEN (SELECT \"__v\" FROM ({empty}) AS \"__ce\") \
+         ELSE (SELECT MAX(\"__c\".\"__v\") FROM ({grouped}) AS \"__c\" WHERE {on}) END",
+        ik = inner_kinds.join(", "),
+        ok = outer_kinds.join(", "),
+        ov = outer_values.join(", ', ', ")
+    );
+    expr::parse(&sql)
+        .map(Some)
+        .map_err(|m| Error::Sql(format!("the decorrelated subquery: {m}")))
 }
 
 /// Grouping sets as one ordinary GROUP BY per set — columns not grouped in a set are NULL there —
@@ -724,20 +1039,7 @@ fn expand_select(models: &Models, mut query: Query, catalog: &str) -> Result<Str
     }
     // A correlated subquery (its WHERE names a relation of the enclosing query) cannot be expanded
     // on its own: refuse it plainly rather than fail inside the engine.
-    let known: Vec<String> = tables
-        .iter()
-        .filter_map(|t| match t {
-            TableFactor::Table { name, alias, .. } => Some(match alias {
-                Some(a) => expr::norm_ident(&a.name),
-                None => name.0.last().map(|p| match p {
-                    ObjectNamePart::Identifier(id) => expr::norm_ident(id),
-                    other => other.to_string(),
-                })?,
-            }),
-            TableFactor::Derived { alias, .. } => alias.as_ref().map(|a| expr::norm_ident(&a.name)),
-            _ => None,
-        })
-        .collect();
+    let known = aliases(select);
     if let Some(w) = &select.selection {
         // This query's own WHERE only: its subqueries were checked when they were expanded.
         let mut w = w.clone();
@@ -1095,12 +1397,7 @@ fn expand_select(models: &Models, mut query: Query, catalog: &str) -> Result<Str
 
     // Rewrite an expression of the final SELECT onto the spine and the measure values.
     let group_text: Vec<String> = groups.iter().map(canonical).collect();
-    let rewrite = |e: &mut Expr| -> Result<()> {
-        // A whole grouping expression.
-        if let Some(i) = group_text.iter().position(|g| *g == canonical(e)) {
-            *e = expr::column(&format!("__{id}s"), &format!("__g{i}"));
-            return Ok(());
-        }
+    let rewrite_here = |e: &mut Expr| -> Result<()> {
         // AGG calls first (the visitor reaches an AGG's argument before the call itself).
         let mut failure = None;
         let _ = visit_expressions_mut(e, |x| {
@@ -1142,7 +1439,9 @@ fn expand_select(models: &Models, mut query: Query, catalog: &str) -> Result<Str
         // Then every remaining column: a grouping column, or an error.
         let _ = visit_expressions_mut(e, |x| {
             if let Some(p) = ident_parts(x) {
-                if p.first().is_some_and(|s| s.starts_with("__")) {
+                if p.first()
+                    .is_some_and(|s| s.starts_with("__") || s.starts_with(MARKER))
+                {
                     return ControlFlow::Continue(());
                 }
                 if let Some(i) = group_text.iter().position(|g| *g == p.join(".")) {
@@ -1190,6 +1489,80 @@ fn expand_select(models: &Models, mut query: Query, catalog: &str) -> Result<Str
             ControlFlow::Continue(())
         });
         failure.map_or(Ok(()), Err)
+    };
+    let rewrite = |e: &mut Expr| -> Result<()> {
+        // A whole grouping expression.
+        if let Some(i) = group_text.iter().position(|g| *g == canonical(e)) {
+            *e = expr::column(&format!("__{id}s"), &format!("__g{i}"));
+            return Ok(());
+        }
+        // Subqueries were expanded on their own: set them aside (outermost only), so the passes
+        // below see only this query's expressions. In them, a reference to a relation of this
+        // query — one the subquery does not bind itself — is a grouping column, like any other
+        // column here.
+        if mentions_marker(e) {
+            return Err(unsupported("an identifier containing a control character"));
+        }
+        let mut hold = Hold(Vec::new());
+        let _ = sqlparser::ast::VisitMut::visit(e, &mut hold);
+        let mut held = hold.0;
+        let map_outer = |q: &mut Query| -> Result<()> {
+            let bound = bound_names(q);
+            let mut failure = None;
+            let _ = visit_expressions_mut(q, |x| {
+                if let Expr::CompoundIdentifier(p) = x
+                    && p.len() == 2
+                    && known.contains(&expr::norm_ident(&p[0]))
+                    && !bound.contains(&expr::norm_ident(&p[0]))
+                {
+                    let name = ident_parts(x).unwrap_or_default().join(".");
+                    match group_text.iter().position(|g| *g == name) {
+                        Some(i) => *x = expr::column(&format!("__{id}s"), &format!("__g{i}")),
+                        None => {
+                            failure = Some(refuse(
+                                "E_NOT_GROUPED",
+                                format!("{name} is referenced from a subquery but not grouped"),
+                            ));
+                            return ControlFlow::Break(());
+                        }
+                    }
+                }
+                ControlFlow::Continue(())
+            });
+            failure.map_or(Ok(()), Err)
+        };
+        for h in &mut held {
+            match h {
+                Expr::Subquery(q) | Expr::Exists { subquery: q, .. } => map_outer(q)?,
+                Expr::InSubquery {
+                    expr: lhs,
+                    subquery,
+                    ..
+                } => {
+                    // The left side belongs to this query.
+                    if expr::has_subquery(lhs) {
+                        return Err(unsupported("a subquery on the left of IN"));
+                    }
+                    rewrite_here(lhs)?;
+                    map_outer(subquery)?;
+                }
+                _ => unreachable!("only subqueries are held"),
+            }
+        }
+        let restore = |e: &mut Expr| {
+            let _ = visit_expressions_mut(e, |x| {
+                if let Expr::Identifier(i) = x
+                    && let Some(n) = i.value.strip_prefix(MARKER)
+                    && let Some(h) = n.parse::<usize>().ok().and_then(|n| held.get(n))
+                {
+                    *x = h.clone();
+                }
+                ControlFlow::<()>::Continue(())
+            });
+        };
+        let result = rewrite_here(e);
+        restore(e);
+        result
     };
 
     let mut items: Vec<String> = Vec::new();

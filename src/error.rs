@@ -154,7 +154,24 @@ impl From<datafusion::error::DataFusionError> for Error {
             D::SQL(..) | D::Plan(_) | D::SchemaError(..) => {
                 Error::Sql(strip_df_prefix(&e.to_string()))
             }
-            other => Error::Engine(strip_df_prefix(&other.to_string())),
+            other => {
+                let m = strip_df_prefix(&other.to_string());
+                // The guard of a decorrelated subquery (semantic::relational) fails a cast on
+                // purpose; its text is the refusal.
+                let code = crate::semantic::relational::AMBIGUOUS;
+                match m.find(code) {
+                    Some(i) => Error::Metric {
+                        code,
+                        message: m[i + code.len()..]
+                            .trim_start_matches(": ")
+                            .split('\'')
+                            .next()
+                            .unwrap_or_default()
+                            .to_string(),
+                    },
+                    None => Error::Engine(m),
+                }
+            }
         }
     }
 }

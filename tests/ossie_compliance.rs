@@ -2,8 +2,8 @@
 //! the SCOTT schema in the test lake. Each case's query is expanded and executed through the
 //! governed session and compared with the expected table.
 //!
-//! The bar: every case is either answered exactly as expected or refused with an error code —
-//! never a wrong number. The pass count is pinned so coverage can only grow.
+//! The bar: every case answered exactly as expected — never a wrong number, and since all 43 are
+//! answered, no refusal either.
 
 mod support;
 
@@ -127,7 +127,7 @@ async fn relational_compliance_cases() {
         eprintln!("  refused {r}");
     }
     assert!(wrong.is_empty(), "wrong answers:\n{}", wrong.join("\n\n"));
-    // Pinned: coverage may only grow. Refused today: measures through CTEs or subqueries,
-    // AGG in a WHERE subquery, ROLLUP, derived tables.
-    assert!(passed.len() >= 42, "{} passed", passed.len());
+    // Pinned: every case answered exactly.
+    assert!(refused.is_empty(), "refused:\n{}", refused.join("\n"));
+    assert_eq!(passed.len(), 43);
 }
