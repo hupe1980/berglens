@@ -7,8 +7,8 @@ use std::process::ExitCode;
 
 use berglens::config::{Config, IdentityMode, Overrides};
 use berglens::error::Error;
-use berglens::output::{self, Format};
-use berglens::session::Lens;
+use berglens::output::{self, Format, ListFormat};
+use berglens::session::{Lens, Statement};
 use berglens::trace::Correlation;
 use clap::{Parser, Subcommand};
 
@@ -37,7 +37,7 @@ struct Cli {
 enum Command {
     /// Run the HTTP service.
     Serve {
-        /// Listen address.
+        /// Listen address (default 127.0.0.1:7070). Env: BERGLENS_LISTEN.
         #[arg(long)]
         listen: Option<SocketAddr>,
     },
@@ -45,6 +45,9 @@ enum Command {
     Query {
         /// The statement.
         sql: String,
+        /// Parameter values as JSON: '["O-1"]' for $1, '{"id": "O-1"}' for $id.
+        #[arg(long, value_name = "JSON", value_parser = parse_json)]
+        params: Option<serde_json::Value>,
         /// Output format.
         #[arg(long, value_enum, default_value_t = Format::Table)]
         format: Format,
@@ -54,9 +57,9 @@ enum Command {
         /// Only this model.
         #[arg(long)]
         model: Option<String>,
-        /// Output format (table or json).
-        #[arg(long, value_enum, default_value_t = Format::Table)]
-        format: Format,
+        /// Output format.
+        #[arg(long, value_enum, default_value_t = ListFormat::Table)]
+        format: ListFormat,
     },
     /// Answer a metric question: `berglens metric orders.total_revenue --by customers.region`.
     Metric {
@@ -91,11 +94,11 @@ enum Command {
         #[arg(long = "ref", value_name = "REF")]
         reference: Option<String>,
         /// Find the newest snapshot of main that passes (needs --table); exit 1 when none does.
-        #[arg(long, requires = "table", conflicts_with = "reference")]
+        #[arg(long, requires = "table", conflicts_with_all = ["reference", "contract"])]
         last_publishable: bool,
-        /// Output format (table or json).
-        #[arg(long, value_enum, default_value_t = Format::Table)]
-        format: Format,
+        /// Output format.
+        #[arg(long, value_enum, default_value_t = ListFormat::Table)]
+        format: ListFormat,
     },
     /// Where rows matching a predicate are still readable: main and every retained snapshot. Exit 0
     /// when they are gone everywhere, 1 when not.
@@ -106,24 +109,28 @@ enum Command {
         /// The subject, as a condition on the table's columns (`customer_id = 'C1'`).
         #[arg(long = "where", value_name = "PREDICATE")]
         predicate: String,
-        /// Output format (table or json).
-        #[arg(long, value_enum, default_value_t = Format::Table)]
-        format: Format,
+        /// Output format.
+        #[arg(long, value_enum, default_value_t = ListFormat::Table)]
+        format: ListFormat,
     },
     /// List the data products (ODPS): owners, purpose and the tables behind their output ports.
     Products {
-        /// Output format (table or json).
-        #[arg(long, value_enum, default_value_t = Format::Table)]
-        format: Format,
+        /// Output format.
+        #[arg(long, value_enum, default_value_t = ListFormat::Table)]
+        format: ListFormat,
     },
     /// List the tables you can see; 🔒 marks restricted ones.
     Tables {
         /// Only this namespace (levels separated by dots).
         namespace: Option<String>,
-        /// Output format (table or json).
-        #[arg(long, value_enum, default_value_t = Format::Table)]
-        format: Format,
+        /// Output format.
+        #[arg(long, value_enum, default_value_t = ListFormat::Table)]
+        format: ListFormat,
     },
+}
+
+fn parse_json(s: &str) -> Result<serde_json::Value, serde_json::Error> {
+    serde_json::from_str(s)
 }
 
 fn parse_mode(s: &str) -> Result<IdentityMode, String> {
@@ -176,19 +183,20 @@ async fn run(cli: Cli) -> Result<(), Error> {
     let cfg = Config::load(cli.config.as_deref(), &flags)?;
     match cli.command {
         Command::Serve { .. } => berglens::server::serve(cfg).await,
-        Command::Query { sql, format } => {
+        Command::Query {
+            sql,
+            params,
+            format,
+        } => {
             let lens = Lens::new(&cfg)?;
             let corr = Correlation::new(None, None);
             let cred = lens.identity().for_cli(&corr).await?;
             let models = berglens::semantic::Models::load(&cfg.metrics.models)?;
-            let expanded = berglens::semantic::relational::expand(
-                &models,
-                &sql,
-                berglens::session::CATALOG_NAME,
-            )?;
-            let out = lens
-                .query(cred, corr, expanded.as_ref().map_or(&sql, |x| &x.sql))
-                .await?;
+            let mut statement = Statement::from(sql);
+            if let Some(params) = &params {
+                statement = statement.bind_json(params)?;
+            }
+            let out = lens.sql(&models, statement, cred, corr).await?.output;
             let color = std::io::stdout().is_terminal();
             output::write_query(
                 &mut std::io::stdout().lock(),
@@ -253,7 +261,6 @@ async fn run(cli: Cli) -> Result<(), Error> {
             )
         }
         Command::Check {
-            contract: _,
             table: Some(table),
             last_publishable: true,
             format,
@@ -266,7 +273,7 @@ async fn run(cli: Cli) -> Result<(), Error> {
             let v = lens
                 .last_publishable(&contracts, &table, 20, cred, corr)
                 .await?;
-            if format == Format::Json {
+            if format == ListFormat::Json {
                 println!("{}", serde_json::to_string(&v).unwrap());
             } else {
                 match v.snapshot_id {

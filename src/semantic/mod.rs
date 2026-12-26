@@ -11,14 +11,16 @@ pub mod model;
 pub mod relational;
 pub mod search;
 
+use std::collections::HashMap;
+
 use serde::Serialize;
 
-pub use lower::{Lowered, MetricQuery, OssieError};
+pub use lower::{Lowered, MetricQuery, OssieError, RowKey};
 pub use model::{Model, Models, VerifiedQuery};
 
 use crate::error::{Error, Result};
 use crate::identity::CatalogCredential;
-use crate::session::{CATALOG_NAME, Lens, QueryOutput};
+use crate::session::{CATALOG_NAME, Lens, QueryOutput, Statement};
 use crate::trace::Correlation;
 
 /// A metric answer: rows, provenance, and the lowering that produced them.
@@ -32,6 +34,15 @@ pub struct MetricAnswer {
     pub model: String,
     /// Set when the query is one an owner verified.
     pub verified: Option<Verified>,
+}
+
+/// The answer to a SQL statement.
+#[derive(Debug)]
+pub struct SqlAnswer {
+    /// Rows and provenance.
+    pub output: QueryOutput,
+    /// The statement that ran: as written, or with its measures expanded.
+    pub sql: String,
 }
 
 /// The mark on an answer whose query an owner verified.
@@ -152,7 +163,8 @@ pub struct MetricInfo {
     pub dimensions: Vec<String>,
 }
 
-/// Every metric of the loaded models, with the dimensions each can be grouped by.
+/// Every metric of the loaded models that a wide-table query can answer, with the dimensions each
+/// can be grouped by.
 pub fn list(models: &Models, only: Option<&str>) -> Vec<MetricInfo> {
     let mut out = Vec::new();
     for m in models
@@ -160,61 +172,36 @@ pub fn list(models: &Models, only: Option<&str>) -> Vec<MetricInfo> {
         .iter()
         .filter(|m| only.is_none_or(|o| model::norm(o) == model::norm(&m.name)))
     {
-        let dims_for = |metric: &str| -> Vec<String> {
-            let mut v = Vec::new();
-            for d in &m.datasets {
-                for f in &d.fields {
-                    let reference = format!("{}.{}", d.name, f.name);
-                    let q = MetricQuery {
-                        dimensions: vec![lower::Entry {
-                            reference: reference.clone(),
-                            alias: None,
-                        }],
-                        metrics: vec![lower::Entry {
-                            reference: metric.to_string(),
-                            alias: None,
-                        }],
-                        filter: None,
-                    };
-                    if lower::lower(m, &q, CATALOG_NAME).is_ok() {
-                        v.push(reference);
-                    }
-                }
-            }
-            v
-        };
-        for d in &m.datasets {
-            for x in &d.metrics {
-                let name = format!("{}.{}", d.name, x.name);
-                out.push(MetricInfo {
-                    dimensions: dims_for(&name),
-                    name,
-                    model: m.name.clone(),
-                    description: x.description.clone(),
-                    datatype: x.datatype.clone(),
-                    synonyms: x.ai_context.synonyms().to_vec(),
-                });
-            }
-        }
-        for x in &m.metrics {
-            if lower::lower(
-                m,
-                &MetricQuery {
-                    metrics: vec![lower::Entry {
-                        reference: x.name.clone(),
-                        alias: None,
-                    }],
-                    ..Default::default()
-                },
-                CATALOG_NAME,
-            )
-            .is_err()
-            {
-                continue; // not answerable under Layer 3 (deferred constructs)
-            }
+        // By home datasets: metrics that share them share their dimensions.
+        let mut groupable: HashMap<Vec<String>, Vec<&model::Dataset>> = HashMap::new();
+        let scoped = m.datasets.iter().flat_map(|d| {
+            d.metrics
+                .iter()
+                .map(move |x| (format!("{}.{}", d.name, x.name), x))
+        });
+        for (name, x) in scoped.chain(m.metrics.iter().map(|x| (x.name.clone(), x))) {
+            let alone = MetricQuery {
+                metrics: vec![lower::Entry {
+                    reference: name.clone(),
+                    alias: None,
+                }],
+                ..Default::default()
+            };
+            let Ok(lowered) = lower::lower(m, &alone, CATALOG_NAME) else {
+                continue; // deferred constructs (a windowed metric)
+            };
+            let dimensions = groupable
+                .entry(lowered.branches)
+                .or_insert_with_key(|homes| lower::groupable(m, homes))
+                .iter()
+                .flat_map(|d| d.fields.iter().map(move |f| (d, f)))
+                // Asked for together, two columns of one name need an alias.
+                .filter(|(_, f)| model::norm(&f.name) != model::norm(&x.name))
+                .map(|(d, f)| format!("{}.{}", d.name, f.name))
+                .collect();
             out.push(MetricInfo {
-                dimensions: dims_for(&x.name),
-                name: x.name.clone(),
+                dimensions,
+                name,
                 model: m.name.clone(),
                 description: x.description.clone(),
                 datatype: x.datatype.clone(),
@@ -244,7 +231,11 @@ impl Lens {
     ) -> Result<MetricAnswer> {
         let verified = verified(models, model, q);
         let (model, lowered) = explain(models, model, q)?;
-        let output = self.query(credential, corr, &lowered.sql).await?;
+        let output = self
+            .query(credential.clone(), corr.clone(), &lowered.sql)
+            .await?;
+        self.require_row_identity(&lowered.row_keys, &output, credential, corr)
+            .await?;
         Ok(MetricAnswer {
             output,
             lowered,
@@ -252,6 +243,89 @@ impl Lens {
             verified,
         })
     }
+
+    /// Run a statement under the caller's identity, with `AGG()` over the relations of `models`.
+    /// This is what `berglens query`, `/v1/query` and the MCP tool run.
+    pub async fn sql(
+        &self,
+        models: &Models,
+        statement: impl Into<Statement>,
+        credential: CatalogCredential,
+        corr: Correlation,
+    ) -> Result<SqlAnswer> {
+        let mut statement = statement.into();
+        let mut row_keys = Vec::new();
+        if let Some(x) = relational::expand(models, &statement.sql, CATALOG_NAME)? {
+            statement.sql = x.sql;
+            row_keys = x.row_keys;
+        }
+        let sql = statement.sql.clone();
+        let output = self
+            .query(credential.clone(), corr.clone(), statement)
+            .await?;
+        self.require_row_identity(&row_keys, &output, credential, corr)
+            .await?;
+        Ok(SqlAnswer { output, sql })
+    }
+
+    /// Refuse an answer that counted rows by a key the caller sees masked, unless the mask keeps
+    /// different values different. The masks are those the executed plan applied.
+    async fn require_row_identity(
+        &self,
+        keys: &[RowKey],
+        output: &QueryOutput,
+        credential: CatalogCredential,
+        corr: Correlation,
+    ) -> Result<()> {
+        for k in keys {
+            // A source may name a branch or tag (`orders@audit`): the table's masks apply.
+            let table = k.table.split('@').next().unwrap_or(&k.table);
+            let name = format!("{}.{table}", k.namespace.join("."));
+            let masks = output
+                .provenance
+                .tables
+                .iter()
+                .filter(|t| t.table == name)
+                .flat_map(|t| &t.restrictions.masks);
+            for (column, action) in masks {
+                let covers = |c: &String| {
+                    column == c
+                        || column
+                            .strip_prefix(c.as_str())
+                            .is_some_and(|rest| rest.starts_with('.'))
+                };
+                if !k.columns.iter().any(covers) {
+                    continue;
+                }
+                if action.starts_with("sha-256-")
+                    && self
+                        .load_table(credential.clone(), corr.clone(), &k.namespace, table)
+                        .await?
+                        .metadata
+                        .current_schema()
+                        .field_by_name(column)
+                        .is_some_and(|f| hash_is_distinct(&f.field_type))
+                {
+                    continue;
+                }
+                return Err(Error::Metric {
+                    code: "E_NO_ROW_IDENTITY",
+                    message: format!(
+                        "{} counts each row once by its primary key, but {name}.{column} is masked for you ({action}): different rows can look the same",
+                        k.dataset
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Whether the SHA-256 masks keep different values of a type different: text and binary hold the
+/// whole hash and a long eight bytes of it, but an int only four, too few for a large table.
+fn hash_is_distinct(t: &iceberg::spec::Type) -> bool {
+    use iceberg::spec::{PrimitiveType as P, Type};
+    matches!(t, Type::Primitive(P::String | P::Binary | P::Long))
 }
 
 impl From<OssieError> for Error {

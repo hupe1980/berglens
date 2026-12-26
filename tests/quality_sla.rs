@@ -16,7 +16,7 @@ use berglens::server::AppState;
 use berglens::session::Lens;
 use berglens::trace::Correlation;
 use serde_json::json;
-use support::{Lake, Policy};
+use support::{Col, Lake, Policy};
 
 const CONTRACT: &str = r#"
 apiVersion: v3.2.0
@@ -303,4 +303,123 @@ async fn masked_columns_have_no_age() {
         assert_eq!(r[id].status, Status::Error, "{id}: {:?}", r[id]);
         assert!(r[id].message.as_ref().unwrap().contains("masked"), "{id}");
     }
+}
+
+/// Nor are its values: the mask would be judged, not the data.
+#[tokio::test]
+async fn rules_do_not_judge_masked_values() {
+    let lake = Lake::new().await;
+    lake.policy(
+        "analyst",
+        Policy {
+            restrictions: Some(json!({"required-column-projections": [{"field-id": 3, "action": "replace-with-null"}]})),
+            only_table: Some("events".into()),
+            ..Default::default()
+        },
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let contract = r#"
+apiVersion: v3.1.0
+kind: DataContract
+id: masks
+servers:
+  - {server: lake, type: iceberg, namespace: sales}
+schema:
+  - name: events
+    properties:
+      - name: id
+        quality:
+          - {id: open, metric: nullValues, mustBe: 0}
+      - name: when
+        physicalName: day
+        quality:
+          - {id: nulls, metric: nullValues, mustBe: 0}
+          - {id: sql, type: sql, query: "select count(*) from {object} where {property} is null", mustBe: 0}
+    quality:
+      - {id: rows, metric: rowCount, mustBeGreaterThan: 0}
+      - {id: pair, metric: duplicateValues, arguments: {properties: [id, when]}, mustBe: 0}
+"#;
+    let c = config(&lake, &dir, contract);
+    let all = check(&c, None, None).await;
+    assert!(
+        all[0].results.iter().all(|x| x.status == Status::Passed),
+        "{:?}",
+        all[0]
+    );
+    let r = check(&c, Some("analyst"), None).await;
+    let r = by_rule(&r[0]);
+    for id in ["open", "rows"] {
+        assert_eq!(r[id].status, Status::Passed, "{id}: {:?}", r[id]);
+    }
+    for id in ["nulls", "sql", "pair"] {
+        assert_eq!(r[id].status, Status::Error, "{id}: {:?}", r[id]);
+        assert!(
+            r[id].message.as_ref().unwrap().contains("day is masked"),
+            "{id}"
+        );
+    }
+}
+
+/// A date typed wrong must not make a dead table look fresh for years.
+#[tokio::test]
+async fn data_from_the_future_is_not_fresh() {
+    let lake = Lake::new().await;
+    let today = (support::chrono_now() / 86_400) as i32;
+    lake.add_rows(
+        "sales",
+        "typo",
+        vec![("day", Col::Date(vec![today, today + 30]))],
+    )
+    .await;
+    lake.add_rows("sales", "fine", vec![("day", Col::Date(vec![today]))])
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let c = config(
+        &lake,
+        &dir,
+        r#"
+apiVersion: v3.2.0
+kind: DataContract
+id: future
+servers:
+  - {server: lake, type: iceberg, namespace: sales}
+schema:
+  - {name: typo}
+  - {name: fine}
+slaProperties:
+  - {id: typo.fresh, property: latency, value: 2, unit: d, element: typo.day}
+  - {id: fine.fresh, property: latency, value: 2, unit: d, element: fine.day}
+"#,
+    );
+    let r = check(&c, None, None).await;
+    let typo = by_rule(&r[0])["typo.fresh"];
+    assert_eq!(typo.status, Status::Error, "{typo:?}");
+    assert!(typo.message.as_ref().unwrap().contains("in the future"));
+    assert_eq!(by_rule(&r[1])["fine.fresh"].status, Status::Passed);
+}
+
+/// A compaction rewrites files, not rows: the change is the one of the write before it.
+#[tokio::test]
+async fn volume_change_looks_past_maintenance() {
+    let lake = Lake::new().await;
+    let replace = |lake: &Lake, reference: &'static str| {
+        lake.edit_metadata("sales", "events", |md| {
+            let id = md["refs"][reference]["snapshot-id"].clone();
+            for s in md["snapshots"].as_array_mut().unwrap() {
+                if s["snapshot-id"] == id {
+                    s["summary"]["operation"] = json!("replace");
+                }
+            }
+        });
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let c = config(&lake, &dir, CONTRACT);
+    // `audit` compacts what `main` wrote: 3 → 6 rows.
+    replace(&lake, "audit");
+    let r = check(&c, None, Some("audit")).await;
+    assert_eq!(by_rule(&r[0])["volume"].actual, Some(100.0), "{:?}", r[0]);
+    // Only maintenance since the first snapshot: nothing to compare with.
+    replace(&lake, "main");
+    let r = check(&c, None, None).await;
+    assert_eq!(by_rule(&r[0])["volume"].status, Status::Skipped);
 }

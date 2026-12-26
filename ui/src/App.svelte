@@ -47,13 +47,19 @@
     signedIn = true;
     needsToken = false;
     sheet = false;
-    route = parseHash(location.hash);
+    reload();
   }
 
   function signOut() {
     forget();
     signedIn = false;
     sheet = false;
+    reload();
+  }
+
+  /** Mount the place anew: whoever is signed in now sees only what the server answers them. */
+  function reload() {
+    route = parseHash(location.hash);
   }
 
   function asked(q: string) {

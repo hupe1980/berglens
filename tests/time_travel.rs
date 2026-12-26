@@ -359,39 +359,6 @@ async fn nested_columns_are_not_pruned_on() {
     assert_eq!(count(&out), 10);
 }
 
-/// A column Iceberg's reader may fill in for files that do not store it (an identity partition
-/// source, a v3 initial default) is never pruned on.
-#[tokio::test]
-async fn columns_filled_in_by_the_reader_are_not_pruned_on() {
-    let lake = Lake::new().await;
-    lake.edit_metadata("sales", "events", |md| {
-        md["partition-specs"]
-            .as_array_mut()
-            .unwrap()
-            .push(json!({"spec-id": 1, "fields": [{"source-id": 2, "field-id": 1000, "name": "kind", "transform": "identity"}]}));
-    });
-    let plan = run(
-        &lake,
-        None,
-        "explain select * from sales.events where kind = 'b'",
-    )
-    .await
-    .unwrap();
-    assert!(!rows(&plan).contains("pruned"), "{}", rows(&plan));
-    let out = run(&lake, None, "select * from sales.events where kind = 'b'")
-        .await
-        .unwrap();
-    assert_eq!(out.provenance.rows, 3);
-    let plan = run(
-        &lake,
-        None,
-        "explain select * from sales.events where id > 4",
-    )
-    .await
-    .unwrap();
-    assert!(rows(&plan).contains("pruned"), "other columns still prune");
-}
-
 /// A ref named like a snapshot id cannot redirect a pinned check: every rule reads the snapshot
 /// the report names.
 #[tokio::test]

@@ -92,13 +92,15 @@
     onasked(q);
     try {
       await loaded;
-      // A verified question runs exactly the query its owner checked.
+      // A verified question runs exactly the query its owner checked, also when it begins like SQL
+      // ("Show revenue by region").
       const v = findVerified(q, verified);
-      answer = isSql(q)
+      const sql = !v && isSql(q);
+      answer = sql
         ? await post<Answer>("/v1/query", { sql: q })
         : await post<Answer>("/v1/metrics/query", v ? { model: v.model, ...v.query } : parse(q, metrics));
       // The server returns the statement that ran (a query with AGG() expands); else show the input.
-      if (isSql(q)) answer.sql = answer.sql ?? q;
+      if (sql) answer.sql = answer.sql ?? q;
     } catch (err) {
       answer = null;
       failure =

@@ -66,7 +66,7 @@ export const findVerified = (text: string, verified: VerifiedQuery[]): VerifiedQ
 /** Verified questions containing every typed word, onboarding questions first. */
 export function suggestVerified(text: string, verified: VerifiedQuery[]): Suggestion[] {
   const words = text.toLowerCase().split(/\s+/).filter((w) => w.length > 1);
-  if (!words.length || isSql(text)) return [];
+  if (!words.length) return [];
   return verified
     .filter((v) => words.every((w) => v.question.toLowerCase().includes(w)))
     .sort((a, b) => Number(!!b.use_as_onboarding_question) - Number(!!a.use_as_onboarding_question))

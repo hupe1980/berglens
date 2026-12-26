@@ -79,3 +79,69 @@ async fn repeated_page_token_stops_listing() {
     let e = lens.tables(cred, corr, None).await.unwrap_err();
     assert!(e.to_string().contains("same page token twice"), "{e}");
 }
+
+#[tokio::test]
+async fn collected_rows_count_against_the_memory_limit() {
+    let lake = Lake::new().await;
+    let mut cfg = lake.config(None);
+    cfg.budget.memory = 1 << 20;
+    cfg.budget.rows = 10_000_000;
+    let e = lens_query(&cfg, "select * from generate_series(1, 1000000)")
+        .await
+        .unwrap_err();
+    assert!(matches!(e, Error::Budget(BudgetExceeded::Memory(_))), "{e}");
+}
+
+#[tokio::test]
+async fn spilling_stays_within_its_limit() {
+    let lake = Lake::new().await;
+    let mut cfg = lake.config(None);
+    // A sort sets 10 MB aside for each core before it starts.
+    let cores = std::thread::available_parallelism().unwrap().get() as u64;
+    cfg.budget.memory = (12 * cores).max(100) << 20;
+    // Sorts more than fits.
+    let n = cfg.budget.memory / 12;
+    let sql = &format!(
+        "select value from generate_series(1, {n}) order by value desc offset {}",
+        n - 1
+    );
+    lens_query(&cfg, sql).await.unwrap();
+    cfg.budget.spill = 1 << 20;
+    let e = lens_query(&cfg, sql).await.unwrap_err();
+    assert!(matches!(e, Error::Budget(BudgetExceeded::Spill(_))), "{e}");
+    cfg.budget.spill = 0;
+    let e = lens_query(&cfg, sql).await.unwrap_err();
+    assert!(matches!(e, Error::Budget(BudgetExceeded::Memory(_))), "{e}");
+}
+
+/// Sorts on many cores want more memory than there is; the answer comes all the same, whatever is
+/// sorted: narrow rows, wide rows, a window.
+#[tokio::test(flavor = "multi_thread")]
+async fn sorts_finish_in_little_memory() {
+    let lake = Lake::new().await;
+    let mut cfg = lake.config(None);
+    cfg.budget.memory = 48 << 20;
+    for (sql, last) in [
+        (
+            "select v from (select value v, value + 1 a, value + 2 b, value + 3 c, value + 4 d \
+             from generate_series(1, 2000000)) order by v desc offset 1999999",
+            1,
+        ),
+        (
+            "select v from (select value v, repeat(cast(value as varchar), 50) s \
+             from generate_series(1000000, 1399999)) order by s desc offset 399999",
+            1000000,
+        ),
+        (
+            "select max(r) from (select row_number() over (partition by value % 100 order by \
+             value desc) r, value + 1 a, value + 2 b from generate_series(1, 2000000))",
+            20000,
+        ),
+    ] {
+        let out = lens_query(&cfg, sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let v = arrow::util::display::array_value_to_string(out.batches[0].column(0), 0).unwrap();
+        assert_eq!(v, last.to_string(), "{sql}");
+    }
+}

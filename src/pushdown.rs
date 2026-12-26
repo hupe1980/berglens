@@ -1,8 +1,8 @@
 //! Turning query filters into an Iceberg predicate, so planning skips files and row groups that
 //! cannot match.
 //!
-//! Only for tables without restrictions: on a restricted table a user filter must never run
-//! before the row filter and the masks (see [`crate::scan`]). The conversion is deliberately
+//! User filters are converted only for tables without restrictions: on a restricted table they must
+//! never run before the row filter and the masks (see [`crate::scan`]). The conversion is deliberately
 //! narrow — a column compared with a literal of *exactly* the column's type, `IN`, `IS [NOT] NULL`,
 //! `LIKE 'prefix%'`, combined with `AND`, `OR`, `NOT` — and everything else is left alone.
 //! Pushed filters are reported `Inexact`: DataFusion still evaluates every one of them above the
@@ -11,8 +11,9 @@
 use arrow::datatypes::{DataType, Schema, TimeUnit};
 use datafusion::common::ScalarValue;
 use datafusion::logical_expr::{BinaryExpr, Expr, Operator, expr::InList, expr::Like};
-use iceberg::expr::{Predicate, Reference};
-use iceberg::spec::Datum;
+use iceberg::expr::{Predicate, PredicateOperator as Op, Reference};
+use iceberg::spec::{Datum, Literal, Type};
+use serde_json::{Value, json};
 
 /// The Iceberg predicate for one filter, or `None` when it is not safely convertible.
 pub fn to_predicate(e: &Expr, schema: &Schema) -> Option<Predicate> {
@@ -81,6 +82,58 @@ fn compare(col: &Expr, op: Operator, lit: &Expr, schema: &Schema) -> Option<Pred
         Operator::LtEq => r.less_than_or_equal_to(d),
         Operator::Gt => r.greater_than(d),
         Operator::GtEq => r.greater_than_or_equal_to(d),
+        _ => return None,
+    })
+}
+
+/// The predicate as the REST specification writes it in a plan request, in the `term`/`value` form
+/// that catalogs of every version read. `None` when a part of it has no such form.
+pub fn to_rest(p: &Predicate) -> Option<Value> {
+    let value = |d: &Datum| {
+        Literal::Primitive(d.literal().clone())
+            .try_into_json(&Type::Primitive(d.data_type().clone()))
+            .ok()
+    };
+    Some(match p {
+        Predicate::AlwaysTrue => json!(true),
+        Predicate::AlwaysFalse => json!(false),
+        Predicate::And(e) => {
+            let [l, r] = e.inputs();
+            json!({"type": "and", "left": to_rest(l)?, "right": to_rest(r)?})
+        }
+        Predicate::Or(e) => {
+            let [l, r] = e.inputs();
+            json!({"type": "or", "left": to_rest(l)?, "right": to_rest(r)?})
+        }
+        Predicate::Not(e) => {
+            let [c] = e.inputs();
+            json!({"type": "not", "child": to_rest(c)?})
+        }
+        Predicate::Unary(e) => json!({"type": op_name(e.op())?, "term": e.term().name()}),
+        Predicate::Binary(e) => {
+            json!({"type": op_name(e.op())?, "term": e.term().name(), "value": value(e.literal())?})
+        }
+        Predicate::Set(e) => {
+            let values = e.literals().iter().map(value).collect::<Option<Vec<_>>>()?;
+            json!({"type": op_name(e.op())?, "term": e.term().name(), "values": values})
+        }
+    })
+}
+
+fn op_name(op: Op) -> Option<&'static str> {
+    Some(match op {
+        Op::IsNull => "is-null",
+        Op::NotNull => "not-null",
+        Op::LessThan => "lt",
+        Op::LessThanOrEq => "lt-eq",
+        Op::GreaterThan => "gt",
+        Op::GreaterThanOrEq => "gt-eq",
+        Op::Eq => "eq",
+        Op::NotEq => "not-eq",
+        Op::StartsWith => "starts-with",
+        Op::NotStartsWith => "not-starts-with",
+        Op::In => "in",
+        Op::NotIn => "not-in",
         _ => return None,
     })
 }
@@ -182,6 +235,21 @@ mod tests {
         ] {
             assert!(to_predicate(&e, &s).is_some(), "{e}");
         }
+    }
+
+    #[test]
+    fn plan_requests_carry_the_filter_as_the_specification_writes_it() {
+        let e = col("id")
+            .gt(lit(3i64))
+            .and(col("kind").in_list(vec![lit("a")], false));
+        assert_eq!(
+            to_rest(&to_predicate(&e, &schema()).unwrap()).unwrap(),
+            json!({
+                "type": "and",
+                "left": {"type": "gt", "term": "id", "value": 3},
+                "right": {"type": "in", "term": "kind", "values": ["a"]},
+            })
+        );
     }
 
     #[test]

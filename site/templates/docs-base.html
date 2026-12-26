@@ -30,10 +30,8 @@
         <div id="search-results" class="search__results" hidden></div>
       </form>
 
-      {#- The order is editorial, from `config.extra.nav`, rather than a flat
-          list of sixteen entries nobody reads to the end of. Each group's
-          entries are resolved by slug against the real pages, so a stale slug
-          is skipped rather than rendering a dead link. -#}
+      {#- Order and groups come from `config.extra.nav`; an unknown slug is skipped, so a
+          new page must be added there. -#}
       <nav class="sidebar__nav" aria-label="Documentation">
         <a class="sidebar__overview{% if current == '/docs/' %} is-current{% endif %}" href="{{ get_url(path='@/docs/_index.md') }}">Overview</a>
         {%- for group in config.extra.nav %}
@@ -65,6 +63,4 @@
 <script src="{{ get_url(path='elasticlunr.min.js', trailing_slash=false) }}" defer></script>
 <script src="{{ get_url(path='search_index.en.js', trailing_slash=false) }}" defer></script>
 <script src="{{ get_url(path='search.js', trailing_slash=false) }}" defer></script>
-{# Loads Mermaid lazily, and only when the page actually has a diagram. #}
-<script src="{{ get_url(path='mermaid.js', trailing_slash=false) }}" defer></script>
 {% endblock scripts %}

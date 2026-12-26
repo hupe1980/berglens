@@ -5,7 +5,8 @@
 //! many-to-one and one-to-one steps, one branch per home dataset with `LEFT JOIN`s and the filter,
 //! stitching on NULL-equal keys with empty-input values, and anchors for dimension-only queries.
 //! When a branch joins other datasets and its home dataset declares a primary key, it aggregates
-//! over `SELECT DISTINCT <dimensions>, home.*`, so each home row counts once per group (Layer 2).
+//! over the distinct dimensions, key and columns its metrics read, so each home row counts once per
+//! group (Layer 2). Such a key must tell rows apart in what the caller sees: see [`RowKey`].
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -147,6 +148,55 @@ pub struct Lowered {
     pub branches: Vec<String>,
     /// Assumptions the lowering made.
     pub notes: Vec<String>,
+    /// The keys the statement counts rows by.
+    #[serde(skip)]
+    pub row_keys: Vec<RowKey>,
+}
+
+/// A primary key a statement counts rows by. The answer is right only when a caller's column masks
+/// keep different key values different.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RowKey {
+    /// Dataset, for messages.
+    pub dataset: String,
+    /// Namespace levels of its source table.
+    pub namespace: Vec<String>,
+    /// Its source table.
+    pub table: String,
+    /// The source columns the key's fields read.
+    pub columns: Vec<String>,
+}
+
+impl RowKey {
+    /// The primary key of `ds`.
+    pub(crate) fn of(ds: &Dataset) -> Result<Self, OssieError> {
+        let (namespace, table) = ds.source_parts();
+        let mut columns = Vec::new();
+        for k in &ds.primary_key {
+            for r in expr::references(&key_field(ds, k)?) {
+                columns.extend(r.last().cloned());
+            }
+        }
+        columns.sort();
+        columns.dedup();
+        Ok(Self {
+            dataset: ds.name.clone(),
+            namespace,
+            table,
+            columns,
+        })
+    }
+}
+
+/// The expression of a field named by a primary key or a relationship.
+fn key_field(ds: &Dataset, name: &str) -> Result<Expr, OssieError> {
+    let f = ds.field(name).ok_or_else(|| {
+        err(
+            "E_NAME_NOT_FOUND",
+            format!("{}.{name} is not a field", ds.name),
+        )
+    })?;
+    field_expr(ds, f)
 }
 
 #[derive(Debug, Clone)]
@@ -191,7 +241,7 @@ struct MetricPlan {
     homes: BTreeSet<String>,
 }
 
-/// A step across a relationship: from dataset, to dataset, join column pairs.
+/// A step across a relationship: from dataset, to dataset, pairs of fields to join on.
 #[derive(Debug, Clone)]
 struct Step {
     from: String,
@@ -260,7 +310,8 @@ fn paths(steps: &[Step], x: &str, y: &str) -> Vec<Vec<Step>> {
     out
 }
 
-fn table_ref(ds: &Dataset, catalog: &str) -> String {
+/// `"catalog"."ns"."table" AS "dataset"`: a dataset's source, aliased as its fields expect.
+pub(crate) fn table_ref(ds: &Dataset, catalog: &str) -> String {
     let (ns, table) = ds.source_parts();
     format!(
         "{}.{}.{} AS {}",
@@ -271,18 +322,23 @@ fn table_ref(ds: &Dataset, catalog: &str) -> String {
     )
 }
 
-/// `"catalog"."ns"."table" AS "dataset"`: a dataset's source, aliased as its fields expect.
-pub(crate) fn source_sql(ds: &Dataset, catalog: &str) -> String {
-    table_ref(ds, catalog)
-}
-
-/// A field's expression over its dataset's source (see [`source_sql`]).
-pub(crate) fn field_sql(ds: &Dataset, f: &Field) -> Result<Expr, OssieError> {
-    field_expr(ds, f)
+/// Every dataset whose fields can group a metric with these home datasets: each home reaches it,
+/// by one path.
+pub(crate) fn groupable<'m>(model: &'m Model, homes: &[String]) -> Vec<&'m Dataset> {
+    let st = steps(model);
+    model
+        .datasets
+        .iter()
+        .filter(|d| {
+            homes
+                .iter()
+                .all(|h| paths(&st, h, &norm(&d.name)).len() == 1)
+        })
+        .collect()
 }
 
 /// A field's expression with its source columns qualified by the dataset alias.
-fn field_expr(ds: &Dataset, f: &Field) -> Result<Expr, OssieError> {
+pub(crate) fn field_expr(ds: &Dataset, f: &Field) -> Result<Expr, OssieError> {
     let sql = f.expression.portable().unwrap_or_default();
     let mut e = expr::parse(sql).map_err(|m| {
         err(
@@ -290,6 +346,7 @@ fn field_expr(ds: &Dataset, f: &Field) -> Result<Expr, OssieError> {
             format!("field {}.{}: {m}", ds.name, f.name),
         )
     })?;
+    expr::true_division(&mut e);
     let alias = norm(&ds.name);
     expr::rewrite_references(&mut e, &mut |p| match p {
         [col] => Ok(column(&alias, col)),
@@ -310,6 +367,7 @@ fn ds_metric_expr(ds: &Dataset, m: &Metric) -> Result<Expr, OssieError> {
             format!("metric {}.{}: {x}", ds.name, m.name),
         )
     })?;
+    expr::true_division(&mut e);
     let alias = norm(&ds.name);
     expr::rewrite_references(&mut e, &mut |p| {
         let name = p.last().cloned().unwrap_or_default();
@@ -330,26 +388,48 @@ fn ds_metric_expr(ds: &Dataset, m: &Metric) -> Result<Expr, OssieError> {
 
 /// Rewrite `dataset.field` references (filters, model metrics).
 fn qualified_expr(model: &Model, mut e: Expr) -> Result<Expr, OssieError> {
-    let mut failure = None;
-    let r = expr::rewrite_references(&mut e, &mut |p| match p {
+    expr::true_division(&mut e);
+    expr::rewrite_references(&mut e, &mut |p| match p {
         [d, f] => match model
             .dataset(d)
             .and_then(|ds| ds.field(f).map(|fl| (ds, fl)))
         {
             Some((ds, fl)) => field_expr(ds, fl).map_err(|x| x.message),
-            None => {
-                failure = Some(format!("{d}.{f}"));
-                Err(format!("{d}.{f} is not a field of the model"))
-            }
+            None => Err(format!("{d}.{f} is not a field of the model")),
         },
-        other => {
-            failure = Some(other.join("."));
-            Err(format!("{} must be written dataset.field", other.join(".")))
-        }
-    });
-    r.map_err(|m| err("E_NAME_NOT_FOUND", m))?;
-    let _ = failure;
+        other => Err(format!("{} must be written dataset.field", other.join("."))),
+    })
+    .map_err(|m| err("E_NAME_NOT_FOUND", m))?;
     Ok(e)
+}
+
+/// The fields and metrics whose own name is that of `reference`, written the way a query names
+/// them: `total_revenue` → `orders.total_revenue`.
+fn did_you_mean(model: &Model, reference: &str) -> String {
+    let wanted = reference.rsplit('.').next().unwrap_or(reference);
+    let mut names: Vec<String> = model
+        .datasets
+        .iter()
+        .flat_map(|d| {
+            let fields = d.fields.iter().map(|f| &f.name);
+            let metrics = d.metrics.iter().map(|m| &m.name);
+            fields
+                .chain(metrics)
+                .filter(|n| n.eq_ignore_ascii_case(wanted))
+                .map(|n| format!("{}.{n}", d.name))
+        })
+        .collect();
+    names.extend(
+        model
+            .metrics
+            .iter()
+            .map(|m| m.name.clone())
+            .filter(|n| n.eq_ignore_ascii_case(wanted)),
+    );
+    match names.is_empty() {
+        true => String::new(),
+        false => format!("; did you mean {}?", names.join(" or ")),
+    }
 }
 
 /// Datasets an expression reads (`dataset.field` references).
@@ -419,8 +499,10 @@ pub fn lower(model: &Model, q: &MetricQuery, catalog: &str) -> Result<Lowered, O
             return Err(err(
                 "E_NAME_NOT_FOUND",
                 format!(
-                    "{} is not a field or metric of model {}",
-                    e.reference, model.name
+                    "{} is not a field or metric of model {}{}",
+                    e.reference,
+                    model.name,
+                    did_you_mean(model, &e.reference)
                 ),
             ));
         }
@@ -569,6 +651,7 @@ pub fn lower(model: &Model, q: &MetricQuery, catalog: &str) -> Result<Lowered, O
                 expr::replace_aggregates(&mut combine, &mut |i| {
                     Expr::Identifier(quoted(&format!("__c{}", base + i)))
                 });
+                expr::true_division(&mut combine);
                 plans.push(MetricPlan {
                     components: ids,
                     combine: Some(combine),
@@ -591,7 +674,6 @@ pub fn lower(model: &Model, q: &MetricQuery, catalog: &str) -> Result<Lowered, O
     let metric_reaches = |p: &MetricPlan, d: &str| p.homes.iter().all(|h| !reach(h, d).is_empty());
     let mut ambiguous: Option<String> = None;
     let mut branches: Vec<(String, Vec<usize>)> = Vec::new();
-    let anchor: Option<String>;
     if !plans.is_empty() {
         for (i, d) in dim_datasets.iter().enumerate() {
             if !plans.iter().any(|p| metric_reaches(p, d)) {
@@ -619,7 +701,6 @@ pub fn lower(model: &Model, q: &MetricQuery, catalog: &str) -> Result<Lowered, O
                 ));
             }
         }
-        anchor = None;
         if let Some(fd) = &filter_dataset
             && let Some((j, _)) = plans
                 .iter()
@@ -675,7 +756,6 @@ pub fn lower(model: &Model, q: &MetricQuery, catalog: &str) -> Result<Lowered, O
                     .join(", ")
             ));
         }
-        anchor = Some(anchors[0].clone());
         branches.push((anchors[0].clone(), vec![]));
     }
     // Join trees, checking for ambiguity (17).
@@ -722,7 +802,6 @@ pub fn lower(model: &Model, q: &MetricQuery, catalog: &str) -> Result<Lowered, O
             format!("{m}; Layer 3 does not choose between paths"),
         ));
     }
-    let _ = anchor;
 
     // Lowering.
     let mut notes = Vec::new();
@@ -738,16 +817,18 @@ pub fn lower(model: &Model, q: &MetricQuery, catalog: &str) -> Result<Lowered, O
         None => None,
     };
     let mut ctes = Vec::new();
+    let mut row_keys = Vec::new();
     for (bi, ((home, comps), tree)) in branches.iter().zip(&trees).enumerate() {
         let hds = model.dataset(home).expect("home dataset");
         let mut from = table_ref(hds, catalog);
         for s in tree {
             let to = model.dataset(&s.to).expect("dataset");
+            let side = model.dataset(&s.from).expect("dataset");
             let on: Vec<String> = s
                 .pairs
                 .iter()
-                .map(|(a, b)| format!("{} = {}", column(&s.from, a), column(&s.to, b)))
-                .collect();
+                .map(|(a, b)| Ok(format!("{} = {}", key_field(side, a)?, key_field(to, b)?)))
+                .collect::<Result<_, OssieError>>()?;
             from.push_str(&format!(
                 " LEFT JOIN {} ON {}",
                 table_ref(to, catalog),
@@ -763,17 +844,32 @@ pub fn lower(model: &Model, q: &MetricQuery, catalog: &str) -> Result<Lowered, O
             notes.push(format!("{home} declares no primary key: counts assume the declared cardinality of its relationships"));
         }
         let (source, dim_refs): (String, Vec<String>) = if dedupe {
-            let inner: Vec<String> = dim_exprs
+            row_keys.push(RowKey::of(hds)?);
+            let mut inner: Vec<String> = dim_exprs
                 .iter()
                 .enumerate()
                 .map(|(i, d)| format!("{d} AS {}", quoted(&format!("__d{i}"))))
                 .collect();
+            for (i, k) in hds.primary_key.iter().enumerate() {
+                inner.push(format!(
+                    "{} AS {}",
+                    key_field(hds, k)?,
+                    quoted(&format!("__k{i}"))
+                ));
+            }
+            let reads: BTreeSet<Vec<String>> = comps
+                .iter()
+                .flat_map(|ci| expr::references(&components[*ci].expr))
+                .collect();
+            // Under their own names: the metric expressions read them from the derived table.
+            inner.extend(
+                reads
+                    .iter()
+                    .filter_map(|r| r.last())
+                    .map(|c| column(home, c).to_string()),
+            );
             let alias = quoted(home);
-            let sel = if inner.is_empty() {
-                format!("{alias}.*")
-            } else {
-                format!("{}, {alias}.*", inner.join(", "))
-            };
+            let sel = inner.join(", ");
             (
                 format!("(SELECT DISTINCT {sel} FROM {from}{where_sql}) AS {alias}"),
                 (0..dim_exprs.len())
@@ -941,6 +1037,7 @@ pub fn lower(model: &Model, q: &MetricQuery, catalog: &str) -> Result<Lowered, O
         columns: out_names,
         branches: branches.into_iter().map(|(h, _)| h).collect(),
         notes,
+        row_keys,
     })
 }
 
@@ -980,6 +1077,11 @@ mod tests {
         assert_eq!(
             code(json!({"metrics": ["orders.nope"]})),
             "E_NAME_NOT_FOUND"
+        );
+        assert!(
+            did_you_mean(&model(), "total_revenue").contains("orders.total_revenue"),
+            "{}",
+            did_you_mean(&model(), "total_revenue")
         );
         assert_eq!(
             code(json!({"dimensions": ["orders.total_revenue"]})),

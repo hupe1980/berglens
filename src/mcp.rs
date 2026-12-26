@@ -2,8 +2,7 @@
 //!
 //! Each configured server ([`crate::config::McpServer`]) offers some of the read-only tools —
 //! `list_metrics`, `search`, `explain`, `query_metric`, `list_products`, `describe_product` (group
-//! `metrics`), `check_table` (`check`) and
-//! `query_sql` (`sql`) — bound to its models and table patterns, and lists only the tools and tables
+//! `metrics`), `check_table` and `last_publishable` (`check`) and `query_sql` (`sql`) — bound to its models and table patterns, and lists only the tools and tables
 //! the caller's credential can reach. The endpoint is stateless: an axum layer in front of it
 //! authenticates every HTTP request and places the caller in the request extensions, which rmcp
 //! hands to the handler. Nothing about a caller outlives its request.
@@ -22,8 +21,11 @@ use serde_json::{Value, json};
 use crate::config::{McpServer, ToolGroup};
 use crate::error::Error;
 use crate::identity::CatalogCredential;
-use crate::semantic::{self, MetricQuery};
-use crate::server::AppState;
+use crate::output::answer_json;
+use crate::semantic;
+use crate::server::{
+    AppState, LastPublishableRequest, MetricsRequest, SqlRequest, VerdictRequest, metric_request,
+};
 use crate::session::QueryOutput;
 use crate::trace::Correlation;
 
@@ -174,7 +176,7 @@ fn table_schema() -> Value {
     })
 }
 
-/// The tools a caller sees: metric tools when a model is reachable, `check_table` over exactly the
+/// The tools a caller sees: metric tools when a model is reachable, the check tools over exactly the
 /// tables they may check, `query_sql` when theirs.
 fn tools(metrics: bool, products: bool, checkable: &[String], sql: bool) -> Vec<Tool> {
     let ro = ToolAnnotations::from_raw(None, Some(true), Some(false), Some(true), Some(false));
@@ -230,22 +232,37 @@ fn tools(metrics: bool, products: bool, checkable: &[String], sql: bool) -> Vec<
         ]);
     }
     if !checkable.is_empty() {
-        v.push(
+        let table = json!({"type": "string", "enum": checkable, "description": "namespace.table"});
+        v.extend([
             Tool::new(
                 "check_table",
-                "Can this table be trusted right now? Runs its data contract — rules, freshness, volume change — and returns publishable plus every result with actual and expected values. Call it before relying on a table; pass ref (a branch, tag or snapshot id) to judge a staged write before it is published.",
+                "Can this table be trusted right now? Runs its data contract — rules, freshness, volume change — and returns publishable plus every result with actual and expected values. Call it before relying on a table; pass ref (a branch, tag or snapshot id) to judge a staged write before it is published. When the answer is no, last_publishable finds the newest snapshot that passes.",
                 obj(json!({"type": "object", "properties": {
-                    "table": {"type": "string", "enum": checkable, "description": "namespace.table"},
-                    "ref": {"type": "string", "description": "branch, tag or snapshot id; the current snapshot when omitted"},
-                    "last_publishable": {"type": "boolean", "description": "instead: find the newest snapshot of main that passes, to read it as namespace.\"table@snapshot-id=<id>\""}
+                    "table": table,
+                    "ref": {"type": "string", "description": "branch, tag or snapshot id (as a string); the current snapshot when omitted"}
                 }, "required": ["table"], "additionalProperties": false})),
             )
             .with_raw_output_schema(obj(json!({"type": "object", "properties": {
                 "table": {"type": "string"}, "ref": {"type": ["string", "null"]}, "snapshot_id": {"type": ["string", "null"]},
-                "publishable": {"type": "boolean"}, "failed": {"type": "array"}, "results": {"type": "array"}, "restricted": {"type": "boolean"}
+                "publishable": {"type": "boolean"}, "failed": {"type": "array"}, "results": {"type": "array"},
+                "contracts": {"type": "array", "items": {"type": "string"}}, "restricted": {"type": "boolean"}
             }, "required": ["table", "publishable", "failed", "results"]})))
             .with_annotations(ro.clone()),
-        );
+            Tool::new(
+                "last_publishable",
+                "The newest snapshot of the table's main branch that passes its data contract: what to read while the current one does not. read_as is that snapshot's name in SQL; snapshot_id is null when none of the checked snapshots passes.",
+                obj(json!({"type": "object", "properties": {
+                    "table": table,
+                    "depth": {"type": "integer", "minimum": 1, "maximum": 50, "description": "snapshots to look back; 20 when omitted"}
+                }, "required": ["table"], "additionalProperties": false})),
+            )
+            .with_raw_output_schema(obj(json!({"type": "object", "properties": {
+                "table": {"type": "string"}, "snapshot_id": {"type": ["string", "null"]}, "committed_at": {"type": "string"},
+                "behind": {"type": "integer", "description": "snapshots between it and main"},
+                "checked": {"type": "integer"}, "restricted": {"type": "boolean"}, "read_as": {"type": "string"}
+            }, "required": ["table", "snapshot_id", "behind", "checked", "restricted"]})))
+            .with_annotations(ro.clone()),
+        ]);
     }
     if let Some(meta) = view_meta() {
         for t in v.iter_mut() {
@@ -297,274 +314,257 @@ fn success(v: Value) -> CallToolResult {
     r
 }
 
-fn table(out: &QueryOutput, sql: Option<&str>) -> Value {
-    let mut v = json!({
-        "columns": out.schema.fields().iter().map(|f| json!({"name": f.name(), "type": f.data_type().to_string()})).collect::<Vec<_>>(),
-        "rows": crate::server::rows_json(&out.schema, &out.batches),
-        "truncated": out.provenance.truncated,
-        "provenance": out.provenance,
-    });
-    if let Some(s) = sql {
-        v["sql"] = json!(s);
+/// A query's answer as a tool result.
+fn table(out: &QueryOutput, extra: Value) -> Result<CallToolResult, Error> {
+    let mut v = answer_json(out)?;
+    v["truncated"] = json!(out.provenance.truncated);
+    if let (Some(v), Value::Object(extra)) = (v.as_object_mut(), extra) {
+        v.extend(extra);
     }
-    v
+    Ok(success(v))
 }
 
-fn split_query(args: &JsonObject) -> Result<(Option<String>, MetricQuery), Box<CallToolResult>> {
-    let mut a = args.clone();
-    let model = match a.remove("model") {
-        None => None,
-        Some(Value::String(s)) => Some(s),
-        Some(_) => {
-            return Err(Box::new(failure(
-                "E_INVALID_QUERY",
-                "model must be a string".into(),
-            )));
-        }
-    };
-    MetricQuery::from_json(&Value::Object(a))
-        .map(|q| (model, q))
-        .map_err(|e| Box::new(failure(e.code, e.message)))
+/// Why a tool did not answer.
+enum Stop {
+    /// The server has no such tool: a protocol error, not a result.
+    Unknown,
+    /// An answer to the model: what went wrong and what to do.
+    Failed(Box<CallToolResult>),
 }
+
+impl From<Error> for Stop {
+    fn from(e: Error) -> Self {
+        Self::Failed(Box::new(from_error(e)))
+    }
+}
+
+fn stop(code: &str, message: impl Into<String>) -> Stop {
+    Stop::Failed(Box::new(failure(code, message.into())))
+}
+
+/// A tool's arguments. rmcp does not check them against the tool's schema; the type does.
+fn arguments<T: serde::de::DeserializeOwned>(args: JsonObject) -> Result<T, Stop> {
+    serde_json::from_value(Value::Object(args))
+        .map_err(|e| stop("invalid-arguments", e.to_string()))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SearchRequest {
+    query: String,
+    #[serde(default = "default_limit")]
+    limit: usize,
+}
+
+fn default_limit() -> usize {
+    10
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProductRequest {
+    id: String,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NoArguments {}
 
 impl McpService {
-    async fn run(&self, name: &str, args: JsonObject, c: McpCaller) -> CallToolResult {
-        let s = &self.state;
-        let _slot = match s.slot(&c.correlation).await {
-            Ok(p) => p,
-            Err(p) => return from_error(Error::Upstream(p.error().to_string())),
-        };
+    async fn run(
+        &self,
+        name: &str,
+        args: JsonObject,
+        c: McpCaller,
+    ) -> Result<CallToolResult, Stop> {
         let group = match name {
-            "check_table" => ToolGroup::Check,
-            "list_products" | "describe_product" => ToolGroup::Metrics,
+            "list_metrics" | "search" | "explain" | "query_metric" | "list_products"
+            | "describe_product" => ToolGroup::Metrics,
+            "check_table" | "last_publishable" => ToolGroup::Check,
             "query_sql" => ToolGroup::Sql,
-            _ => ToolGroup::Metrics,
+            _ => return Err(Stop::Unknown),
         };
         if !self.server.has(group) {
-            return failure(
-                "unknown-tool",
-                format!("no tool named {name} on this server"),
-            );
+            return Err(Stop::Unknown);
         }
-        let models = self.models();
-        let lens = self.lens();
+        let s = &self.state;
+        let _slot = s.slot().await?;
         match name {
             "list_metrics" => {
-                let model = args.get("model").and_then(Value::as_str);
-                success(json!({
-                    "metrics": semantic::list(&models, model),
-                    "verified_queries": semantic::verified_queries(&models, model),
-                }))
+                let q: MetricsRequest = arguments(args)?;
+                self.metrics_or_refuse(&c).await?;
+                Ok(success(crate::server::metrics_json(
+                    &self.models(),
+                    q.model.as_deref(),
+                )))
             }
             "search" => {
-                let Some(q) = args.get("query").and_then(Value::as_str) else {
-                    return failure("invalid-arguments", "search needs a query string".into());
-                };
-                let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(10) as usize;
-                match semantic::search::search(
-                    &lens,
-                    &models,
-                    q,
-                    limit,
+                let q: SearchRequest = arguments(args)?;
+                self.metrics_or_refuse(&c).await?;
+                let matches = semantic::search::search(
+                    &self.lens(),
+                    &self.models(),
+                    &q.query,
+                    q.limit,
                     c.credential,
                     c.correlation,
                 )
-                .await
-                {
-                    Ok(m) => success(json!({"matches": m})),
-                    Err(e) => from_error(e),
-                }
+                .await?;
+                Ok(success(json!({ "matches": matches })))
             }
-            "explain" => match split_query(&args) {
-                Err(r) => *r,
-                Ok((model, q)) => match semantic::explain(&models, model.as_deref(), &q) {
-                    Ok((m, l)) => success(
-                        json!({"model": m, "sql": l.sql, "columns": l.columns, "branches": l.branches, "notes": l.notes, "verified": semantic::verified(&models, Some(&m), &q)}),
-                    ),
-                    Err(e) => from_error(e),
-                },
-            },
-            "query_metric" => match split_query(&args) {
-                Err(r) => *r,
-                Ok((model, q)) => match lens
-                    .metric(&models, model.as_deref(), &q, c.credential, c.correlation)
-                    .await
-                {
-                    Ok(a) => {
-                        let mut v = table(&a.output, Some(&a.lowered.sql));
-                        v["verified"] = json!(a.verified);
-                        success(v)
-                    }
-                    Err(e) => from_error(e),
-                },
-            },
-            "list_products" => success(json!({
-                "products": s.products_json(&c.credential, &c.correlation, None).await,
-            })),
+            "explain" => {
+                self.metrics_or_refuse(&c).await?;
+                let v = crate::server::explain_json(&self.models(), Value::Object(args))?;
+                Ok(success(v))
+            }
+            "query_metric" => {
+                let (model, q) = metric_request(Value::Object(args))?;
+                let a = self
+                    .lens()
+                    .metric(
+                        &self.models(),
+                        model.as_deref(),
+                        &q,
+                        c.credential,
+                        c.correlation,
+                    )
+                    .await?;
+                let extra = json!({"sql": a.lowered.sql, "verified": a.verified});
+                Ok(table(&a.output, extra)?)
+            }
+            "list_products" => {
+                let NoArguments {} = arguments(args)?;
+                let products = s.products_json(&c.credential, &c.correlation, None).await;
+                Ok(success(json!({ "products": products })))
+            }
             "describe_product" => {
-                let Some(id) = args.get("id").and_then(Value::as_str) else {
-                    return failure("invalid-arguments", "describe_product needs an id".into());
-                };
-                match s
-                    .products_json(&c.credential, &c.correlation, Some(id))
+                let q: ProductRequest = arguments(args)?;
+                let found = s
+                    .products_json(&c.credential, &c.correlation, Some(&q.id))
                     .await
-                    .pop()
-                {
-                    Some(p) => success(p),
-                    None => {
-                        let ids: Vec<String> = s
-                            .defs
-                            .get()
-                            .products
-                            .all()
-                            .iter()
-                            .map(|p| p.id.clone())
-                            .collect();
-                        failure(
-                            "not-found",
-                            format!("no data product {id}; products: {}", ids.join(", ")),
-                        )
-                    }
-                }
+                    .pop();
+                found.map(success).ok_or_else(|| {
+                    let defs = s.defs.get();
+                    let ids: Vec<&str> =
+                        defs.products.all().iter().map(|p| p.id.as_str()).collect();
+                    stop(
+                        "not-found",
+                        format!("no data product {}; products: {}", q.id, ids.join(", ")),
+                    )
+                })
             }
-            "query_sql" => {
-                if !c.sql {
-                    return failure(
-                        "forbidden",
-                        format!("query_sql needs the {SQL_SCOPE} scope"),
-                    );
-                }
-                let Some(sql) = args.get("sql").and_then(Value::as_str) else {
-                    return failure("invalid-arguments", "query_sql needs a sql string".into());
-                };
-                // Tables outside the server's patterns do not exist for this query — not in
-                // planning, DESCRIBE, information_schema or error text. The plan check below
-                // stays as a second line.
-                let lens = lens.with_tables(&self.server.tables);
-                // Measures expand over this server's models only.
-                let expanded = match crate::semantic::relational::expand(
-                    &models,
-                    sql,
-                    crate::session::CATALOG_NAME,
-                ) {
-                    Ok(x) => x.map(|x| x.sql),
-                    Err(e) => return from_error(e),
-                };
-                let ran = expanded.as_deref().unwrap_or(sql);
-                match lens.query(c.credential, c.correlation, ran).await {
-                    Ok(out) => {
-                        // The tables the executed plan read must all be this server's.
-                        let outside: Vec<&str> = out
-                            .provenance
-                            .tables
-                            .iter()
-                            .map(|t| t.table.as_str())
-                            .filter(|t| !self.server.covers(t))
-                            .collect();
-                        if outside.is_empty() {
-                            success(table(&out, None))
-                        } else {
-                            failure(
-                                "forbidden",
-                                format!(
-                                    "this server's SQL reads only {}; the query read {}",
-                                    self.server.tables.join(", "),
-                                    outside.join(", ")
-                                ),
-                            )
-                        }
-                    }
-                    Err(e) => from_error(e),
-                }
-            }
+            "query_sql" => self.sql(args, c).await,
             "check_table" => {
-                let Some(table) = args.get("table").and_then(Value::as_str) else {
-                    return failure(
-                        "invalid-arguments",
-                        "check_table needs a table (namespace.table)".into(),
-                    );
-                };
-                let reference = args.get("ref").and_then(Value::as_str);
-                let last = args.get("last_publishable").and_then(Value::as_bool) == Some(true);
-                if last && reference.is_some() {
-                    return failure(
-                        "invalid-arguments",
-                        "last_publishable walks main; it takes no ref".into(),
-                    );
-                }
-                if !self.server.covers(table) {
-                    return failure(
-                        "forbidden",
-                        format!("this server checks only {}", self.server.tables.join(", ")),
-                    );
-                }
-                if s.defs.get().contracts.targets(None, Some(table)).is_empty() {
-                    // Name only what this caller may check here.
-                    let checkable = self.checkable(&c).await;
-                    return failure(
-                        "no-contract",
-                        if checkable.is_empty() {
-                            format!("no data contract covers {table}")
-                        } else {
-                            format!(
-                                "no data contract covers {table}; you can check: {}",
-                                checkable.join(", ")
-                            )
-                        },
-                    );
-                }
-                if last {
-                    // History: answered, never reported.
-                    return match s
-                        .lens
-                        .last_publishable(
-                            &s.defs.get().contracts,
-                            table,
-                            20,
-                            c.credential,
-                            c.correlation,
-                        )
-                        .await
-                    {
-                        Ok(v) => {
-                            let mut j = json!(v);
-                            if let Some(id) = v.snapshot_id {
-                                j["read_as"] = json!(crate::output::pinned_name(table, id));
-                            }
-                            success(j)
-                        }
-                        Err(e) => from_error(e),
-                    };
-                }
-                match s
+                let q: VerdictRequest = arguments(args)?;
+                self.may_check(&c, &q.table).await?;
+                let reports = s
                     .lens
                     .check(
                         &s.defs.get().contracts,
                         None,
-                        Some(table),
-                        reference,
+                        Some(&q.table),
+                        q.reference.as_deref(),
                         c.credential,
                         c.correlation,
                     )
-                    .await
-                {
-                    Ok(reports) => {
-                        s.report(&reports).await;
-                        let mut v = crate::server::verdict_json(table, reference, &reports);
-                        v["results"] = json!(
-                            reports
-                                .iter()
-                                .flat_map(|r| r.results.iter())
-                                .collect::<Vec<_>>()
-                        );
-                        v["restricted"] = json!(reports.iter().any(|r| r.restricted));
-                        success(v)
-                    }
-                    Err(e) => from_error(e),
-                }
+                    .await?;
+                s.report(&reports).await;
+                let mut v = crate::server::verdict_json(&q.table, q.reference.as_deref(), &reports);
+                v["results"] = json!(reports.iter().flat_map(|r| &r.results).collect::<Vec<_>>());
+                v["restricted"] = json!(reports.iter().any(|r| r.restricted));
+                Ok(success(v))
             }
-            other => failure("unknown-tool", format!("no tool named {other}")),
+            "last_publishable" => {
+                let q: LastPublishableRequest = arguments(args)?;
+                self.may_check(&c, &q.table).await?;
+                // History: answered, never reported.
+                let found = s
+                    .lens
+                    .last_publishable(
+                        &s.defs.get().contracts,
+                        &q.table,
+                        q.depth,
+                        c.credential,
+                        c.correlation,
+                    )
+                    .await?;
+                let mut v = json!(found);
+                if let Some(id) = found.snapshot_id {
+                    v["read_as"] = json!(crate::output::pinned_name(&q.table, id));
+                }
+                Ok(success(v))
+            }
+            _ => Err(Stop::Unknown),
         }
+    }
+
+    /// Metric definitions are shown to callers who can read data behind them, as `tools/list` does.
+    async fn metrics_or_refuse(&self, c: &McpCaller) -> Result<(), Stop> {
+        if self.metrics_reachable(c).await {
+            return Ok(());
+        }
+        Err(stop(
+            "forbidden",
+            "none of the tables behind this server's metrics is readable with your credential",
+        ))
+    }
+
+    /// Whether `table` is this server's to check and has a contract.
+    async fn may_check(&self, c: &McpCaller, table: &str) -> Result<(), Stop> {
+        if !self.server.covers(table) {
+            return Err(stop(
+                "forbidden",
+                format!("this server checks only {}", self.server.tables.join(", ")),
+            ));
+        }
+        let defs = self.state.defs.get();
+        if !defs.contracts.targets(None, Some(table)).is_empty() {
+            return Ok(());
+        }
+        // Name only what this caller may check here.
+        let checkable = self.checkable(c).await;
+        let mut why = format!("no data contract covers {table}");
+        if !checkable.is_empty() {
+            why.push_str(&format!("; you can check: {}", checkable.join(", ")));
+        }
+        Err(stop("no-contract", why))
+    }
+
+    async fn sql(&self, args: JsonObject, c: McpCaller) -> Result<CallToolResult, Stop> {
+        if !c.sql {
+            return Err(stop(
+                "forbidden",
+                format!("query_sql needs the {SQL_SCOPE} scope"),
+            ));
+        }
+        let q: SqlRequest = arguments(args)?;
+        // Tables outside the server's patterns do not exist for this query — not in planning,
+        // DESCRIBE, information_schema or error text. The plan check below stays as a second line.
+        let lens = self.lens().with_tables(&self.server.tables);
+        // Measures expand over this server's models only.
+        let out = lens
+            .sql(&self.models(), q.sql, c.credential, c.correlation)
+            .await?
+            .output;
+        // The tables the executed plan read must all be this server's.
+        let outside: Vec<&str> = out
+            .provenance
+            .tables
+            .iter()
+            .map(|t| t.table.as_str())
+            .filter(|t| !self.server.covers(t))
+            .collect();
+        if !outside.is_empty() {
+            return Err(stop(
+                "forbidden",
+                format!(
+                    "this server's SQL reads only {}; the query read {}",
+                    self.server.tables.join(", "),
+                    outside.join(", ")
+                ),
+            ));
+        }
+        Ok(table(&out, json!({}))?)
     }
 }
 
@@ -589,7 +589,7 @@ impl ServerHandler for McpService {
                 "berglens answers questions over an Iceberg lakehouse under the user's own permissions. \
                  Use search or list_metrics to find metrics and dimensions, explain to check a query, \
                  and query_metric to get numbers. check_table tells whether a table's data can be trusted \
-                 (contract rules, freshness, volume). Errors carry codes and remedies; fix the query and retry.",
+                 (contract rules, freshness, volume), last_publishable which snapshot to read when it cannot. Errors carry codes and remedies; fix the query and retry.",
             )
     }
 
@@ -641,6 +641,12 @@ impl ServerHandler for McpService {
         let Some(c) = caller(&context) else {
             return Err(rmcp::ErrorData::invalid_request("not authenticated", None));
         };
+        // Listing loads tables from the catalog, like any other call.
+        let _slot = self
+            .state
+            .slot()
+            .await
+            .map_err(|e| rmcp::ErrorData::internal_error(e.to_string(), None))?;
         let metrics = self.server.has(ToolGroup::Metrics) && self.metrics_reachable(&c).await;
         let checkable = if self.server.has(ToolGroup::Check) {
             self.checkable(&c).await
@@ -663,8 +669,13 @@ impl ServerHandler for McpService {
             return Err(rmcp::ErrorData::invalid_request("not authenticated", None));
         };
         let args = request.arguments.unwrap_or_default();
-        Ok(CallToolResponse::Complete(
-            self.run(&request.name, args, c).await,
-        ))
+        match self.run(&request.name, args, c).await {
+            Ok(r) => Ok(CallToolResponse::Complete(r)),
+            Err(Stop::Failed(r)) => Ok(CallToolResponse::Complete(*r)),
+            Err(Stop::Unknown) => Err(rmcp::ErrorData::invalid_params(
+                format!("Unknown tool: {}", request.name),
+                None,
+            )),
+        }
     }
 }

@@ -1,30 +1,36 @@
 //! One statement, for one caller, inside one budget.
 //!
-//! [`Lens`] is long-lived and holds no caller state. Every [`Lens::query`] builds a fresh
-//! DataFusion session around a fresh [`CatalogSession`]: table loads, plans, credentials and
-//! results live exactly as long as the request, so nothing restricted for one identity can be
-//! served to another.
+//! [`Lens`] is long-lived. Every [`Lens::query`] builds a fresh DataFusion session around a fresh
+//! [`CatalogSession`]: table loads, restrictions, plans, credentials and results live exactly as
+//! long as the request, so nothing restricted for one identity can be served to another. What the
+//! lens does remember is in [`crate::cache`].
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use arrow::array::RecordBatch;
 use arrow::datatypes::SchemaRef;
 use async_trait::async_trait;
 use datafusion::catalog::{CatalogProvider, SchemaProvider};
-use datafusion::datasource::TableProvider;
+use datafusion::common::utils::quote_identifier;
+use datafusion::common::{ParamValues, ScalarValue};
+use datafusion::datasource::{TableProvider, TableType};
 use datafusion::execution::SessionStateBuilder;
-use datafusion::execution::memory_pool::FairSpillPool;
+use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
+use datafusion::execution::memory_pool::MemoryConsumer;
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::physical_plan::{ExecutionPlan, execute_stream};
 use datafusion::prelude::{SQLOptions, SessionConfig, SessionContext};
-use futures::StreamExt;
+use futures::{StreamExt, TryStreamExt};
+use sqlparser::keywords::ALL_KEYWORDS;
 
-use crate::catalog::{Catalog, CatalogSession};
+use crate::cache::Cache;
+use crate::catalog::{CONCURRENT_REQUESTS, Catalog, CatalogSession};
 use crate::config::{Budget, Config};
 use crate::error::{BudgetExceeded, Error, Result};
 use crate::identity::{CatalogCredential, Identity};
+use crate::memory::{Held, QueryPool, merge_reserve, out_of_memory};
 use crate::provenance::Provenance;
 use crate::restrict::actions::new_salt;
 use crate::scan::{IcebergTableProvider, ReadContext, table_reads};
@@ -33,6 +39,162 @@ use crate::trace::Correlation;
 /// The DataFusion catalog name tables live under: `iceberg.<namespace>.<table>`, or just
 /// `<namespace>.<table>`.
 pub const CATALOG_NAME: &str = "iceberg";
+
+/// A read statement and the values of its parameters. Plain SQL text converts into one.
+///
+/// ```
+/// use berglens::session::Statement;
+///
+/// let s = Statement::new("SELECT * FROM shop.orders WHERE order_id = $1").bind(["O-1"]);
+/// let s = Statement::new("SELECT * FROM shop.orders WHERE order_id = $id").bind_named([("id", "O-1")]);
+/// ```
+#[derive(Debug, Clone)]
+pub struct Statement {
+    pub(crate) sql: String,
+    params: Option<ParamValues>,
+}
+
+impl Statement {
+    /// A statement without parameters yet.
+    pub fn new(sql: impl Into<String>) -> Self {
+        Self {
+            sql: sql.into(),
+            params: None,
+        }
+    }
+
+    /// Values for `$1`, `$2`, … in order. A value is never parsed as SQL.
+    pub fn bind<V: Into<ScalarValue>>(mut self, values: impl IntoIterator<Item = V>) -> Self {
+        let values: Vec<ScalarValue> = values.into_iter().map(Into::into).collect();
+        self.params = Some(ParamValues::from(values));
+        self
+    }
+
+    /// Values for `$name` parameters.
+    pub fn bind_named<K: Into<String>, V: Into<ScalarValue>>(
+        mut self,
+        values: impl IntoIterator<Item = (K, V)>,
+    ) -> Self {
+        let values: HashMap<String, ScalarValue> = values
+            .into_iter()
+            .map(|(k, v)| (k.into(), v.into()))
+            .collect();
+        self.params = Some(ParamValues::from(values));
+        self
+    }
+
+    /// The parameters of a JSON document: an array for `$1`, `$2`, …, an object for `$name`.
+    /// Values are strings, numbers, booleans or null; a string is converted to the type it is
+    /// compared with, so dates and decimals are written as strings.
+    pub fn bind_json(self, params: &serde_json::Value) -> Result<Self> {
+        use serde_json::Value;
+        let scalar = |v: &Value| {
+            Ok(match v {
+                Value::Null => ScalarValue::Null,
+                Value::Bool(b) => ScalarValue::from(*b),
+                Value::String(s) => ScalarValue::from(s.as_str()),
+                Value::Number(n) => match (n.as_i64(), n.as_u64(), n.as_f64()) {
+                    (Some(i), _, _) => ScalarValue::from(i),
+                    (_, Some(u), _) => ScalarValue::from(u),
+                    (_, _, Some(f)) => ScalarValue::from(f),
+                    _ => return Err(Error::Sql(format!("parameter {n} is not a number"))),
+                },
+                Value::Array(_) | Value::Object(_) => {
+                    return Err(Error::Sql(
+                        "a parameter is a string, a number, a boolean or null".into(),
+                    ));
+                }
+            })
+        };
+        match params {
+            Value::Null => Ok(self),
+            Value::Array(a) => Ok(self.bind(a.iter().map(scalar).collect::<Result<Vec<_>>>()?)),
+            Value::Object(o) => Ok(self.bind_named(
+                o.iter()
+                    .map(|(k, v)| Ok((k.trim_start_matches('$'), scalar(v)?)))
+                    .collect::<Result<Vec<_>>>()?,
+            )),
+            _ => Err(Error::Sql(
+                "params is an array (for $1, $2, …) or an object (for $name)".into(),
+            )),
+        }
+    }
+}
+
+impl From<&str> for Statement {
+    fn from(sql: &str) -> Self {
+        Self::new(sql)
+    }
+}
+
+impl From<String> for Statement {
+    fn from(sql: String) -> Self {
+        Self::new(sql)
+    }
+}
+
+impl From<&String> for Statement {
+    fn from(sql: &String) -> Self {
+        Self::new(sql)
+    }
+}
+
+/// Every parameter of a statement (`$1`, `$name`) has a value and every value a parameter: a value
+/// nobody reads is a mistake, such as a misspelt name.
+fn check_parameters(names: &HashSet<String>, values: Option<&ParamValues>) -> Result<()> {
+    let given: HashSet<String> = match values {
+        None => HashSet::new(),
+        Some(ParamValues::List(l)) => (1..=l.len()).map(|i| format!("${i}")).collect(),
+        Some(ParamValues::Map(m)) => m.keys().map(|k| format!("${k}")).collect(),
+    };
+    if let Some(p) = names.difference(&given).min() {
+        return Err(Error::Sql(format!("parameter {p} has no value")));
+    }
+    if let Some(p) = given.difference(names).min() {
+        return Err(Error::Sql(format!(
+            "there is a value for {p}, but the statement has no such parameter"
+        )));
+    }
+    Ok(())
+}
+
+/// The SQL name of a table, quoted where it has to be: `shop.orders`, `"a.b".t`,
+/// `shop."Order Lines"`. The result names exactly this table wherever a table name goes.
+///
+/// ```
+/// use berglens::session::table_name;
+///
+/// assert_eq!(table_name(&["shop"], "orders").unwrap(), "shop.orders");
+/// assert_eq!(table_name(&["a", "b"], "T").unwrap(), r#""a.b"."T""#);
+/// ```
+///
+/// Fails for a table SQL cannot name: levels of a namespace are separated by `.`, so a level
+/// that contains one is ambiguous, and `t@x` reads the ref `x` of `t` when both exist.
+pub fn table_name<S: AsRef<str>>(namespace: &[S], name: &str) -> Result<String> {
+    let bad = |why: &str| Err(Error::Sql(format!("table {name:?} has no SQL name: {why}")));
+    if name.is_empty() {
+        return bad("the name is empty");
+    }
+    if name.contains("@snapshot-id=") {
+        return bad("@snapshot-id= in a name selects a snapshot");
+    }
+    let levels: Vec<&str> = namespace.iter().map(AsRef::as_ref).collect();
+    if levels.is_empty() || levels.iter().any(|l| l.is_empty()) {
+        return bad("the namespace is empty");
+    }
+    if levels.iter().any(|l| l.contains('.')) {
+        return bad("a namespace level contains a dot");
+    }
+    let namespace = levels.join(".");
+    // `FROM values.t` starts a VALUES list: a keyword in front is quoted.
+    let keyword = ALL_KEYWORDS.contains(&namespace.to_ascii_uppercase().as_str());
+    let namespace = if keyword {
+        format!("\"{namespace}\"").into()
+    } else {
+        quote_identifier(&namespace)
+    };
+    Ok(format!("{namespace}.{}", quote_identifier(name)))
+}
 
 /// Rows, schema and provenance of one statement.
 #[derive(Debug)]
@@ -52,11 +214,13 @@ pub struct TableEntry {
     pub namespace: Vec<String>,
     /// Table name.
     pub name: String,
+    /// The name to write in SQL (see [`table_name`]); `None` if SQL cannot name the table.
+    pub sql: Option<String>,
     /// Whether the catalog restricts it for this caller; `None` if it could not be loaded.
     pub restricted: Option<bool>,
 }
 
-/// A catalog connection plus identity and budget. Cheap to share; holds no caller state.
+/// A catalog connection plus identity and budget. Cheap to clone; clones share one cache.
 #[derive(Debug, Clone)]
 pub struct Lens {
     catalog: Arc<Catalog>,
@@ -71,14 +235,15 @@ impl Lens {
     /// Storage access for reading a table's own metadata files (manifests). Never ambient
     /// credentials for a locked-down table; local files only with a loopback catalog.
     pub(crate) fn file_io(&self, t: &crate::catalog::LoadedTable) -> iceberg::io::FileIO {
-        crate::storage::file_io(
-            &t.properties,
-            &t.storage_credentials,
-            t.locked_down(),
-            crate::config::is_loopback(self.catalog.base()),
-            Default::default(),
-            self.http.clone(),
-        )
+        crate::storage::file_io(crate::storage::Access {
+            base: t.properties.clone(),
+            credentials: t.storage_credentials.clone(),
+            locked_down: t.locked_down(),
+            allow_local: crate::config::is_loopback(self.catalog.base()),
+            http: self.http.clone(),
+            ..Default::default()
+        })
+        .0
     }
 
     /// The request time limit.
@@ -91,6 +256,7 @@ impl Lens {
         let catalog = Arc::new(Catalog::new(
             cfg.catalog_url()?,
             cfg.catalog.warehouse.clone(),
+            Cache::new(cfg.catalog.cache),
         )?);
         let identity = Identity::new(cfg)?;
         let http = reqwest::Client::builder()
@@ -146,28 +312,31 @@ impl Lens {
         l
     }
 
-    /// Run one read statement.
+    /// Run one read statement: SQL text, or a [`Statement`] with bound parameters.
     pub async fn query(
         &self,
         credential: CatalogCredential,
         corr: Correlation,
-        sql: &str,
+        statement: impl Into<Statement>,
     ) -> Result<QueryOutput> {
+        let statement = statement.into();
         let started = Instant::now();
         let deadline = started + self.budget.timeout;
         let timeout = self.budget.timeout;
-        let out =
-            match tokio::time::timeout(timeout, self.run(credential, corr, sql, started, deadline))
-                .await
-            {
-                Ok(r) => r.map_err(|e| match e {
-                    Error::Budget(BudgetExceeded::Time(_)) => {
-                        Error::Budget(BudgetExceeded::Time(timeout))
-                    }
-                    other => other,
-                }),
-                Err(_) => Err(Error::Budget(BudgetExceeded::Time(timeout))),
-            };
+        let out = match tokio::time::timeout(
+            timeout,
+            self.run(credential, corr, &statement, started, deadline),
+        )
+        .await
+        {
+            Ok(r) => r.map_err(|e| match e {
+                Error::Budget(BudgetExceeded::Time(_)) => {
+                    Error::Budget(BudgetExceeded::Time(timeout))
+                }
+                other => other,
+            }),
+            Err(_) => Err(Error::Budget(BudgetExceeded::Time(timeout))),
+        };
         use crate::telemetry::{Outcome, record_query};
         match &out {
             Ok(o) => record_query(
@@ -189,7 +358,7 @@ impl Lens {
         &self,
         credential: CatalogCredential,
         corr: Correlation,
-        sql: &str,
+        Statement { sql, params }: &Statement,
         started: Instant,
         deadline: Instant,
     ) -> Result<QueryOutput> {
@@ -209,46 +378,92 @@ impl Lens {
             Ok(df) => df,
             Err(e) => return Err(self.explain_error(e.into(), &session).await),
         };
-        let plan: Arc<dyn ExecutionPlan> = df
-            .create_physical_plan()
-            .await
+        let names = df
+            .logical_plan()
+            .get_parameter_names()
             .map_err(|e| self.map_err(e))?;
-        let schema = plan.schema();
-        let mut stream =
-            execute_stream(plan.clone(), ctx.task_ctx()).map_err(|e| self.map_err(e))?;
-        let limit = self.budget.rows;
-        let mut rows = 0u64;
-        let mut truncated = false;
-        let mut batches = Vec::new();
-        while let Some(b) = stream.next().await {
-            let b = b.map_err(|e| self.map_err(e))?;
-            let left = limit - rows;
-            if (b.num_rows() as u64) > left {
-                batches.push(b.slice(0, left as usize));
-                rows = limit;
-                truncated = true;
-                break;
+        check_parameters(&names, params.as_ref())?;
+        let df = match params {
+            Some(p) => df
+                .with_param_values(p.clone())
+                .map_err(|e| Error::Sql(e.strip_backtrace()))?,
+            None => df,
+        };
+        let (state, logical) = df.into_parts();
+        let (mut plan, mut collected) = self.collect(&state, &logical).await;
+        let mut before = Vec::new();
+        if self.budget.spill > 0
+            && state.config().target_partitions() > 1
+            && matches!(collected, Err(Error::Budget(BudgetExceeded::Memory(_))))
+        {
+            before = plan.take().map(|p| table_reads(&p)).unwrap_or_default();
+            if crate::budget::worth_another_run(&state).await {
+                (plan, collected) = self
+                    .collect(&crate::budget::one_partition(&state), &logical)
+                    .await;
             }
-            rows += b.num_rows() as u64;
-            batches.push(b);
         }
-        drop(stream);
+        let (batches, rows, truncated) = collected?;
+        let plan = plan.ok_or_else(|| Error::Engine("a result without a plan".to_string()))?;
+        let mut tables = table_reads(&plan);
+        // What the first run read was read.
+        for (t, b) in tables.iter_mut().zip(before) {
+            t.bytes += b.bytes;
+        }
         let provenance = Provenance {
             request_id: corr.request_id.clone(),
             trace_id: corr.trace_id().to_string(),
             identity,
             subject,
-            tables: table_reads(&plan),
+            tables,
             rows,
             truncated,
-            row_limit: limit,
+            row_limit: self.budget.rows,
             elapsed_ms: started.elapsed().as_millis() as u64,
         };
         Ok(QueryOutput {
-            schema,
+            schema: plan.schema(),
             batches,
             provenance,
         })
+    }
+
+    /// Plan and run `logical`: the plan, for what it read, and the rows up to the limit.
+    async fn collect(
+        &self,
+        state: &datafusion::execution::SessionState,
+        logical: &datafusion::logical_expr::LogicalPlan,
+    ) -> (
+        Option<Arc<dyn ExecutionPlan>>,
+        Result<(Vec<RecordBatch>, u64, bool)>,
+    ) {
+        let plan = match state.create_physical_plan(logical).await {
+            Ok(p) => p,
+            Err(e) => return (None, Err(self.map_err(e))),
+        };
+        let rows = async {
+            let mut stream = execute_stream(plan.clone(), state.task_ctx())?;
+            // The collected rows count against the memory limit like the query's own buffers.
+            let held = MemoryConsumer::new("result").register(&state.runtime_env().memory_pool);
+            let mut size = Held::default();
+            let mut rows = 0u64;
+            let mut batches = Vec::new();
+            while let Some(b) = stream.next().await {
+                let b = b?;
+                let left = self.budget.rows - rows;
+                if (b.num_rows() as u64) > left {
+                    batches.push(b.slice(0, left as usize));
+                    return Ok((batches, self.budget.rows, true));
+                }
+                held.try_grow(size.add(&b))?;
+                rows += b.num_rows() as u64;
+                batches.push(b);
+            }
+            Ok((batches, rows, false))
+        }
+        .await
+        .map_err(|e| self.map_err(e));
+        (Some(plan), rows)
     }
 
     fn map_err(&self, e: datafusion::error::DataFusionError) -> Error {
@@ -256,7 +471,13 @@ impl Lens {
             e.find_root(),
             datafusion::error::DataFusionError::ResourcesExhausted(_)
         ) {
-            return Error::Budget(BudgetExceeded::Memory(self.budget.memory));
+            let text = e.strip_backtrace();
+            tracing::debug!("{text}");
+            return Error::Budget(if out_of_memory(&e) {
+                BudgetExceeded::Memory(self.budget.memory)
+            } else {
+                BudgetExceeded::Spill(self.budget.spill)
+            });
         }
         let msg = e.to_string();
         match Error::from(e) {
@@ -277,15 +498,15 @@ impl Lens {
             return e;
         };
         let mut candidates = Vec::new();
-        if let Ok(nss) = session.list_namespaces().await {
-            for ns in nss.iter().take(50) {
-                if let Ok(ts) = session.list_tables(ns).await {
-                    candidates.extend(
-                        ts.into_iter()
-                            .map(|t| format!("{}.{}", t.namespace.join("."), t.name)),
-                    );
-                }
-            }
+        if let Ok(nss) = session.list_namespaces().await
+            && let Ok(lists) = list_tables(session, &nss[..nss.len().min(50)]).await
+        {
+            candidates.extend(
+                lists
+                    .into_iter()
+                    .flatten()
+                    .map(|t| format!("{}.{}", t.namespace.join("."), t.name)),
+            );
         }
         let short = name.trim_start_matches(&format!("{CATALOG_NAME}."));
         let mut scored: Vec<(usize, String)> = candidates
@@ -314,28 +535,42 @@ impl Lens {
     }
 
     async fn context(&self, session: Arc<CatalogSession>, sql: &str) -> Result<SessionContext> {
-        let lower = sql.to_ascii_lowercase();
-        let listing =
-            lower.contains("information_schema") || lower.trim_start().starts_with("show");
-        let state = self.state(session, listing, None).await?;
+        let listing = if lists_tables(sql) {
+            Listing::read(&session, self.scope.as_deref()).await?
+        } else {
+            Listing::None
+        };
+        let state = self.state(session, listing, None)?;
         Ok(SessionContext::new_with_state(state))
     }
 
     /// The governed session state every query path shares: only the berglens catalog, restricted
     /// scans, no object stores, a memory pool, and — for paths that do not run their own budget
     /// loop — a root operator enforcing the deadline and row cap.
-    async fn state(
+    fn state(
         &self,
         session: Arc<CatalogSession>,
-        listing: bool,
-        budget: Option<crate::budget::BudgetRule>,
+        listing: Listing,
+        budget: Option<crate::budget::BudgetPlanner>,
     ) -> Result<datafusion::execution::SessionState> {
+        let config = SessionConfig::new();
+        let memory = self.budget.memory as usize;
+        let reserve = merge_reserve(memory, config.target_partitions());
         let runtime = RuntimeEnvBuilder::new()
-            .with_memory_pool(Arc::new(FairSpillPool::new(self.budget.memory as usize)))
+            .with_memory_pool(Arc::new(QueryPool::new(memory, reserve)))
             .with_object_store_registry(Arc::new(crate::budget::NoObjectStores))
+            .with_disk_manager_builder(
+                DiskManagerBuilder::default()
+                    .with_mode(match self.budget.spill {
+                        0 => DiskManagerMode::Disabled,
+                        _ => DiskManagerMode::OsTmpDirectory,
+                    })
+                    .with_max_temp_directory_size(self.budget.spill),
+            )
             .build_arc()
             .map_err(|e| Error::Engine(e.to_string()))?;
-        let config = SessionConfig::new()
+        let config = config
+            .with_sort_spill_reservation_bytes(reserve)
             .with_information_schema(true)
             .with_create_default_catalog_and_schema(false)
             .with_default_catalog_and_schema(CATALOG_NAME, "default");
@@ -343,8 +578,8 @@ impl Lens {
             .with_config(config)
             .with_runtime_env(runtime)
             .with_default_features();
-        if let Some(rule) = budget {
-            builder = builder.with_physical_optimizer_rule(Arc::new(rule));
+        if let Some(planner) = budget {
+            builder = builder.with_query_planner(Arc::new(planner));
         }
         let state = builder.build();
         let read = Arc::new(ReadContext {
@@ -353,21 +588,11 @@ impl Lens {
             salt: new_salt(),
             allow_local_files: crate::config::is_loopback(self.catalog.base()),
         });
-        let listing = if listing {
-            let mut all = list_all(&session).await?;
-            for (ns, tables) in all.iter_mut() {
-                tables.retain(|t| self.allows(ns, t));
-            }
-            all.retain(|_, t| !t.is_empty() || self.scope.is_none());
-            Some(all)
-        } else {
-            None
-        };
         state.catalog_list().register_catalog(
             CATALOG_NAME.to_string(),
             Arc::new(LensCatalog {
                 read,
-                listing,
+                listing: Arc::new(listing),
                 loaded: Default::default(),
                 scope: self.scope.clone(),
             }),
@@ -377,24 +602,31 @@ impl Lens {
 
     /// A governed session for one call of a protocol that executes plans itself (Flight SQL):
     /// the caller's identity, restrictions, read-only planning by the caller, memory pool, and a
-    /// root operator failing past the deadline or row cap. The namespace listing is pre-fetched so
-    /// metadata calls see exactly what the caller can see.
+    /// root operator failing past the deadline or row cap, and holding `slot` until its last
+    /// stream ends. The catalog is listed only when a metadata call asks for names, and then
+    /// with exactly what the caller can see. Call it on a multi-threaded Tokio runtime.
     pub async fn session_state(
         &self,
         credential: CatalogCredential,
         corr: Correlation,
+        slot: tokio::sync::OwnedSemaphorePermit,
     ) -> Result<datafusion::execution::SessionState> {
         let deadline = Instant::now() + self.budget.timeout;
         let session = Arc::new(self.catalog.session(credential, corr, deadline).await?);
         self.state(
-            session,
-            true,
-            Some(crate::budget::BudgetRule {
+            session.clone(),
+            Listing::OnDemand {
+                session,
+                scope: self.scope.clone(),
+                read: Default::default(),
+            },
+            Some(crate::budget::BudgetPlanner {
                 deadline,
                 rows: self.budget.rows,
+                spill: self.budget.spill > 0,
+                slot: Arc::new(slot),
             }),
         )
-        .await
     }
 
     /// Load one table under the caller's identity (metadata, restrictions, planning mode).
@@ -423,10 +655,7 @@ impl Lens {
             Some(ns) => vec![ns],
             None => session.list_namespaces().await?,
         };
-        let mut ids = Vec::new();
-        for ns in &nss {
-            ids.extend(session.list_tables(ns).await?);
-        }
+        let ids = list_tables(&session, &nss).await?.into_iter().flatten();
         let session = &session;
         let out = futures::stream::iter(ids)
             .map(|id| async move {
@@ -436,25 +665,41 @@ impl Lens {
                     Err(_) => None,
                 };
                 TableEntry {
+                    sql: table_name(&id.namespace, &id.name).ok(),
                     namespace: id.namespace,
                     name: id.name,
                     restricted,
                 }
             })
-            .buffered(8)
+            .buffered(CONCURRENT_REQUESTS)
             .collect()
             .await;
         Ok(out)
     }
 }
 
-async fn list_all(s: &CatalogSession) -> Result<HashMap<String, Vec<String>>> {
-    let mut out = HashMap::new();
-    for ns in s.list_namespaces().await? {
-        let tables = s.list_tables(&ns).await?;
-        out.insert(ns.join("."), tables.into_iter().map(|t| t.name).collect());
-    }
-    Ok(out)
+/// The tables of each namespace. A namespace the caller may not list, or that is gone by now, has
+/// none: one closed door does not hide the rest of the catalog.
+async fn list_tables(
+    s: &CatalogSession,
+    namespaces: &[Vec<String>],
+) -> Result<Vec<Vec<crate::catalog::wire::TableIdentifierWire>>> {
+    futures::stream::iter(namespaces.to_vec())
+        .map(|ns| async move {
+            match s.list_tables(&ns).await {
+                Err(Error::Forbidden(_) | Error::NamespaceNotFound(_)) => Ok(vec![]),
+                other => other,
+            }
+        })
+        .buffered(CONCURRENT_REQUESTS)
+        .try_collect()
+        .await
+}
+
+/// Whether a statement asks what tables there are; only then is the catalog listed.
+fn lists_tables(sql: &str) -> bool {
+    let sql = sql.to_ascii_lowercase();
+    sql.contains("information_schema") || sql.trim_start().starts_with("show")
 }
 
 fn is_read_only_refusal(msg: &str) -> bool {
@@ -505,6 +750,65 @@ fn edit_distance(a: &str, b: &str) -> usize {
     prev[b.len()]
 }
 
+/// Table names by namespace, as the lens may show them.
+type Names = HashMap<String, Vec<String>>;
+
+/// What a session knows about the catalog's table names.
+#[derive(Debug)]
+enum Listing {
+    /// Nothing: the statement does not ask.
+    None,
+    Read(Names),
+    /// Read when a protocol's metadata call first asks. DataFusion's listing methods are not
+    /// async, so the calling worker thread waits for the catalog.
+    OnDemand {
+        session: Arc<CatalogSession>,
+        scope: Option<Arc<Vec<String>>>,
+        read: OnceLock<Names>,
+    },
+}
+
+impl Listing {
+    async fn read(session: &CatalogSession, scope: Option<&Vec<String>>) -> Result<Self> {
+        Self::names(session, scope).await.map(Self::Read)
+    }
+
+    async fn names(session: &CatalogSession, scope: Option<&Vec<String>>) -> Result<Names> {
+        let scope = scope.map(Vec::as_slice);
+        let namespaces = session.list_namespaces().await?;
+        let tables = list_tables(session, &namespaces).await?;
+        Ok(namespaces
+            .into_iter()
+            .zip(tables)
+            .map(|(ns, tables)| {
+                let mut names: Vec<String> = tables.into_iter().map(|t| t.name).collect();
+                names.retain(|t| allows(scope, &ns, t));
+                (ns.join("."), names)
+            })
+            .filter(|(_, names)| scope.is_none() || !names.is_empty())
+            .collect())
+    }
+
+    fn get(&self) -> Option<&Names> {
+        match self {
+            Self::None => None,
+            Self::Read(names) => Some(names),
+            Self::OnDemand {
+                session,
+                scope,
+                read,
+            } => Some(read.get_or_init(|| {
+                let names = Self::names(session, scope.as_deref());
+                tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(names))
+                    .unwrap_or_else(|e| {
+                        tracing::error!(error = %e, "cannot list the catalog");
+                        Names::new()
+                    })
+            })),
+        }
+    }
+}
+
 /// Tables loaded in this request, keyed by (namespace, name).
 type Loaded = Arc<Mutex<HashMap<(String, String), Arc<dyn TableProvider>>>>;
 
@@ -512,7 +816,7 @@ type Loaded = Arc<Mutex<HashMap<(String, String), Arc<dyn TableProvider>>>>;
 #[derive(Debug)]
 struct LensCatalog {
     read: Arc<ReadContext>,
-    listing: Option<HashMap<String, Vec<String>>>,
+    listing: Arc<Listing>,
     loaded: Loaded,
     scope: Option<Arc<Vec<String>>>,
 }
@@ -530,7 +834,7 @@ impl CatalogProvider for LensCatalog {
     fn schema_names(&self) -> Vec<String> {
         let mut v: Vec<String> = self
             .listing
-            .as_ref()
+            .get()
             .map(|l| l.keys().cloned().collect())
             .unwrap_or_default();
         v.sort();
@@ -542,7 +846,7 @@ impl CatalogProvider for LensCatalog {
             namespace: name.split('.').map(str::to_string).collect(),
             key: name.to_string(),
             read: self.read.clone(),
-            tables: self.listing.as_ref().and_then(|l| l.get(name).cloned()),
+            listing: self.listing.clone(),
             loaded: self.loaded.clone(),
             scope: self.scope.clone(),
         }))
@@ -554,15 +858,21 @@ struct LensSchema {
     namespace: Vec<String>,
     key: String,
     read: Arc<ReadContext>,
-    tables: Option<Vec<String>>,
+    listing: Arc<Listing>,
     loaded: Loaded,
     scope: Option<Arc<Vec<String>>>,
+}
+
+impl LensSchema {
+    fn names(&self) -> Option<&Vec<String>> {
+        self.listing.get()?.get(&self.key)
+    }
 }
 
 #[async_trait]
 impl SchemaProvider for LensSchema {
     fn table_names(&self) -> Vec<String> {
-        self.tables.clone().unwrap_or_default()
+        self.names().cloned().unwrap_or_default()
     }
 
     async fn table(&self, name: &str) -> datafusion::error::Result<Option<Arc<dyn TableProvider>>> {
@@ -616,16 +926,44 @@ impl SchemaProvider for LensSchema {
         Ok(Some(provider))
     }
 
+    /// Every Iceberg table is a base table: `information_schema.tables` need not load each one.
+    async fn table_type(&self, name: &str) -> datafusion::error::Result<Option<TableType>> {
+        Ok(self.table_exist(name).then_some(TableType::Base))
+    }
+
     fn table_exist(&self, name: &str) -> bool {
-        self.tables
-            .as_ref()
-            .is_some_and(|t| t.iter().any(|n| n == name))
+        self.names().is_some_and(|t| t.iter().any(|n| n == name))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_are_quoted_only_where_needed_and_refused_when_ambiguous() {
+        for (ns, name, sql) in [
+            (&["shop"][..], "orders", "shop.orders"),
+            (&["a", "b"], "t", "\"a.b\".t"),
+            (&["shop"], "Orders", "shop.\"Orders\""),
+            (&["shop"], "x@y", "shop.\"x@y\""),
+            (&["shop"], "say \"hi\"", "shop.\"say \"\"hi\"\"\""),
+            (&["shop"], "select", "shop.select"),
+            (&["values"], "where", "\"values\".where"),
+        ] {
+            assert_eq!(table_name(ns, name).unwrap(), sql);
+            let query = format!("SELECT * FROM {sql} AS x WHERE true");
+            let parsed = sqlparser::parser::Parser::parse_sql(
+                &sqlparser::dialect::GenericDialect {},
+                &query,
+            );
+            assert_eq!(parsed.unwrap()[0].to_string(), query);
+        }
+        assert!(table_name(&["a.b"], "t").is_err());
+        assert!(table_name(&["shop"], "").is_err());
+        assert!(table_name::<&str>(&[], "t").is_err());
+        assert!(table_name(&["shop"], "t@snapshot-id=1").is_err());
+    }
 
     #[test]
     fn suggestions_by_edit_distance() {

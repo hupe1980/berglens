@@ -6,7 +6,7 @@
 //! credential can load the table.
 
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
@@ -249,11 +249,7 @@ pub struct Products {
 impl Products {
     /// Load ODPS files: each file path as given, and `*.odps.{yaml,yml}` under directories.
     pub fn load(paths: &[PathBuf]) -> Result<Self> {
-        let mut files = Vec::new();
-        for p in paths {
-            collect(p, &mut files)?;
-        }
-        files.sort();
+        let files = crate::files::collect(paths, "product", &[".odps.yaml", ".odps.yml"])?;
         let mut products = Vec::new();
         let mut ids = HashSet::new();
         for f in files {
@@ -313,30 +309,4 @@ impl Products {
     pub fn is_empty(&self) -> bool {
         self.products.is_empty()
     }
-}
-
-fn collect(p: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
-    let meta = std::fs::metadata(p)
-        .map_err(|e| Error::Config(format!("product path {}: {e}", p.display())))?;
-    if meta.is_dir() {
-        for e in std::fs::read_dir(p)
-            .map_err(|e| Error::Config(format!("{}: {e}", p.display())))?
-            .flatten()
-        {
-            let path = e.path();
-            let name = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            if path.is_dir() {
-                collect(&path, out)?;
-            } else if name.ends_with(".odps.yaml") || name.ends_with(".odps.yml") {
-                out.push(path);
-            }
-        }
-    } else {
-        out.push(p.to_path_buf());
-    }
-    Ok(())
 }

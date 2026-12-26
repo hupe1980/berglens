@@ -6,7 +6,10 @@
 
 use std::ops::ControlFlow;
 
-use sqlparser::ast::{Expr, FunctionArguments, Ident, Visit, VisitMut, Visitor, VisitorMut};
+use sqlparser::ast::{
+    BinaryOperator, CastKind, DataType, Expr, FunctionArguments, Ident, Value, Visit, VisitMut,
+    Visitor, VisitorMut,
+};
 use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::Token;
@@ -274,6 +277,66 @@ pub fn replace_aggregates(e: &mut Expr, f: &mut dyn FnMut(usize) -> Expr) {
     let _ = e.visit(&mut w);
 }
 
+/// Make every `/` in `e` true division, as Ossie defines it: `5 / 2` is `2.5`. Only an integer
+/// dividend needs help, and its type is not known here, so a dividend `a` that may be one becomes
+/// `CASE WHEN FALSE THEN floor(a) ELSE a END`: always `a`, but typed DOUBLE for an integer while
+/// DECIMAL and DOUBLE stay what they are. The engine folds the CASE away.
+pub fn true_division(e: &mut Expr) {
+    struct D;
+    impl VisitorMut for D {
+        type Break = ();
+        fn post_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<()> {
+            divide_truly(e);
+            ControlFlow::Continue(())
+        }
+    }
+    let _ = e.visit(&mut D);
+}
+
+/// [`true_division`] for `e` itself, when it is a `/`.
+pub fn divide_truly(e: &mut Expr) {
+    if let Expr::BinaryOp {
+        left,
+        op: BinaryOperator::Divide,
+        ..
+    } = e
+        && !keeps_fraction(left)
+    {
+        **left = parse(&format!(
+            "CASE WHEN FALSE THEN floor({left}) ELSE {left} END"
+        ))
+        .expect("a printed expression parses");
+    }
+}
+
+/// Whether a number is certainly not an integer type, whatever the types of its columns.
+fn keeps_fraction(e: &Expr) -> bool {
+    match e {
+        Expr::Nested(e) | Expr::UnaryOp { expr: e, .. } => keeps_fraction(e),
+        Expr::BinaryOp { op, left, right } => match op {
+            BinaryOperator::Divide => keeps_fraction(left),
+            BinaryOperator::Plus | BinaryOperator::Minus | BinaryOperator::Multiply => {
+                keeps_fraction(left) || keeps_fraction(right)
+            }
+            _ => false,
+        },
+        Expr::Value(v) => matches!(&v.value, Value::Number(n, _) if n.contains(['.', 'e', 'E'])),
+        Expr::Cast {
+            kind: CastKind::Cast | CastKind::DoubleColon,
+            data_type,
+            ..
+        } => matches!(
+            data_type,
+            DataType::Double(_) | DataType::DoublePrecision | DataType::Float(_) | DataType::Real
+        ),
+        // What `divide_truly` writes.
+        Expr::Case { conditions, .. } => conditions.first().is_some_and(
+            |c| matches!(&c.condition, Expr::Value(v) if v.value == Value::Boolean(false)),
+        ),
+        _ => false,
+    }
+}
+
 /// Wrap in parentheses (keeps precedence when substituting).
 pub fn nested(e: Expr) -> Expr {
     match e {
@@ -314,6 +377,35 @@ mod tests {
         assert!(has_window(&parse("SUM(x) OVER (ORDER BY d)").unwrap()));
         assert!(has_subquery(&parse("x IN (SELECT 1)").unwrap()));
         assert!(!has_aggregate(&parse("upper(name)").unwrap()));
+    }
+
+    #[test]
+    fn integers_divide_truly() {
+        let of = |sql: &str| {
+            let mut e = parse(sql).unwrap();
+            true_division(&mut e);
+            let once = e.to_string();
+            true_division(&mut e);
+            assert_eq!(e.to_string(), once, "applied twice");
+            once
+        };
+        let wrapped = |a: &str| format!("CASE WHEN false THEN FLOOR({a}) ELSE {a} END");
+        assert_eq!(of("a / b"), format!("{} / b", wrapped("a")));
+        assert_eq!(of("a / b / c"), format!("{} / b / c", wrapped("a")));
+        assert_eq!(
+            of("(a / b + 1) / c"),
+            format!("({} / b + 1) / c", wrapped("a"))
+        );
+        assert_eq!(
+            of("SUM(a / b) / COUNT(*)"),
+            format!(
+                "{} / COUNT(*)",
+                wrapped(&format!("SUM({} / b)", wrapped("a")))
+            )
+        );
+        for same in ["1.0 * a / b", "CAST(a AS DOUBLE) / b", "a * b", "a % b"] {
+            assert_eq!(of(same), same);
+        }
     }
 
     #[test]

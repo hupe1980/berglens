@@ -153,7 +153,8 @@ jobs:
       - name: Package
         shell: bash
         run: |
-          name="berglens-${{ github.ref_name }}-${{ matrix.target }}"
+          # A rehearsal runs on a branch, whose name may hold slashes.
+          name="berglens-${GITHUB_REF_NAME//\//-}-${{ matrix.target }}"
           mkdir "$name"
           cp "target/${{ matrix.target }}/release/berglens" README.md LICENSE-APACHE LICENSE-MIT "$name/"
           tar czf "$name.tar.gz" "$name"

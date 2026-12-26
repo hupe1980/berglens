@@ -315,3 +315,168 @@ async fn history_and_errors_notify_nobody() {
         got.lock().unwrap()
     );
 }
+
+/// Service identity, checking every 200 ms.
+fn scheduled(mut c: Config, lake: &Lake) -> Config {
+    lake.policy("svc", Policy::default());
+    c.identity.mode = Some(berglens::config::IdentityMode::Service);
+    c.identity.token = Some(berglens::secret::Secret::new("svc"));
+    c
+}
+
+/// The scheduler is the only check most tables get: a notice that did not arrive is sent again
+/// although the snapshot stays the same.
+#[tokio::test]
+async fn the_scheduler_retries_a_failed_notice() {
+    let lake = Lake::new().await;
+    let (hook, got) = flaky_receiver().await;
+    let dir = tempfile::tempdir().unwrap();
+    let c = scheduled(config(&lake, product(&dir, &hook)), &lake);
+    tokio::spawn(berglens::server::schedule_checks(
+        AppState::new(&c).unwrap(),
+        std::time::Duration::from_millis(200),
+    ));
+    let got = {
+        for _ in 0..100 {
+            if !got.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        settle(&got, 1).await
+    };
+    assert_eq!(got.len(), 1, "{got:?}");
+}
+
+/// A table that could not be read is checked again; a table with two contracts is checked once.
+#[tokio::test]
+async fn the_scheduler_checks_again_after_a_failed_read_and_once_per_table() {
+    let lake = Lake::new().await;
+    let dir = tempfile::tempdir().unwrap();
+    let write = |id: &str| {
+        let path = dir.path().join(format!("{id}.odcs.yaml"));
+        std::fs::write(
+            &path,
+            format!("apiVersion: v3.2.0\nkind: DataContract\nid: {id}\nservers:\n  - {{server: lake, type: iceberg, namespace: sales}}\nschema:\n  - name: orders\n    quality:\n      - {{id: max, type: sql, query: \"SELECT MAX(id) FROM {{object}}\", mustBe: 10}}\n"),
+        )
+        .unwrap();
+        path
+    };
+    let jsonl = dir.path().join("l.jsonl");
+    let mut c = lake.config(None);
+    c.quality.contracts = vec![write("one"), write("two")];
+    c.lineage.jsonl = Some(jsonl.clone());
+    let c = scheduled(c, &lake);
+    // The data file is gone for the first ticks.
+    let (file, _) = lake.orders_data_file().await;
+    let file = file.trim_start_matches("file://").to_string();
+    std::fs::rename(&file, format!("{file}.away")).unwrap();
+    tokio::spawn(berglens::server::schedule_checks(
+        AppState::new(&c).unwrap(),
+        std::time::Duration::from_millis(200),
+    ));
+    let events = || -> Vec<Value> {
+        std::fs::read_to_string(&jsonl)
+            .unwrap_or_default()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    };
+    let count = |kind: &str| events().iter().filter(|e| e["eventType"] == kind).count();
+    let wait = async |kind: &str| {
+        for _ in 0..100 {
+            if count(kind) > 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    };
+    wait("FAIL").await;
+    assert!(
+        count("FAIL") > 0 && count("COMPLETE") == 0,
+        "{:?}",
+        events()
+    );
+    std::fs::rename(format!("{file}.away"), &file).unwrap();
+    wait("COMPLETE").await;
+    tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+    assert_eq!(count("COMPLETE"), 2, "one run per contract, then quiet");
+}
+
+/// Two contracts with a freshness SLA: each runs once per tick, not once per contract and tick.
+#[tokio::test]
+async fn one_run_per_table_and_tick() {
+    let lake = Lake::new().await;
+    let dir = tempfile::tempdir().unwrap();
+    let paths: Vec<_> = ["one", "two"]
+        .iter()
+        .map(|id| {
+            let path = dir.path().join(format!("{id}.odcs.yaml"));
+            std::fs::write(
+                &path,
+                format!("apiVersion: v3.2.0\nkind: DataContract\nid: {id}\nservers:\n  - {{server: lake, type: iceberg, namespace: sales}}\nschema:\n  - name: orders\nslaProperties:\n  - {{property: latency, value: 1, unit: d}}\n"),
+            )
+            .unwrap();
+            path
+        })
+        .collect();
+    let jsonl = dir.path().join("l.jsonl");
+    let mut c = lake.config(None);
+    c.quality.contracts = paths;
+    c.lineage.jsonl = Some(jsonl.clone());
+    let c = scheduled(c, &lake);
+    // One tick only: the next is an hour away.
+    tokio::spawn(berglens::server::schedule_checks(
+        AppState::new(&c).unwrap(),
+        std::time::Duration::from_secs(3600),
+    ));
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    let n = std::fs::read_to_string(&jsonl).unwrap().lines().count();
+    assert_eq!(n, 2, "one event per contract");
+}
+
+/// A contract saved while the snapshot stays the same: checked at once although the next interval is
+/// an hour away, and the owner hears of rules no notice named before.
+#[tokio::test]
+async fn a_changed_contract_is_checked_at_once() {
+    let lake = Lake::new().await;
+    let (hook, got) = receiver().await;
+    let dir = tempfile::tempdir().unwrap();
+    let contract = dir.path().join("orders.odcs.yaml");
+    let write = |rules: &[(&str, u32)]| {
+        let rules: String = rules
+            .iter()
+            .map(|(id, max)| {
+                format!("      - {{id: {id}, type: sql, query: \"SELECT MAX(id) FROM {{object}}\", mustBe: {max}}}\n")
+            })
+            .collect();
+        std::fs::write(
+            &contract,
+            format!("apiVersion: v3.2.0\nkind: DataContract\nid: orders-contract\nservers:\n  - {{server: lake, type: iceberg, namespace: sales}}\nschema:\n  - name: orders\n    quality:\n{rules}"),
+        )
+        .unwrap();
+    };
+    write(&[("right", 10)]);
+    let mut c = config(&lake, product(&dir, &hook));
+    c.quality.contracts = vec![contract.clone()];
+    let c = scheduled(c, &lake);
+    let state = AppState::new(&c).unwrap();
+    tokio::spawn(berglens::server::schedule_checks(
+        state.clone(),
+        std::time::Duration::from_secs(3600),
+    ));
+    tokio::spawn(berglens::server::watch_definitions(
+        state,
+        std::time::Duration::from_millis(100),
+    ));
+    assert!(settle(&got, 1).await.is_empty(), "it passes");
+    write(&[("right", 10), ("wrong", 11)]);
+    assert_eq!(settle(&got, 1).await.len(), 1);
+    // The same rules again: checked, and no news.
+    write(&[("wrong", 11), ("right", 10)]);
+    assert_eq!(settle(&got, 2).await.len(), 1);
+    write(&[("wrong", 11), ("wrong.too", 12)]);
+    let got = settle(&got, 2).await;
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert_eq!(got[1]["failed"].as_array().unwrap().len(), 2, "{got:?}");
+}

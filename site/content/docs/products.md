@@ -1,7 +1,9 @@
 +++
 title = "Data products"
-description = "Publish ODPS data products with berglens: owners, purpose, support channels, and the Iceberg tables behind each output port, checked against their ODCS contracts, for people and AI agents."
+description = "Publish ODPS data products on Apache Iceberg: owners, support channels and output ports, checked against their data contracts."
 weight = 23
+[extra]
+seo_title = "Data products (ODPS) for Apache Iceberg"
 +++
 
 A data product is what a team offers: a purpose, an owner, a place to ask, and the tables you can
@@ -66,7 +68,9 @@ The `text` line is what Slack and Teams incoming webhooks show. Every check path
 CLI, the HTTP API, MCP `check_table` and the scheduler. To keep the channel useful:
 
 - **Once per failure.** A table's failing snapshot under a contract is announced once per
-  process, so a scheduler re-checking a still-broken table stays quiet.
+  process, so a scheduler re-checking a still-broken table stays quiet. Another notice follows only when
+  a rule fails that none has named, for example after the contract changed. A notice your receiver did
+  not accept is sent again: the scheduler repeats the check at its next interval.
 - **Only the table's state.** A check run under read restrictions describes one caller's rows,
   not the table, so it never notifies.
 - **No data.** Rule results only, never sample values.

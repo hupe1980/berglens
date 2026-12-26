@@ -46,5 +46,7 @@ describe("verified questions", () => {
     expect(suggestVerified("revenue region", v).map((s) => s.label)).toEqual(["Revenue by region", "SMB revenue and returns by region"]);
     expect(suggestVerified("returns", v)).toHaveLength(1);
     expect(suggestVerified("select revenue", v)).toEqual([]);
+    const show: VerifiedQuery = { model: "shop", question: "Show revenue by region", query: {} };
+    expect(suggestVerified("show rev", [show])).toHaveLength(1);
   });
 });

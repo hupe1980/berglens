@@ -3,14 +3,17 @@
 
 use std::io::Write;
 
-use arrow::array::RecordBatch;
+use arrow::array::{Array, AsArray, RecordBatch};
+use arrow::datatypes::{DataType, Float64Type, Int64Type, UInt64Type};
+use arrow::util::display::{ArrayFormatter, FormatOptions};
 use arrow::util::pretty::pretty_format_batches;
+use serde_json::{Map, Value, json};
 
 use crate::error::{Error, Result};
 use crate::provenance::Provenance;
 use crate::session::{QueryOutput, TableEntry};
 
-/// Output format.
+/// Output format of rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum Format {
     /// Aligned table with a provenance footer.
@@ -19,6 +22,15 @@ pub enum Format {
     Json,
     /// CSV with a header; provenance on stderr.
     Csv,
+}
+
+/// Output format of a listing or report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum ListFormat {
+    /// For people.
+    Table,
+    /// One JSON object per entry.
+    Json,
 }
 
 /// Write a query result.
@@ -48,24 +60,187 @@ pub fn write_query(
             write!(out, "{}", footer(&q.provenance, color)).map_err(io)?;
         }
         Format::Json => {
-            let mut w = arrow::json::LineDelimitedWriter::new(&mut *out);
-            let refs: Vec<&RecordBatch> = q.batches.iter().collect();
-            w.write_batches(&refs)
-                .map_err(|e| Error::Engine(e.to_string()))?;
-            w.finish().map_err(|e| Error::Engine(e.to_string()))?;
+            let mut seen = std::collections::HashSet::new();
+            let names: Vec<&String> = q.schema.fields().iter().map(|f| f.name()).collect();
+            if let Some(twice) = names.iter().find(|n| !seen.insert(**n)) {
+                return Err(Error::Sql(format!(
+                    "the result has two columns named {twice}, which one JSON object cannot hold: \
+                     alias one (`… as other`) or use --format csv"
+                )));
+            }
+            // Written key by key, so a line keeps the query's column order.
+            for b in &q.batches {
+                for row in rows(b)? {
+                    let line: Vec<String> = names
+                        .iter()
+                        .zip(row)
+                        .map(|(n, v)| format!("{}:{v}", json!(n)))
+                        .collect();
+                    writeln!(out, "{{{}}}", line.join(",")).map_err(io)?;
+                }
+            }
             write!(err, "{}", footer(&q.provenance, color)).map_err(io)?;
         }
         Format::Csv => {
             let mut w = arrow::csv::WriterBuilder::new()
                 .with_header(true)
                 .build(&mut *out);
-            for b in &q.batches {
+            // An empty batch first: the header is there also when no row is.
+            let header = RecordBatch::new_empty(q.schema.clone());
+            for b in std::iter::once(&header).chain(&q.batches) {
                 w.write(b).map_err(|e| Error::Engine(e.to_string()))?;
             }
             write!(err, "{}", footer(&q.provenance, color)).map_err(io)?;
         }
     }
     Ok(())
+}
+
+/// An answer for the HTTP API and MCP: columns in order, each row an array of their values, and
+/// where they came from.
+pub fn answer_json(q: &QueryOutput) -> Result<Value> {
+    let columns: Vec<Value> = q
+        .schema
+        .fields()
+        .iter()
+        .map(|f| json!({"name": f.name(), "type": f.data_type().to_string()}))
+        .collect();
+    let mut all = Vec::new();
+    for b in &q.batches {
+        all.extend(rows(b)?.map(Value::Array));
+    }
+    Ok(json!({"columns": columns, "rows": all, "provenance": q.provenance}))
+}
+
+/// A batch's rows as JSON values.
+fn rows(b: &RecordBatch) -> Result<impl Iterator<Item = Vec<Value>>> {
+    let mut columns = Vec::new();
+    for c in b.columns() {
+        columns.push(values(c.as_ref())?.into_iter());
+    }
+    Ok((0..b.num_rows()).map(move |_| columns.iter_mut().filter_map(Iterator::next).collect()))
+}
+
+/// The largest integer every JSON reader keeps exact (2^53 − 1).
+const SAFE: u64 = (1 << 53) - 1;
+
+/// A column as JSON that says exactly what the engine computed: decimals are strings, as are
+/// integers past ±(2^53 − 1) and floats JSON has no number for (`"NaN"`, `"Infinity"`); lists are
+/// arrays, structs and maps objects; every other type is its text form.
+fn values(a: &dyn Array) -> Result<Vec<Value>> {
+    use DataType as T;
+    let engine = |e: arrow::error::ArrowError| Error::Engine(format!("writing the result: {e}"));
+    let as_type = |t: &DataType| arrow::compute::cast(a, t).map_err(engine);
+    let each = |f: &dyn Fn(usize) -> Result<Value>| -> Result<Vec<Value>> {
+        (0..a.len())
+            .map(|i| if a.is_null(i) { Ok(Value::Null) } else { f(i) })
+            .collect()
+    };
+    let float = |v: f64| match serde_json::Number::from_f64(v) {
+        Some(n) => Value::Number(n),
+        None if v.is_nan() => json!("NaN"),
+        None if v > 0.0 => json!("Infinity"),
+        None => json!("-Infinity"),
+    };
+    match a.data_type() {
+        T::Null => Ok(vec![Value::Null; a.len()]),
+        T::Boolean => {
+            let v = a.as_boolean();
+            each(&|i| Ok(json!(v.value(i))))
+        }
+        T::Int8 | T::Int16 | T::Int32 | T::Int64 => {
+            let v = as_type(&T::Int64)?;
+            let v = v.as_primitive::<Int64Type>();
+            each(&|i| {
+                let n = v.value(i);
+                Ok(if n.unsigned_abs() <= SAFE {
+                    json!(n)
+                } else {
+                    json!(n.to_string())
+                })
+            })
+        }
+        T::UInt8 | T::UInt16 | T::UInt32 | T::UInt64 => {
+            let v = as_type(&T::UInt64)?;
+            let v = v.as_primitive::<UInt64Type>();
+            each(&|i| {
+                let n = v.value(i);
+                Ok(if n <= SAFE {
+                    json!(n)
+                } else {
+                    json!(n.to_string())
+                })
+            })
+        }
+        T::Float64 => {
+            let v = a.as_primitive::<Float64Type>();
+            each(&|i| Ok(float(v.value(i))))
+        }
+        T::Float16 | T::Float32 => {
+            let v = as_type(&T::Float32)?;
+            let v = v.as_primitive::<arrow::datatypes::Float32Type>();
+            // Through its shortest text: 0.1, not 0.10000000149011612.
+            each(&|i| {
+                let v = v.value(i);
+                Ok(float(v.to_string().parse().unwrap_or(f64::from(v))))
+            })
+        }
+        T::List(_) => {
+            let v = a.as_list::<i32>();
+            each(&|i| Ok(Value::Array(values(v.value(i).as_ref())?)))
+        }
+        T::LargeList(_) => {
+            let v = a.as_list::<i64>();
+            each(&|i| Ok(Value::Array(values(v.value(i).as_ref())?)))
+        }
+        T::FixedSizeList(_, _) => {
+            let v = a.as_fixed_size_list();
+            each(&|i| Ok(Value::Array(values(v.value(i).as_ref())?)))
+        }
+        T::Struct(fields) => {
+            let mut columns = Vec::new();
+            for c in a.as_struct().columns() {
+                columns.push(values(c.as_ref())?);
+            }
+            each(&|i| {
+                let mut o = Map::new();
+                for (f, c) in fields.iter().zip(&columns) {
+                    if o.insert(f.name().clone(), c[i].clone()).is_some() {
+                        return Err(Error::Sql(format!(
+                            "a struct in the result has two fields named {}: rename one",
+                            f.name()
+                        )));
+                    }
+                }
+                Ok(Value::Object(o))
+            })
+        }
+        T::Map(_, _) => {
+            let v = a.as_map();
+            each(&|i| {
+                let e = v.value(i);
+                let keys = as_text(e.column(0).as_ref())?;
+                let items = values(e.column(1).as_ref())?;
+                Ok(Value::Object(keys.into_iter().zip(items).collect()))
+            })
+        }
+        T::Dictionary(_, v) => values(as_type(v)?.as_ref()),
+        T::RunEndEncoded(_, v) => values(as_type(v.data_type())?.as_ref()),
+        _ => {
+            let text = as_text(a)?;
+            each(&|i| Ok(json!(text[i])))
+        }
+    }
+}
+
+/// A column's values as text; empty for null.
+fn as_text(a: &dyn Array) -> Result<Vec<String>> {
+    let engine = |e: arrow::error::ArrowError| Error::Engine(format!("writing the result: {e}"));
+    let options = FormatOptions::default().with_display_error(false);
+    let f = ArrayFormatter::try_new(a, &options).map_err(engine)?;
+    (0..a.len())
+        .map(|i| f.value(i).try_to_string().map_err(engine))
+        .collect()
 }
 
 /// The provenance footer: three short lines.
@@ -180,10 +355,10 @@ pub fn write_metrics(
     out: &mut dyn Write,
     metrics: &[crate::semantic::MetricInfo],
     verified: &[crate::semantic::VerifiedListing],
-    format: Format,
+    format: ListFormat,
 ) -> Result<()> {
     let io = |e: std::io::Error| Error::Engine(format!("writing output: {e}"));
-    if format == Format::Json {
+    if format == ListFormat::Json {
         for m in metrics {
             writeln!(out, "{}", serde_json::to_string(m).unwrap()).map_err(io)?;
         }
@@ -255,11 +430,11 @@ pub fn verified_line(v: &crate::semantic::Verified) -> String {
 pub fn write_erasure(
     out: &mut dyn Write,
     e: &crate::erasure::Erasure,
-    format: Format,
+    format: ListFormat,
     color: bool,
 ) -> Result<()> {
     let io = |e: std::io::Error| Error::Engine(format!("writing output: {e}"));
-    if format == Format::Json {
+    if format == ListFormat::Json {
         return writeln!(out, "{}", serde_json::to_string(e).unwrap()).map_err(io);
     }
     let paint = |code: &str, s: &str| {
@@ -331,10 +506,10 @@ pub fn write_products(
     out: &mut dyn Write,
     products: &crate::products::Products,
     contracts: &crate::quality::Contracts,
-    format: Format,
+    format: ListFormat,
 ) -> Result<()> {
     let io = |e: std::io::Error| Error::Engine(format!("writing output: {e}"));
-    if format == Format::Json {
+    if format == ListFormat::Json {
         for p in products.all() {
             let v = serde_json::json!({"product": p, "owners": p.owners(), "output_ports": p.resolve(contracts)});
             writeln!(out, "{v}").map_err(io)?;
@@ -380,15 +555,15 @@ pub fn write_products(
 }
 
 /// Write the table listing.
-pub fn write_tables(out: &mut dyn Write, tables: &[TableEntry], format: Format) -> Result<()> {
+pub fn write_tables(out: &mut dyn Write, tables: &[TableEntry], format: ListFormat) -> Result<()> {
     let io = |e: std::io::Error| Error::Engine(format!("writing output: {e}"));
     match format {
-        Format::Json => {
+        ListFormat::Json => {
             for t in tables {
                 writeln!(out, "{}", serde_json::to_string(t).unwrap()).map_err(io)?;
             }
         }
-        _ => {
+        ListFormat::Table => {
             if tables.is_empty() {
                 writeln!(out, "(no tables visible)").map_err(io)?;
             }
@@ -415,12 +590,12 @@ pub fn write_tables(out: &mut dyn Write, tables: &[TableEntry], format: Format) 
 pub fn write_reports(
     out: &mut dyn Write,
     reports: &[crate::quality::TableReport],
-    format: Format,
+    format: ListFormat,
     color: bool,
 ) -> Result<()> {
     use crate::quality::Status;
     let io = |e: std::io::Error| Error::Engine(format!("writing output: {e}"));
-    if format == Format::Json {
+    if format == ListFormat::Json {
         for r in reports {
             writeln!(out, "{}", serde_json::to_string(r).unwrap()).map_err(io)?;
         }
@@ -518,5 +693,35 @@ mod tests {
     fn byte_units() {
         assert_eq!(bytes(512), "512 B");
         assert_eq!(bytes(1536), "1.5 KiB");
+    }
+
+    #[test]
+    fn values_keep_every_digit() {
+        use arrow::array::*;
+        let json = |a: &dyn Array| Value::Array(values(a).unwrap());
+        assert_eq!(
+            json(&Float32Array::from(vec![0.1, f32::INFINITY])),
+            json!([0.1, "Infinity"])
+        );
+        assert_eq!(
+            json(&UInt64Array::from(vec![Some(SAFE), Some(SAFE + 1), None])),
+            json!([9007199254740991u64, "9007199254740992", null])
+        );
+        assert_eq!(
+            json(&Int64Array::from(vec![-(SAFE as i64), i64::MIN])),
+            json!([-9007199254740991i64, "-9223372036854775808"])
+        );
+        let d: DictionaryArray<arrow::datatypes::Int32Type> =
+            vec!["a", "b", "a"].into_iter().collect();
+        assert_eq!(json(&d), json!(["a", "b", "a"]));
+        assert_eq!(
+            json(&BinaryArray::from(vec![&[1u8, 0xab][..]])),
+            json!(["01ab"])
+        );
+        let mut m = MapBuilder::new(None, StringBuilder::new(), Int64Builder::new());
+        m.keys().append_value("k");
+        m.values().append_value(i64::MAX);
+        m.append(true).unwrap();
+        assert_eq!(json(&m.finish()), json!([{"k": "9223372036854775807"}]));
     }
 }

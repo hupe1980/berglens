@@ -1,11 +1,14 @@
 +++
 title = "The UI"
-description = "berglens's web UI: ask a question in one box and get the answer, the SQL, the tables read and the policy applied; open any table to see its snapshot, policy, schema, contracts and lineage."
+description = "The berglens web UI: ask in plain words or SQL, see the tables read and the policy applied, and check contracts, products and table health."
 weight = 2
+[extra]
+seo_title = "Web UI for Apache Iceberg"
 +++
 
-`berglens serve` includes a web UI at `/ui/`. It has two places, and both show only what the
-catalog lets *you* see — every request carries your token.
+`berglens serve` includes a web UI at `/ui/`. It has four places: Ask, Tables,
+Products and Health. All show only what the catalog lets *you* see: every request carries your token.
+Signing out clears what is on the page.
 
 ## Ask
 
@@ -15,7 +18,7 @@ can be grouped by. Questions an owner [verified](@/docs/metrics.md#verified-quer
 both among the examples and in the suggestions, and typing one exactly runs the checked query. The
 answer is marked *Verified*, with who checked it and when, and comes with a chart when there is one
 dimension and with its provenance: the SQL that ran, the tables and snapshots read, and the policy
-that applied.
+that applied. Numbers are grouped and never rounded: a decimal shows every digit it has.
 
 <figure class="shot">
 <a href="../../screenshots/ask.webp" aria-label="Open the full-size screenshot: Ask: the verified question SMB revenue and returns by region, marked verified, with a bar chart, the tables read and the policy applied">
@@ -76,6 +79,11 @@ The **Erasure check** card takes a condition such as `customer_id = 'C1'` and sh
 snapshot that still holds matching rows, and what keeps it there (see
 [erasure check](@/docs/erasure.md)).
 
+## Products
+
+**Products** lists the [data products](@/docs/products.md): what each is for, who owns it, how to get
+help, and its output ports with their contracts and the tables behind them that you can read.
+
 ## Health
 
 **Health** answers "is anything broken right now?". It checks every table a data contract covers, as
@@ -98,7 +106,10 @@ restrictions give other numbers.
 ## Security
 
 The UI is static files embedded in the binary. It loads nothing from another origin, keeps the token
-in `sessionStorage` only, sends it as an `Authorization` header (never a cookie, so there is no
-CSRF surface) and renders every value as text. Its responses carry a strict Content-Security-Policy,
-`frame-ancestors 'none'` and `nosniff`. A build without the UI (`--no-default-features`) serves a
-page explaining how to build it.
+in `sessionStorage` only, sends it as an `Authorization` header (never a cookie) and renders every value
+as text. Its responses carry a strict Content-Security-Policy, `frame-ancestors 'none'` and `nosniff`.
+The server refuses requests other sites' pages send to it, which matters where no token is needed (see
+[who may call the server](@/docs/configuration.md#who-may-call-the-server)).
+
+`--no-default-features` builds berglens without the UI: there is no `/ui/`. A build from source that has
+the feature on but no built UI (`just ui`) serves a page there that says how to build it.

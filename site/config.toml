@@ -1,13 +1,12 @@
 base_url = "https://hupe1980.github.io/berglens"
 title = "berglens"
-description = "A read-only lens onto Apache Iceberg: SQL, governed metrics (Apache Ossie), data-contract checks (ODCS) and an MCP server for AI agents — over any Iceberg REST catalog, under each caller's identity, honouring the catalog's row filters and column masks."
+description = "Read-only SQL, governed metrics, data contracts and MCP for AI agents over any Apache Iceberg REST catalog, enforcing its row filters and column masks."
 default_language = "en"
 author = "hupe1980"
 
 compile_sass = true
 build_search_index = true
-generate_feeds = true
-feed_filenames = ["atom.xml"]
+generate_feeds = false
 
 # Every page is written as one document; `taxonomies` would add index pages
 # nobody links to.
@@ -50,6 +49,9 @@ og_image = "og.png"
 # The one-line claim the whole site is arranged around.
 tagline = "governed answers from your Iceberg lake"
 
+# The landing page's <title>.
+home_title = "berglens — governed SQL, metrics and MCP for Apache Iceberg"
+
 # Order of the documentation sidebar. Pages carry `weight`, and the groups here
 # name which weights belong together.
 [[extra.nav]]
@@ -58,7 +60,7 @@ pages = ["getting-started", "ui"]
 
 [[extra.nav]]
 title = "Ask"
-pages = ["sql", "metrics", "mcp", "flight-grafana"]
+pages = ["sql", "metrics", "mcp", "flight-grafana", "embedding"]
 
 [[extra.nav]]
 title = "Govern"
@@ -67,3 +69,24 @@ pages = ["restrictions", "identity", "quality", "products", "erasure"]
 [[extra.nav]]
 title = "Run it"
 pages = ["configuration", "operating", "security"]
+
+# Shown on the landing page and, from the same text, as FAQPage structured data.
+[[extra.faq]]
+q = "What is berglens?"
+a = "berglens is a read-only query layer for Apache Iceberg: one Rust binary that answers SQL and metric questions over an Iceberg REST catalog, from a terminal, a web UI, an HTTP API, Arrow Flight SQL and MCP."
+
+[[extra.faq]]
+q = "Which Iceberg catalogs does it work with?"
+a = "Any catalog that implements the Iceberg REST protocol and accepts bearer tokens, such as Polaris, Lakekeeper, Gravitino, Unity Catalog or Nessie."
+
+[[extra.faq]]
+q = "How does it enforce row filters and column masks?"
+a = "The catalog returns them with each table, per caller. berglens applies the row filter and all nine masking actions inside its scan, before any part of the query sees a value. A restriction it cannot apply fails the query."
+
+[[extra.faq]]
+q = "Can AI agents query Iceberg through berglens?"
+a = "Yes, over MCP. Agents get tools for governed metrics and data-contract checks, and SQL only behind its own scope. Every call runs under the user's identity. berglens itself calls no language model."
+
+[[extra.faq]]
+q = "Does it write to my tables?"
+a = "No. Only reads run: INSERT, UPDATE, DELETE and DDL are refused before planning."

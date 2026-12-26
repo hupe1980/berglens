@@ -1,9 +1,9 @@
 [package]
 name = "berglens"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 authors = ["hupe1980"]
-description = "A read-only lens onto Apache Iceberg: governed SQL, metrics, data-contract quality and lineage over any Iceberg REST catalog, honouring the catalog's row filters and column masks"
+description = "Read-only SQL, governed metrics, data contracts and MCP for AI agents over any Apache Iceberg REST catalog, enforcing its row filters and column masks"
 readme = "README.md"
 keywords = ["iceberg", "datafusion", "lakehouse", "governance", "mcp"]
 categories = ["database", "command-line-utilities"]
@@ -24,6 +24,7 @@ include = [
     "/ui/package-lock.json",
     "/ui/tsconfig.json",
     "/ui/vite.config.ts",
+    "/ui/vite.view.config.ts",
     "/README.md",
     "/CHANGELOG.md",
     "/LICENSE-*",
@@ -49,9 +50,13 @@ futures = "0.3"
 async-trait = "0.1"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "form", "stream"] }
 bytes = "1"
+# The metadata and footer cache; the version and feature iceberg already builds.
+moka = { version = "0.12", features = ["future"] }
+# Reads a file's footer to check that it carries field ids; also iceberg's reader.
+parquet = { version = "58", default-features = false, features = ["arrow", "async"] }
 url = "2"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1.0.157", features = ["raw_value"] }
 toml = "0.9"
 clap = { version = "4", features = ["derive", "env"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json", "query"] }
@@ -97,5 +102,5 @@ linker_messages = "allow"
 [profile.release]
 lto = "thin"
 codegen-units = 1
-# 143 MB → 109 MB; panics keep their messages.
+# A quarter smaller; panics keep their messages.
 strip = "symbols"

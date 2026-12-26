@@ -20,8 +20,8 @@ export interface Handlers {
   context: (c: HostContext) => void;
 }
 
-/** Connect to the host; returns the message handler to attach to `window`. */
-export function connect(post: Post, on: Handlers): { handle: (data: unknown) => void; start: () => Promise<void> } {
+/** Connect to the host as `version` of berglens; returns the message handler to attach to `window`. */
+export function connect(post: Post, on: Handlers, version: string): { handle: (data: unknown) => void; start: () => Promise<void> } {
   let next = 0;
   const pending = new Map<number, (result: unknown) => void>();
   const send = (m: Record<string, unknown>) => post({ jsonrpc: "2.0", ...m });
@@ -59,7 +59,7 @@ export function connect(post: Post, on: Handlers): { handle: (data: unknown) => 
   async function start() {
     const r = (await request("ui/initialize", {
       protocolVersion: "2026-01-26",
-      clientInfo: { name: "berglens", version: "0.1.0" },
+      appInfo: { name: "berglens", version },
       appCapabilities: {},
     })) as { hostContext?: HostContext } | undefined;
     on.context(r?.hostContext ?? {});

@@ -9,9 +9,10 @@ describe("MCP app view protocol", () => {
     const { handle, start } = connect((m) => sent.push(m as Record<string, unknown>), {
       result: (r) => results.push(r),
       context: (c) => themes.push(c.theme),
-    });
+    }, "1.2.3");
     const started = start();
-    expect(sent[0]).toMatchObject({ jsonrpc: "2.0", id: 1, method: "ui/initialize", params: { protocolVersion: "2026-01-26" } });
+    expect(sent[0]).toMatchObject({ jsonrpc: "2.0", id: 1, method: "ui/initialize", params: { protocolVersion: "2026-01-26", appInfo: { name: "berglens", version: "1.2.3" }, appCapabilities: {} } });
+    expect(sent[0]!.params).not.toHaveProperty("clientInfo");
     handle({ jsonrpc: "2.0", id: 1, result: { hostContext: { theme: "dark" } } });
     await started;
     expect(sent[1]).toEqual({ jsonrpc: "2.0", method: "ui/notifications/initialized" });

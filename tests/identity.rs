@@ -162,6 +162,8 @@ async fn exchange_forwards_only_the_exchanged_token_and_isolates_callers() {
         loads, 3,
         "one load per request: nothing is cached across identities"
     );
+    let exchanged = rec.iter().filter(|r| r.path == "/idp/token").count();
+    assert_eq!(exchanged, 2, "one exchange per inbound token");
 }
 
 #[tokio::test]

@@ -19,10 +19,13 @@ WORKDIR /etc/berglens
 # HTTP, UI and MCP · Arrow Flight SQL · Prometheus /metrics — each as configured.
 EXPOSE 7070 32010 9464
 
-ENTRYPOINT ["/usr/local/bin/berglens"]
 # On any address other than loopback, serve requires an identity mode: set BERGLENS_IDENTITY (or
-# [identity] in berglens.toml).
-CMD ["serve", "--listen", "0.0.0.0:7070"]
+# [identity] in berglens.toml). Behind a proxy or under a service name, also set BERGLENS_PUBLIC_URL
+# or BERGLENS_ALLOWED_HOSTS: a request for a host this server does not know is refused.
+ENV BERGLENS_LISTEN=0.0.0.0:7070
+
+ENTRYPOINT ["/usr/local/bin/berglens"]
+CMD ["serve"]
 
 LABEL org.opencontainers.image.title="berglens" \
       org.opencontainers.image.description="A read-only lens onto Apache Iceberg: governed SQL, metrics, contracts and MCP" \

@@ -5,19 +5,27 @@
 
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use datafusion::common::config::ConfigOptions;
+use arrow::array::RecordBatch;
 use datafusion::error::{DataFusionError, Result};
+use datafusion::execution::context::QueryPlanner;
 use datafusion::execution::object_store::ObjectStoreRegistry;
-use datafusion::execution::{SendableRecordBatchStream, TaskContext};
+use datafusion::execution::{SendableRecordBatchStream, SessionState, TaskContext};
+use datafusion::logical_expr::LogicalPlan;
 use datafusion::object_store::ObjectStore;
-use datafusion::physical_optimizer::PhysicalOptimizerRule;
+use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
-use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
+use datafusion::physical_plan::{
+    DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, PlanProperties,
+    execute_stream,
+};
+use datafusion::physical_planner::{DefaultPhysicalPlanner, PhysicalPlanner};
 use futures::StreamExt;
+use tokio::sync::OwnedSemaphorePermit;
 use url::Url;
+
+use crate::memory::{QueryPool, out_of_memory};
 
 /// An object-store registry that resolves no URL: DataFusion's own file readers (listing tables,
 /// `COPY`, Substrait `LocalFiles`) have nothing to read from. Iceberg data is read by berglens's
@@ -42,40 +50,72 @@ impl ObjectStoreRegistry for NoObjectStores {
     }
 }
 
-/// A physical optimizer rule that wraps the root of every plan in a [`BudgetExec`].
+/// Plans as DataFusion does, under a [`BudgetExec`].
 #[derive(Debug)]
-pub struct BudgetRule {
+pub struct BudgetPlanner {
     /// Deadline for the whole call.
     pub deadline: Instant,
     /// Row cap; exceeding it fails the call.
     pub rows: u64,
+    /// Whether sorts may spill, so that running them one after the other helps.
+    pub spill: bool,
+    /// The call's place among the queries running at once, given back when its last plan and
+    /// stream are gone.
+    pub slot: Arc<OwnedSemaphorePermit>,
 }
 
-impl PhysicalOptimizerRule for BudgetRule {
-    fn optimize(
+#[async_trait::async_trait]
+impl QueryPlanner for BudgetPlanner {
+    async fn create_physical_plan(
         &self,
-        plan: Arc<dyn ExecutionPlan>,
-        _config: &ConfigOptions,
+        logical: &LogicalPlan,
+        state: &SessionState,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        if plan.downcast_ref::<BudgetExec>().is_some() {
-            return Ok(plan);
+        let planner = DefaultPhysicalPlanner::default();
+        let mut input = planner.create_physical_plan(logical, state).await?;
+        // One stream, which can start again as long as it returned nothing.
+        if input.output_partitioning().partition_count() > 1 {
+            input = Arc::new(CoalescePartitionsExec::new(input));
         }
         Ok(Arc::new(BudgetExec {
-            props: plan.properties().clone(),
-            input: plan,
+            props: input.properties().clone(),
+            input,
             deadline: self.deadline,
             rows: self.rows,
-            seen: Arc::new(AtomicU64::new(0)),
+            again: self
+                .spill
+                .then(|| Arc::new((logical.clone(), one_partition(state)))),
+            slot: self.slot.clone(),
         }))
     }
+}
 
-    fn name(&self) -> &str {
-        "berglens_budget"
-    }
+/// `state`, planning for one partition: one sort of everything needs two batches at a time, where
+/// one for each core may want more memory than there is.
+pub(crate) fn one_partition(state: &SessionState) -> SessionState {
+    let mut state = state.clone();
+    state.config_mut().options_mut().execution.target_partitions = 1;
+    state
+}
 
-    fn schema_check(&self) -> bool {
-        true
+/// Whether running again in [`one_partition`] helps: sorts ran out of memory. Returns once the
+/// operators of the first run, which end on their own, have given theirs back.
+pub(crate) async fn worth_another_run(state: &SessionState) -> bool {
+    let pool = &state.runtime_env().memory_pool;
+    if !pool
+        .downcast_ref::<QueryPool>()
+        .is_some_and(QueryPool::sort_refused)
+    {
+        return false;
     }
+    // A join keeps its rows as long as its plan, which the caller may hold: do not wait for that.
+    for _ in 0..500 {
+        if pool.reserved() == 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    true
 }
 
 /// Fails the stream once the deadline passes or more than `rows` rows were produced.
@@ -85,7 +125,9 @@ pub struct BudgetExec {
     props: Arc<PlanProperties>,
     deadline: Instant,
     rows: u64,
-    seen: Arc<AtomicU64>,
+    /// What to plan again, in one partition, when sorts run out of memory.
+    again: Option<Arc<(LogicalPlan, SessionState)>>,
+    slot: Arc<OwnedSemaphorePermit>,
 }
 
 impl DisplayAs for BudgetExec {
@@ -123,7 +165,8 @@ impl ExecutionPlan for BudgetExec {
             input,
             deadline: self.deadline,
             rows: self.rows,
-            seen: self.seen.clone(),
+            again: self.again.clone(),
+            slot: self.slot.clone(),
         }))
     }
 
@@ -132,43 +175,85 @@ impl ExecutionPlan for BudgetExec {
         partition: usize,
         ctx: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
-        let inner = self.input.execute(partition, ctx)?;
-        let schema = inner.schema();
-        let (deadline, limit, seen) = (
-            tokio::time::Instant::from_std(self.deadline),
-            self.rows,
-            self.seen.clone(),
-        );
-        let stream = futures::stream::unfold(Some(inner), move |st| {
-            let seen = seen.clone();
-            async move {
-                let mut s = st?;
-                match tokio::time::timeout_at(deadline, s.next()).await {
-                    Err(_) => Some((
-                        Err(exceeded(
-                            "query exceeded the time limit (raise budget.timeout)".into(),
-                        )),
-                        None,
-                    )),
-                    Ok(None) => None,
-                    Ok(Some(Err(e))) => Some((Err(e), None)),
-                    Ok(Some(Ok(b))) => {
-                        let total = seen.fetch_add(b.num_rows() as u64, Ordering::Relaxed)
-                            + b.num_rows() as u64;
-                        if total > limit {
-                            Some((
-                                Err(exceeded(format!(
-                                    "query returns more than {limit} rows (raise budget.rows or add LIMIT)"
-                                ))),
-                                None,
-                            ))
-                        } else {
-                            Some((Ok(b), Some(s)))
-                        }
-                    }
-                }
+        let first = self.input.execute(partition, ctx.clone())?;
+        let schema = first.schema();
+        let run = Run {
+            stream: Some(first),
+            seen: 0,
+            deadline: tokio::time::Instant::from_std(self.deadline),
+            rows: self.rows,
+            again: self.again.clone(),
+            ctx,
+            _slot: self.slot.clone(),
+        };
+        let stream = futures::stream::unfold(run, |mut run| async move {
+            let item = run.next().await?;
+            if item.is_err() {
+                run.stream = None;
             }
+            Some((item, run))
         });
         Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))
+    }
+}
+
+/// One execution of a [`BudgetExec`].
+struct Run {
+    /// `None` after an error.
+    stream: Option<SendableRecordBatchStream>,
+    seen: u64,
+    deadline: tokio::time::Instant,
+    rows: u64,
+    again: Option<Arc<(LogicalPlan, SessionState)>>,
+    ctx: Arc<TaskContext>,
+    _slot: Arc<OwnedSemaphorePermit>,
+}
+
+impl Run {
+    async fn next(&mut self) -> Option<Result<RecordBatch>> {
+        let batch = match tokio::time::timeout_at(self.deadline, self.batch()).await {
+            Err(_) => {
+                return Some(Err(exceeded(
+                    "query exceeded the time limit (raise budget.timeout)".into(),
+                )));
+            }
+            Ok(b) => b?,
+        };
+        Some(batch.and_then(|b| {
+            self.seen += b.num_rows() as u64;
+            if self.seen > self.rows {
+                return Err(exceeded(format!(
+                    "query returns more than {} rows (raise budget.rows or add LIMIT)",
+                    self.rows
+                )));
+            }
+            Ok(b)
+        }))
+    }
+
+    async fn batch(&mut self) -> Option<Result<RecordBatch>> {
+        let e = match self.stream.as_mut()?.next().await? {
+            Ok(b) => return Some(Ok(b)),
+            Err(e) => e,
+        };
+        // Rows that were sent cannot be taken back.
+        let again = match self.again.take() {
+            Some(a) if self.seen == 0 && out_of_memory(&e) => a,
+            _ => return Some(Err(e)),
+        };
+        self.stream = None;
+        let (logical, state) = &*again;
+        // `ctx` has the partitions of the first run.
+        if self.ctx.session_config().target_partitions() == 1 || !worth_another_run(state).await {
+            return Some(Err(e));
+        }
+        let planned = DefaultPhysicalPlanner::default()
+            .create_physical_plan(logical, state)
+            .await
+            .and_then(|p| execute_stream(p, state.task_ctx()));
+        match planned {
+            Ok(s) => self.stream.insert(s).next().await,
+            Err(e) => Some(Err(e)),
+        }
     }
 }

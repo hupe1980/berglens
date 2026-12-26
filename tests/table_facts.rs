@@ -45,6 +45,8 @@ async fn table_facts_under_the_callers_identity() {
         json!([["email", "mask-alphanum"]])
     );
     assert!(!t.to_string().contains("EU-SECRET"), "no filter literals");
+    assert_eq!(t["snapshot"]["summary"], Value::Null, "counts of all rows");
+    assert_eq!(t["refs"][0]["records"], Value::Null);
     assert_eq!(t["contracts"][0]["id"], "orders-contract");
     assert_eq!(t["refs"][0]["name"], "main");
 

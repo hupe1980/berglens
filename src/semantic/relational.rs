@@ -11,8 +11,9 @@
 //!   and WHERE, the grouping expressions (`__g{i}`), each measure relation's row identity (its
 //!   primary key) and the fields its measures read;
 //! - `__<n>spine`: the distinct groups;
-//! - per measure, `__<n>m{k}`: the measure over one row per source-row identity per group, and
-//!   `__<n>e{k}`: its empty-input value;
+//! - per measure, `__<n>m{k}`: the measure over one row per source-row identity per group (every
+//!   row, when the FROM is one relation and nothing repeats them), and `__<n>e{k}`: its empty-input
+//!   value;
 //! - the final SELECT: the spine, each measure joined on the group with `IS NOT DISTINCT FROM`.
 //!
 //! Supported: SELECTs over model relations (and plain tables) with any joins, WHERE, GROUP BY
@@ -20,19 +21,23 @@
 //! HAVING and ORDER BY; CTEs that project, rename and filter one relation (views); derived tables
 //! and subqueries, correlated ones by equality keys; set operations; ROLLUP, CUBE and GROUPING
 //! SETS. Anything else with `AGG()` is refused, never answered with plain-SQL semantics.
+//!
+//! `/` in a model's expressions and between measures is true division, as Ossie defines it; the
+//! rest of the statement keeps the engine's.
 
 use std::collections::BTreeMap;
 use std::ops::ControlFlow;
 
 use sqlparser::ast::{
     BinaryOperator, Distinct, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr,
-    ObjectNamePart, OrderByKind, Query, SelectItem, SetExpr, Statement, TableFactor,
-    visit_expressions, visit_expressions_mut,
+    ObjectNamePart, OrderBy, OrderByKind, Query, SelectItem, SetExpr, Statement, TableFactor,
+    WildcardAdditionalOptions, visit_expressions, visit_expressions_mut,
 };
 use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::Parser;
 
 use super::expr::{self, quoted};
+use super::lower::{RowKey, field_expr, table_ref};
 use super::model::{Dataset, Models, norm};
 use crate::error::{Error, Result};
 
@@ -41,6 +46,9 @@ use crate::error::{Error, Result};
 pub struct Expanded {
     /// The SQL that runs.
     pub sql: String,
+    /// The keys it counts rows by. [`crate::session::Lens::sql`] checks them against the caller's
+    /// column masks; running `sql` without that check can undercount.
+    pub row_keys: Vec<RowKey>,
 }
 
 fn refuse(code: &'static str, message: impl Into<String>) -> Error {
@@ -133,6 +141,7 @@ pub fn expand(models: &Models, sql: &str, catalog: &str) -> Result<Option<Expand
         return Err(unsupported("a statement other than SELECT"));
     };
     NEXT.with(|n| n.set(0)); // deterministic names for the same statement
+    KEYS.with(|k| k.borrow_mut().clear());
     let views;
     let models = if query.with.is_some() {
         views = with_views(models, &mut query)?;
@@ -142,6 +151,7 @@ pub fn expand(models: &Models, sql: &str, catalog: &str) -> Result<Option<Expand
     };
     Ok(Some(Expanded {
         sql: expand_query(models, *query, catalog)?,
+        row_keys: KEYS.with(|k| k.take()),
     }))
 }
 
@@ -160,27 +170,73 @@ fn with_views(models: &Models, query: &mut Query) -> Result<Models> {
     let mut views: Vec<Dataset> = Vec::new();
     for cte in &with.cte_tables {
         let name = expr::norm_ident(&cte.alias.name);
+        let taken = |alias: &str, by: &str| {
+            refuse(
+                "E_NAME_COLLISION",
+                format!("the CTE {name}: {alias} is already the name of {by}; choose another"),
+            )
+        };
+        if views.iter().any(|v| norm(&v.name) == name) {
+            return Err(taken(&name, "a CTE"));
+        }
         let shape = || {
             unsupported(&format!(
                 "the CTE {name}: a CTE with measures is a projection, rename and filter of one model relation"
             ))
         };
-        let SetExpr::Select(sel) = &*cte.query.body else {
+        // Taken apart field by field: a clause this does not name is one it would drop.
+        let Query {
+            with: None,
+            body,
+            order_by: None,
+            limit_clause: None,
+            fetch: None,
+            locks,
+            for_clause: None,
+            settings: None,
+            format_clause: None,
+            pipe_operators,
+        } = &*cte.query
+        else {
             return Err(shape());
         };
-        if cte.query.with.is_some()
-            || sel.from.len() != 1
-            || !sel.from[0].joins.is_empty()
+        let SetExpr::Select(sel) = &**body else {
+            return Err(shape());
+        };
+        let [one] = sel.from.as_slice() else {
+            return Err(shape());
+        };
+        let TableFactor::Table {
+            name: from,
+            alias: from_alias,
+            args: None,
+            with_hints,
+            version: None,
+            with_ordinality: false,
+            partitions,
+            json_path: None,
+            sample: None,
+            index_hints,
+        } = &one.relation
+        else {
+            return Err(shape());
+        };
+        if !locks.is_empty()
+            || !pipe_operators.is_empty()
+            || !cte.alias.columns.is_empty()
+            || !one.joins.is_empty()
+            || !with_hints.is_empty()
+            || !partitions.is_empty()
+            || !index_hints.is_empty()
+            || from_alias.as_ref().is_some_and(|a| !a.columns.is_empty())
             || sel.distinct.is_some()
             || sel.having.is_some()
-            || !matches!(&sel.group_by, GroupByExpr::Expressions(g, _) if g.is_empty())
+            || !matches!(&sel.group_by, GroupByExpr::Expressions(g, m) if g.is_empty() && m.is_empty())
+            || beyond_grouping(sel)
             || has_agg(&*cte.query)
         {
             return Err(shape());
         }
-        let TableFactor::Table { name: from, .. } = &sel.from[0].relation else {
-            return Err(shape());
-        };
         let base: Dataset = match model_relation(models, from) {
             Some(ds) => ds.clone(),
             None => {
@@ -197,7 +253,11 @@ fn with_views(models: &Models, query: &mut Query) -> Result<Models> {
         view.name = name.clone();
         for item in &sel.projection {
             let (e, alias) = match item {
-                SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..) => continue,
+                SelectItem::Wildcard(o) | SelectItem::QualifiedWildcard(_, o)
+                    if *o == WildcardAdditionalOptions::default() =>
+                {
+                    continue;
+                }
                 SelectItem::UnnamedExpr(e) => (e, None),
                 SelectItem::ExprWithAlias { expr, alias } => (expr, Some(expr::norm_ident(alias))),
                 _ => return Err(shape()),
@@ -208,6 +268,10 @@ fn with_views(models: &Models, query: &mut Query) -> Result<Models> {
             let Some(alias) = alias.filter(|a| *a != col) else {
                 continue;
             };
+            // A measure reads the dataset's fields by name: a second meaning would change it.
+            if view.field(&alias).is_some() || view.metric(&alias).is_some() {
+                return Err(taken(&alias, "a field or measure"));
+            }
             if let Some(f) = base.field(&col) {
                 let mut f = f.clone();
                 f.name = alias;
@@ -227,8 +291,11 @@ fn with_views(models: &Models, query: &mut Query) -> Result<Models> {
             }
         }
         if let Some(w) = &sel.selection {
-            if has_agg(w) {
-                return Err(shape());
+            // A subquery's names are its own; here they would be taken for the dataset's.
+            if expr::has_subquery(w) {
+                return Err(unsupported(&format!(
+                    "a subquery in the WHERE of the CTE {name}: filter the statement that reads it"
+                )));
             }
             // In field-name terms, so it carries through later views.
             let mut w = w.clone();
@@ -276,7 +343,7 @@ fn with_views(models: &Models, query: &mut Query) -> Result<Models> {
 
 /// A dataset's source, with a view's row filter applied, as a FROM item.
 fn filtered_source(ds: &Dataset, catalog: &str) -> Result<String> {
-    let source = super::lower::source_sql(ds, catalog);
+    let source = table_ref(ds, catalog);
     if ds.row_filter.is_empty() {
         return Ok(source);
     }
@@ -286,7 +353,7 @@ fn filtered_source(ds: &Dataset, catalog: &str) -> Result<String> {
         expr::rewrite_references(&mut e, &mut |p| {
             let name = p.last().cloned().unwrap_or_default();
             match ds.field(&name) {
-                Some(fl) => super::lower::field_sql(ds, fl).map_err(|e| e.message),
+                Some(fl) => field_expr(ds, fl).map_err(|e| e.message),
                 None => Err(format!("{name} is not a field of {}", ds.name)),
             }
         })
@@ -303,6 +370,8 @@ fn filtered_source(ds: &Dataset, catalog: &str) -> Result<String> {
 
 thread_local! {
     static NEXT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The keys the statement being expanded counts rows by, nested expansions included.
+    static KEYS: std::cell::RefCell<Vec<RowKey>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 fn next_id() -> usize {
@@ -347,28 +416,89 @@ fn model_relation<'m>(
         .dataset(d)
 }
 
-/// `SELECT <fields> FROM <source>`: a dataset as a plain relation of its fields.
-fn dataset_select(ds: &Dataset, catalog: &str) -> Result<String> {
-    let fields: Vec<String> = ds
-        .fields
-        .iter()
-        .map(|f| {
-            super::lower::field_sql(ds, f)
-                .map(|e| format!("{e} AS {}", quoted(&norm(&f.name))))
-                .map_err(Error::from)
-        })
-        .collect::<Result<_>>()?;
-    if fields.is_empty() {
+/// `SELECT <fields> FROM <source>`: a dataset as a plain relation of its fields, `extra` after them.
+fn dataset_select(ds: &Dataset, extra: &str, catalog: &str) -> Result<String> {
+    if ds.fields.is_empty() {
         return Err(refuse(
             "E_INVALID_QUERY",
             format!("dataset {} has no fields", ds.name),
         ));
     }
+    let fields: Vec<String> = ds
+        .fields
+        .iter()
+        .map(|f| {
+            Ok(format!(
+                "{} AS {}",
+                field_expr(ds, f)?,
+                quoted(&norm(&f.name))
+            ))
+        })
+        .collect::<Result<_>>()?;
     Ok(format!(
-        "SELECT {} FROM {}",
+        "SELECT {}{extra} FROM {}",
         fields.join(", "),
         filtered_source(ds, catalog)?
     ))
+}
+
+/// Clauses beyond the select list, FROM, WHERE, GROUP BY, HAVING and DISTINCT: nothing here carries
+/// them, so a SELECT with one is refused.
+fn beyond_grouping(s: &sqlparser::ast::Select) -> bool {
+    s.qualify.is_some()
+        || s.top.is_some()
+        || s.prewhere.is_some()
+        || s.into.is_some()
+        || s.exclude.is_some()
+        || s.value_table_mode.is_some()
+        || s.select_modifiers.is_some()
+        || !s.named_window.is_empty()
+        || !s.lateral_views.is_empty()
+        || !s.connect_by.is_empty()
+        || !s.sort_by.is_empty()
+        || !s.cluster_by.is_empty()
+        || !s.distribute_by.is_empty()
+}
+
+/// Make `/` between measures true division, before the measures are replaced. An unnamed select
+/// item keeps the name its text gave it.
+fn divide_measures(select: &mut sqlparser::ast::Select, order_by: Option<&mut OrderBy>) {
+    fn fix(node: &mut impl sqlparser::ast::VisitMut) {
+        let _ = visit_expressions_mut(node, |e| {
+            if matches!(
+                e,
+                Expr::BinaryOp {
+                    op: BinaryOperator::Divide,
+                    ..
+                }
+            ) && has_agg(&*e)
+            {
+                expr::divide_truly(e);
+            }
+            ControlFlow::<()>::Continue(())
+        });
+    }
+    for item in &mut select.projection {
+        if let SelectItem::UnnamedExpr(e) = item {
+            let mut new = e.clone();
+            fix(&mut new);
+            if new != *e {
+                let alias = quoted(&e.to_string());
+                *item = SelectItem::ExprWithAlias { expr: new, alias };
+            }
+        } else {
+            fix(item);
+        }
+    }
+    if let Some(h) = &mut select.having {
+        fix(h);
+    }
+    if let Some(w) = &mut select.selection {
+        fix(w);
+    }
+    if let Some(o) = order_by {
+        fix(o);
+    }
 }
 
 /// A query: a SELECT is expanded (after its subqueries); each side of a set operation on its own.
@@ -378,6 +508,7 @@ fn expand_query(models: &Models, mut query: Query, catalog: &str) -> Result<Stri
     }
     match &mut *query.body {
         SetExpr::Select(select) => {
+            divide_measures(select, query.order_by.as_mut());
             prepare(select, models, catalog)?;
             let sub_in_order = query.order_by.as_ref().is_some_and(|ob| {
                 visit_expressions(ob, |e| match e {
@@ -461,7 +592,10 @@ fn inline_from(select: &mut sqlparser::ast::Select, models: &Models, catalog: &s
                         Some(a) => a.name.to_string(),
                         None => quoted(&norm(&ds.name)).to_string(),
                     };
-                    *t = factor(&format!("({})", dataset_select(ds, catalog)?), &alias_sql)?;
+                    *t = factor(
+                        &format!("({})", dataset_select(ds, "", catalog)?),
+                        &alias_sql,
+                    )?;
                 }
             }
         }
@@ -926,19 +1060,7 @@ fn expand_select(models: &Models, mut query: Query, catalog: &str) -> Result<Str
         return Err(unsupported("a nested query"));
     };
     // Clauses the expansion does not carry are refused, never silently dropped.
-    if select.qualify.is_some()
-        || select.top.is_some()
-        || select.prewhere.is_some()
-        || select.into.is_some()
-        || !select.named_window.is_empty()
-        || !select.lateral_views.is_empty()
-        || !select.connect_by.is_empty()
-        || !select.sort_by.is_empty()
-        || !select.cluster_by.is_empty()
-        || !select.distribute_by.is_empty()
-        || fetch.is_some()
-        || !locks.is_empty()
-    {
+    if beyond_grouping(select) || fetch.is_some() || !locks.is_empty() {
         return Err(unsupported(
             "QUALIFY, TOP, FETCH, WINDOW, INTO and other clauses beyond WHERE, GROUP BY, HAVING, ORDER BY and LIMIT",
         ));
@@ -961,25 +1083,16 @@ fn expand_select(models: &Models, mut query: Query, catalog: &str) -> Result<Str
         tables.push(&twj.relation);
         tables.extend(twj.joins.iter().map(|j| &j.relation));
     }
+    let tables_in_from = tables.len();
     let mut replace: Vec<(usize, TableFactor)> = Vec::new();
     for (i, t) in tables.iter().enumerate() {
         match t {
             TableFactor::Table {
                 name, alias, args, ..
             } if args.is_none() => {
-                let parts: Vec<String> = name
-                    .0
-                    .iter()
-                    .map(|p| match p {
-                        ObjectNamePart::Identifier(id) => expr::norm_ident(id),
-                        other => other.to_string(),
-                    })
-                    .collect();
-                let [m, d] = parts.as_slice() else { continue };
-                let Some(model) = models.all().iter().find(|x| norm(&x.name) == *m) else {
+                let Some(ds) = model_relation(models, name) else {
                     continue;
                 };
-                let Some(ds) = model.dataset(d) else { continue };
                 let alias_sql = match alias {
                     Some(a) => a.name.to_string(),
                     None => quoted(&norm(&ds.name)).to_string(),
@@ -994,28 +1107,12 @@ fn expand_select(models: &Models, mut query: Query, catalog: &str) -> Result<Str
                     ));
                 }
                 let cte = format!("__{id}ds{}", rels.len());
-                let fields: Vec<String> = ds
-                    .fields
-                    .iter()
-                    .map(|f| {
-                        super::lower::field_sql(ds, f)
-                            .map(|e| format!("{e} AS {}", quoted(&norm(&f.name))))
-                            .map_err(Error::from)
-                    })
-                    .collect::<Result<_>>()?;
-                if fields.is_empty() {
-                    return Err(refuse(
-                        "E_INVALID_QUERY",
-                        format!("dataset {}.{} has no fields", model.name, ds.name),
-                    ));
-                }
                 // `__present` is TRUE on every source row: it tells a real row (whatever its key
                 // values) from the NULL padding of an outer join.
                 ctes.push(format!(
-                    "{} AS (SELECT {}, TRUE AS \"__present\" FROM {})",
+                    "{} AS ({})",
                     quoted(&cte),
-                    fields.join(", "),
-                    filtered_source(ds, catalog)?
+                    dataset_select(ds, ", TRUE AS \"__present\"", catalog)?
                 ));
                 replace.push((i, factor(&quoted(&cte).to_string(), &alias_sql)?));
                 rels.push(Rel {
@@ -1225,6 +1322,8 @@ fn expand_select(models: &Models, mut query: Query, catalog: &str) -> Result<Str
         }
     }
 
+    // One relation and no join: every source row is there once, so its key is not needed.
+    let single = tables_in_from == 1;
     // __joined: groups, identities and the fields measures read.
     let mut joined: Vec<String> = groups
         .iter()
@@ -1247,8 +1346,15 @@ fn expand_select(models: &Models, mut query: Query, catalog: &str) -> Result<Str
                 ),
             ));
         }
-        let keys: Vec<String> = r.ds.primary_key.iter().map(|k| norm(k)).collect();
-        identity.entry(*ri).or_insert(keys);
+        if let std::collections::btree_map::Entry::Vacant(v) = identity.entry(*ri) {
+            v.insert(if single {
+                vec![]
+            } else {
+                let key = RowKey::of(r.ds)?;
+                KEYS.with(|k| k.borrow_mut().push(key));
+                r.ds.primary_key.iter().map(|k| norm(k)).collect()
+            });
+        }
         let m = r.ds.metric(metric).expect("checked");
         let mut e = expr::parse(m.expression.portable().unwrap_or_default()).map_err(|x| {
             refuse(
@@ -1256,6 +1362,7 @@ fn expand_select(models: &Models, mut query: Query, catalog: &str) -> Result<Str
                 format!("metric {}.{}: {x}", r.ds.name, m.name),
             )
         })?;
+        expr::true_division(&mut e);
         let mut read = Vec::new();
         expr::rewrite_references(&mut e, &mut |p| {
             let name = p.last().cloned().unwrap_or_default();
@@ -1338,11 +1445,12 @@ fn expand_select(models: &Models, mut query: Query, catalog: &str) -> Result<Str
             .into_iter()
             .flatten()
             .map(|f| {
-                format!(
-                    "FIRST_VALUE(\"__{id}joined\".{}) AS {}",
-                    quoted(&format!("__f{ri}_{f}")),
-                    quoted(f)
-                )
+                let c = format!("\"__{id}joined\".{}", quoted(&format!("__f{ri}_{f}")));
+                if single {
+                    format!("{c} AS {}", quoted(f))
+                } else {
+                    format!("FIRST_VALUE({c}) AS {}", quoted(f))
+                }
             })
             .collect();
         let mut inner_cols: Vec<String> = gcols
@@ -1359,12 +1467,14 @@ fn expand_select(models: &Models, mut query: Query, catalog: &str) -> Result<Str
             .collect();
         by.extend(key_cols.iter().cloned());
         // One row per source-row identity per group; rows from no source row (NULL-padded) drop out.
-        let dedup = format!(
-            "SELECT {} FROM \"__{id}joined\" WHERE \"__{id}joined\".{} IS NOT NULL GROUP BY {}",
+        let mut dedup = format!(
+            "SELECT {} FROM \"__{id}joined\" WHERE \"__{id}joined\".{} IS NOT NULL",
             inner_cols.join(", "),
             quoted(&format!("__p{ri}")),
-            by.join(", ")
         );
+        if !single {
+            dedup.push_str(&format!(" GROUP BY {}", by.join(", ")));
+        }
         let value = &metric_sql[k];
         if groups.is_empty() {
             with.push(format!(

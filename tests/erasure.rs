@@ -155,3 +155,27 @@ async fn branch_retention_decides_expiry() {
         "audit keeps it ten days, not the table's one second: {until}"
     );
 }
+
+/// A delete file hides rows from queries; the data files still hold them.
+#[tokio::test]
+async fn delete_files_are_no_erasure() {
+    let lake = Lake::new().await;
+    lake.set_summary("sales", "events", "total-delete-files", "1");
+    let e = erasure(&lake, None, "id = 99").await;
+    assert!(e.present_in.is_empty() && !e.erased, "{e:?}");
+    assert!(
+        e.caveat.as_deref().unwrap().contains("delete files"),
+        "{e:?}"
+    );
+
+    // Neither is a snapshot that does not say whether it has any.
+    let lake = Lake::new().await;
+    lake.edit_metadata("sales", "events", |md| {
+        md["snapshots"][0]["summary"]
+            .as_object_mut()
+            .unwrap()
+            .remove("total-delete-files");
+    });
+    let e = erasure(&lake, None, "id = 99").await;
+    assert!(!e.erased && e.caveat.is_some(), "{e:?}");
+}

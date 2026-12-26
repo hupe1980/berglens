@@ -1,4 +1,5 @@
-// Entry of the MCP app view (ui://berglens/answer): inlined into one HTML page by the server.
+// Entry of the MCP app view (ui://berglens/answer): inlined into one HTML page by the
+// server, which writes its version on the root element.
 import { mount } from "svelte";
 import "../tokens.css";
 import View from "./View.svelte";
@@ -10,7 +11,7 @@ mount(View, { target: document.getElementById("app")!, props });
 const { handle, start } = connect((m) => window.parent.postMessage(m, "*"), {
   result: (r) => (props.result = r),
   context: (c) => applyContext(document.documentElement, c),
-});
+}, document.documentElement.dataset.version ?? "");
 window.addEventListener("message", (e) => {
   if (e.source === window.parent) handle(e.data);
 });

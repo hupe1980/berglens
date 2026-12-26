@@ -131,7 +131,11 @@ async fn one_server_per_purpose() {
     );
 
     let (_, _, l) = rpc(&base, "/mcp/ops", &ann, "tools/list", json!({})).await;
-    assert_eq!(names(&l), ["check_table", "query_sql"], "{l}");
+    assert_eq!(
+        names(&l),
+        ["check_table", "last_publishable", "query_sql"],
+        "{l}"
+    );
     let check = &l["result"]["tools"][0]["inputSchema"]["properties"]["table"]["enum"];
     assert_eq!(check, &json!(["sales.events", "sales.orders"]));
 
@@ -159,10 +163,8 @@ async fn one_server_per_purpose() {
         call("check_table", json!({"table": "sales.orders"})),
     )
     .await;
-    assert_eq!(
-        r["result"]["structuredContent"]["error"]["code"], "unknown-tool",
-        "{r}"
-    );
+    assert_eq!(r["error"]["code"], -32602, "{r}");
+    assert_eq!(r["error"]["message"], "Unknown tool: check_table");
 }
 
 /// A server's scope is checked on every request.
@@ -290,7 +292,7 @@ async fn tool_lists_follow_the_callers_access() {
     let (_, _, l) = rpc(&base, "/mcp/ops", &hid, "tools/list", json!({})).await;
     assert_eq!(
         names(&l),
-        ["check_table"],
+        ["check_table", "last_publishable"],
         "no berglens:sql, no query_sql: {l}"
     );
     assert_eq!(
@@ -490,4 +492,124 @@ async fn no_token_no_error_code() {
         www.contains("resource_metadata=") && !www.contains("error="),
         "{www}"
     );
+}
+
+/// Arguments a tool does not know, or of another type, are refused: a verdict on `main` is no
+/// answer to a question about a branch.
+#[tokio::test]
+async fn arguments_are_checked_before_a_tool_runs() {
+    let lake = Lake::new().await;
+    lake.policy("exchanged-ann", Policy::default());
+    let base = spawn_state(AppState::new(&config(&lake)).unwrap()).await;
+    let ann = token_with_scope(
+        &lake.issuer(),
+        AUDIENCE,
+        "ann",
+        300,
+        "berglens:ops berglens:sql",
+    );
+    for (server, tool, args, says) in [
+        (
+            "ops",
+            "check_table",
+            json!({"table": "sales.events", "ref": 8227397038052490215i64}),
+            "expected a string",
+        ),
+        (
+            "ops",
+            "check_table",
+            json!({"table": "sales.events", "reference": "audit"}),
+            "unknown field `reference`",
+        ),
+        (
+            "ops",
+            "query_sql",
+            json!({"sql": "select 1", "limit": 1}),
+            "unknown field `limit`",
+        ),
+        (
+            "finance",
+            "list_metrics",
+            json!({"modle": "shop"}),
+            "unknown field `modle`",
+        ),
+        ("finance", "search", json!({}), "missing field `query`"),
+    ] {
+        let (_, _, r) = rpc(
+            &base,
+            &format!("/mcp/{server}"),
+            &ann,
+            "tools/call",
+            call(tool, args.clone()),
+        )
+        .await;
+        assert_eq!(r["result"]["isError"], true, "{tool} {args}: {r}");
+        let e = &r["result"]["structuredContent"]["error"];
+        assert_eq!(e["code"], "invalid-arguments", "{r}");
+        assert!(e["message"].as_str().unwrap().contains(says), "{r}");
+    }
+}
+
+/// The newest passing snapshot is its own tool, whose answer has the shape it declares.
+#[tokio::test]
+async fn last_publishable_answers_in_its_declared_shape() {
+    let lake = Lake::new().await;
+    lake.policy("exchanged-ann", Policy::default());
+    let base = spawn_state(AppState::new(&config(&lake)).unwrap()).await;
+    let ann = token_with_scope(&lake.issuer(), AUDIENCE, "ann", 300, "berglens:ops");
+    let (_, _, l) = rpc(&base, "/mcp/ops", &ann, "tools/list", json!({})).await;
+    assert_eq!(names(&l), ["check_table", "last_publishable"], "{l}");
+    let schema = &l["result"]["tools"][1]["outputSchema"];
+    let (_, _, r) = rpc(
+        &base,
+        "/mcp/ops",
+        &ann,
+        "tools/call",
+        call("last_publishable", json!({"table": "sales.events"})),
+    )
+    .await;
+    let v = r["result"]["structuredContent"].as_object().unwrap();
+    for k in schema["required"].as_array().unwrap() {
+        assert!(v.contains_key(k.as_str().unwrap()), "{k}: {r}");
+    }
+    for k in v.keys() {
+        assert!(schema["properties"][k].is_object(), "{k} is not declared");
+    }
+    assert!(
+        v["read_as"]
+            .as_str()
+            .unwrap()
+            .starts_with(r#""sales"."events@snapshot-id="#),
+        "{r}"
+    );
+}
+
+/// What `tools/list` hides, `tools/call` refuses.
+#[tokio::test]
+async fn hidden_metric_tools_tell_nothing_when_called() {
+    let lake = Lake::new().await;
+    let sources = ["customers", "orders", "returns", "visits"];
+    lake.policy(
+        "exchanged-out",
+        Policy {
+            hidden: sources.iter().map(|t| format!("shop.{t}")).collect(),
+            ..Default::default()
+        },
+    );
+    let base = spawn_state(AppState::new(&config(&lake)).unwrap()).await;
+    let out = token(&lake.issuer(), AUDIENCE, "out", 300);
+    let (_, _, l) = rpc(&base, "/mcp/finance", &out, "tools/list", json!({})).await;
+    assert!(names(&l).is_empty(), "{l}");
+    for (tool, args) in [
+        ("list_metrics", json!({})),
+        ("search", json!({"query": "revenue"})),
+        ("explain", json!({"metrics": ["orders.total_revenue"]})),
+    ] {
+        let (_, _, r) = rpc(&base, "/mcp/finance", &out, "tools/call", call(tool, args)).await;
+        assert_eq!(
+            r["result"]["structuredContent"]["error"]["code"], "forbidden",
+            "{tool}: {r}"
+        );
+        assert!(!r.to_string().contains("total_revenue"), "{tool}: {r}");
+    }
 }

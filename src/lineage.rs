@@ -1,8 +1,11 @@
 //! OpenLineage events for quality runs, and where they go.
 //!
 //! One `RunEvent` per checked table (spec 2-0-2): the run id is the report's run id, the job is
-//! `quality.<contract>`, and the input dataset carries the snapshot as `datasetVersion` and the
-//! results as `dataQualityAssertions` — aggregates only, never sample values.
+//! `quality.<contract>`, and the input dataset carries the snapshot as `datasetVersion` (with the
+//! branch or tag asked for as `ref`) and the results as `dataQualityAssertions` — aggregates only,
+//! never sample values. Only reports that describe the table itself are events: a restricted
+//! caller's numbers, or a table they cannot load, say nothing about it. A rule that could not run
+//! makes the run a `FAIL` and is no assertion.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -28,7 +31,7 @@ pub fn run_event(report: &TableReport, namespace: &str, dataset_namespace: &str)
     let assertions: Vec<Value> = report
         .results
         .iter()
-        .filter(|r| r.status != Status::Skipped)
+        .filter(|r| matches!(r.status, Status::Passed | Status::Failed))
         .map(|r| {
             let mut a = json!({
                 "assertion": r.rule,
@@ -52,6 +55,9 @@ pub fn run_event(report: &TableReport, namespace: &str, dataset_namespace: &str)
     if let Some(s) = report.snapshot_id {
         facets["version"] =
             json!({"_producer": PRODUCER, "_schemaURL": VERSION, "datasetVersion": s.to_string()});
+        if let Some(r) = &report.reference {
+            facets["version"]["ref"] = json!(r);
+        }
     }
     json!({
         "eventType": if errored { "FAIL" } else { "COMPLETE" },
@@ -112,9 +118,9 @@ impl Sinks {
         self.jsonl.is_some() || self.url.is_some()
     }
 
-    /// Emit one event per report. Sink failures are logged, never fail the run.
+    /// Emit one event per report that describes its table. Sink failures are logged, never fail the run.
     pub async fn emit(&self, reports: &[TableReport], dataset_namespace: &str) {
-        for r in reports {
+        for r in reports.iter().filter(|r| r.describes_table) {
             let ev = run_event(r, &self.namespace, dataset_namespace);
             if let Some((path, lock)) = &self.jsonl {
                 let _g = lock.lock().unwrap();

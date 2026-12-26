@@ -1,7 +1,9 @@
 +++
 title = "Metrics (Apache Ossie)"
-description = "Define metrics once in an Apache Ossie semantic model and ask berglens for them by name: wide-table semantics, automatic joins without double counting, and precise error codes instead of guesses."
+description = "Define metrics once in Apache Ossie and query them by name: automatic joins, no double counting, and error codes instead of guesses."
 weight = 11
+[extra]
+seo_title = "Semantic layer for Apache Iceberg with Apache Ossie"
 +++
 
 [Apache Ossie](https://github.com/apache/ossie) (incubating; formerly the Open Semantic Interchange)
@@ -19,6 +21,7 @@ datasets:
     source: shop.orders            # namespace.table in the catalog
     primary_key: [order_id]
     fields:
+      - { name: order_id, expression: { sql: order_id } }
       - { name: customer_id, expression: { sql: customer_id } }
       - { name: amount, expression: { sql: amount } }
     metrics:
@@ -38,11 +41,21 @@ relationships:
 Files named `*.ossie.yaml` (or `.yml`, `.json`) under `metrics.models` are loaded; an invalid model
 stops `serve` with the file and the problem.
 
+`primary_key`, `from_columns` and `to_columns` name **fields** of the dataset, not columns of the
+table: the two may differ. A name that is not a field stops the
+load.
+
+**`/` keeps the fraction.** In the model's expressions, in a metric query's filter and between
+`AGG()` results, `5 / 2` is `2.5`, as Ossie defines it; `DECIMAL` stays exact. For integer division
+write `FLOOR(a / b)`. A division by zero gives infinity (or NaN) for integers and floating-point
+numbers, and an error for `DECIMAL`: write `a / NULLIF(b, 0)` to get `NULL`. In the rest of a SQL
+statement, `/` is the query engine's, which divides integers without the fraction.
+
 ## Asking
 
 ```bash
 berglens metric orders.total_revenue --by customers.region --where "customers.segment = 'SMB'"
-berglens metric total_revenue --explain       # the SQL it becomes
+berglens metric orders.total_revenue --explain       # the SQL it becomes
 ```
 
 Over HTTP, `POST /v1/metrics/query` takes the JSON form
@@ -80,6 +93,7 @@ returns it as `sql`) and MCP `query_sql`. A statement without `AGG()` runs as wr
 
 All 43 of Apache Ossie's relational compliance cases give the expected table; they run on every
 build. Supported:
+
 - joins, `WHERE`, `GROUP BY` (expressions or `ALL`), `HAVING`, `ORDER BY`, `LIMIT`; `AGG()` inside
   expressions;
 - CTEs that project, rename and filter one model relation — the measures travel with it;
@@ -88,7 +102,9 @@ build. Supported:
 - `UNION`, `INTERSECT`, `EXCEPT`; `ROLLUP`, `CUBE`, `GROUPING SETS`.
 
 Refused: other correlations (`<`, `OR`, grouped), a subquery in `ORDER BY` (order by its alias
-instead), CTEs that join, `DISTINCT`, `QUALIFY`, model-scoped metrics in `AGG()`.
+instead), `DISTINCT`, `QUALIFY`, model-scoped metrics in `AGG()`. A CTE that measures travel through
+may not join, sort, limit, sample, contain a subquery, rename with a column list, or use
+`EXCEPT`/`REPLACE`: any of these changes the rows or names a measure sees.
 
 | Code | When |
 |---|---|
@@ -97,7 +113,8 @@ instead), CTEs that join, `DISTINCT`, `QUALIFY`, model-scoped metrics in `AGG()`
 | `E_AGG_IN_WHERE`, `E_AGG_IN_GROUP_BY` | `AGG()` where an aggregate cannot be |
 | `E_AGGREGATE_OUTSIDE_AGG` | a plain aggregate (`SUM(…)`) next to `AGG()` |
 | `E_AMBIGUOUS` | `AGG(m)` when several relations have a measure `m` |
-| `E_NO_ROW_IDENTITY` | `AGG()` of a dataset without a `primary_key` |
+| `E_NO_ROW_IDENTITY` | `AGG()` of a dataset without a `primary_key`, or with one that is masked for you (see below) |
+| `E_NAME_COLLISION` | a CTE gives a column a name the dataset already uses, or two CTEs share a name |
 | `E_AMBIGUOUS_CORRELATION` | a correlation compares a string with a non-string (`'010'` and `'10'` both equal `10`) |
 | `E_UNSUPPORTED` | a refused shape |
 
@@ -155,4 +172,10 @@ first applicable code in the specification's order:
 | … | all 17 codes are implemented |
 
 Restrictions apply as everywhere: a metric over a restricted table counts only the rows you may see.
+
+Where a join can repeat rows, berglens tells them apart by the primary key. If the catalog masks a
+column of that key for you, different rows can look the same and would be counted once, so the
+question is refused with `E_NO_ROW_IDENTITY`. A SHA-256 mask on a text, binary or long column keeps
+keys apart and is fine; on an int column it keeps only four bytes of the hash, so it is refused. A
+question without a join needs no key and is answered.
 

@@ -3,10 +3,11 @@
 //! Each rule becomes one SQL query built from quoted identifiers and printed literals, executed
 //! through [`Lens::query`] — so restrictions, read-only planning and budgets apply. `rowCount` is
 //! answered from the snapshot summary when that is exact (no delete files, no restrictions on the
-//! caller); every other rule scans. A rule that cannot be evaluated is an error, never a pass.
+//! caller); every other rule scans. A rule that cannot be read or evaluated is an error, never a
+//! pass.
 
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
 use std::time::Instant;
 
 use arrow::array::{Array, AsArray};
@@ -14,10 +15,10 @@ use arrow::datatypes::DataType;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use iceberg::spec::SnapshotRef;
+use iceberg::spec::{Operation, PrimitiveType, SnapshotRef, Type};
 
 use crate::catalog::{LoadedTable, Planning};
-use crate::error::{Error, Result};
+use crate::error::{BudgetExceeded, Error, Result};
 use crate::identity::CatalogCredential;
 use crate::semantic::expr::{quoted, string_literal};
 use crate::session::{CATALOG_NAME, Lens};
@@ -244,7 +245,7 @@ impl Property {
 }
 
 /// A quality rule (ODCS `quality[]` entry).
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Rule {
     /// Rule id.
@@ -283,22 +284,9 @@ pub struct Rule {
     /// For `type: custom`: what to run (`rowCountChange`).
     #[serde(default)]
     pub implementation: Option<Value>,
-    #[serde(default)]
-    must_be: Option<Value>,
-    #[serde(default)]
-    must_not_be: Option<Value>,
-    #[serde(default)]
-    must_be_greater_than: Option<f64>,
-    #[serde(default, alias = "mustBeGreaterThanOrEqualTo")]
-    must_be_greater_or_equal_to: Option<f64>,
-    #[serde(default)]
-    must_be_less_than: Option<f64>,
-    #[serde(default, alias = "mustBeLessThanOrEqualTo")]
-    must_be_less_or_equal_to: Option<f64>,
-    #[serde(default)]
-    must_be_between: Option<[f64; 2]>,
-    #[serde(default)]
-    must_not_be_between: Option<[f64; 2]>,
+    /// Everything else: the comparisons (`mustBe…`), and keys berglens does not know.
+    #[serde(flatten)]
+    pub other: BTreeMap<String, Value>,
 }
 
 /// Outcome of one rule.
@@ -348,6 +336,64 @@ pub struct RuleResult {
     /// Why it errored or was skipped.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    /// It errored for a reason that may pass (the catalog, storage, a time limit): the same check
+    /// on the same snapshot can succeed later.
+    #[serde(skip)]
+    pub retry: bool,
+}
+
+/// Why a value could not be measured.
+struct Unmeasured {
+    message: String,
+    /// See [`RuleResult::retry`].
+    retry: bool,
+}
+
+impl From<String> for Unmeasured {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            retry: false,
+        }
+    }
+}
+
+impl From<&str> for Unmeasured {
+    fn from(message: &str) -> Self {
+        message.to_string().into()
+    }
+}
+
+impl From<&Error> for Unmeasured {
+    fn from(e: &Error) -> Self {
+        Self {
+            message: e.to_string(),
+            // A storage failure during a scan arrives as an engine error.
+            retry: matches!(
+                e,
+                Error::Upstream(_)
+                    | Error::Engine(_)
+                    | Error::Unauthorized(_)
+                    | Error::Forbidden(_)
+                    | Error::Budget(BudgetExceeded::Time(_))
+            ),
+        }
+    }
+}
+
+impl From<Error> for Unmeasured {
+    fn from(e: Error) -> Self {
+        (&e).into()
+    }
+}
+
+impl RuleResult {
+    fn fail_to_run(&mut self, why: impl Into<Unmeasured>) {
+        let why = why.into();
+        self.status = Status::Error;
+        self.retry = why.retry;
+        self.message = Some(why.message);
+    }
 }
 
 /// The checks of one contract object on one table.
@@ -384,7 +430,7 @@ pub struct TableReport {
     pub describes_table: bool,
 }
 
-/// The newest snapshot of `main` that passed its contracts.
+/// The newest snapshot of `main` whose data passed its contracts.
 #[derive(Debug, Clone, Serialize)]
 pub struct LastPublishable {
     /// `namespace.table`.
@@ -412,11 +458,7 @@ pub struct Contracts {
 impl Contracts {
     /// Load ODCS files: each file path as given, and `*.odcs.{yaml,yml}` under directories.
     pub fn load(paths: &[PathBuf]) -> Result<Self> {
-        let mut files = Vec::new();
-        for p in paths {
-            collect(p, &mut files)?;
-        }
-        files.sort();
+        let files = crate::files::collect(paths, "contract", &[".odcs.yaml", ".odcs.yml"])?;
         let mut contracts = Vec::new();
         for f in files {
             let text = std::fs::read_to_string(&f)
@@ -490,32 +532,6 @@ impl Contracts {
     }
 }
 
-fn collect(p: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
-    let meta = std::fs::metadata(p)
-        .map_err(|e| Error::Config(format!("contract path {}: {e}", p.display())))?;
-    if meta.is_dir() {
-        for e in std::fs::read_dir(p)
-            .map_err(|e| Error::Config(format!("{}: {e}", p.display())))?
-            .flatten()
-        {
-            let path = e.path();
-            let name = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            if path.is_dir() {
-                collect(&path, out)?;
-            } else if name.ends_with(".odcs.yaml") || name.ends_with(".odcs.yml") {
-                out.push(path);
-            }
-        }
-    } else {
-        out.push(p.to_path_buf());
-    }
-    Ok(())
-}
-
 fn blocking(sev: Option<&str>) -> bool {
     !matches!(
         sev.map(str::to_ascii_lowercase).as_deref(),
@@ -523,10 +539,12 @@ fn blocking(sev: Option<&str>) -> bool {
     )
 }
 
+/// A number, written as one or as text (`"10"`); a boolean counts as 1 or 0.
 fn num(v: &Value) -> Option<f64> {
     match v {
         Value::Number(n) => n.as_f64(),
         Value::Bool(b) => Some(f64::from(u8::from(*b))),
+        Value::String(s) => s.trim().parse().ok().filter(|n: &f64| n.is_finite()),
         _ => None,
     }
 }
@@ -534,66 +552,133 @@ fn num(v: &Value) -> Option<f64> {
 /// A comparison against the measured value.
 type Check = Box<dyn Fn(f64) -> bool + Send>;
 
-impl Rule {
-    fn has_expectation(&self) -> bool {
-        self.must_be.is_some()
-            || self.must_not_be.is_some()
-            || self.must_be_between.is_some()
-            || self.must_not_be_between.is_some()
-            || self.must_be_greater_than.is_some()
-            || self.must_be_greater_or_equal_to.is_some()
-            || self.must_be_less_than.is_some()
-            || self.must_be_less_or_equal_to.is_some()
-    }
-
-    /// `(expectation text, check)`. Library metrics default to `= 0`, rowCount to `> 0`.
-    fn expectation(&self, default_zero: bool) -> (String, Check) {
-        if let Some(v) = self.must_be.as_ref().and_then(num) {
-            return (format!("= {v}"), Box::new(move |a| (a - v).abs() < 1e-9));
+/// One `mustBe…` entry: what it expects, as text and as a check.
+fn comparison(key: &str, v: &Value) -> std::result::Result<(String, Check), String> {
+    let one = || num(v).ok_or_else(|| format!("{key}: {v} is not a number"));
+    let two = || {
+        v.as_array()
+            .and_then(|a| match a.as_slice() {
+                [lo, hi] => Some((num(lo)?, num(hi)?)),
+                _ => None,
+            })
+            .ok_or_else(|| format!("{key}: {v} is not a list of two numbers"))
+    };
+    Ok(match key {
+        "mustBe" => {
+            let v = one()?;
+            (format!("= {v}"), Box::new(move |a| (a - v).abs() < 1e-9))
         }
-        if let Some(v) = self.must_not_be.as_ref().and_then(num) {
-            return (format!("≠ {v}"), Box::new(move |a| (a - v).abs() >= 1e-9));
+        "mustNotBe" => {
+            let v = one()?;
+            (format!("≠ {v}"), Box::new(move |a| (a - v).abs() >= 1e-9))
         }
-        if let Some([lo, hi]) = self.must_be_between {
-            return (
+        "mustBeGreaterThan" => {
+            let v = one()?;
+            (format!("> {v}"), Box::new(move |a| a > v))
+        }
+        "mustBeGreaterOrEqualTo" | "mustBeGreaterThanOrEqualTo" => {
+            let v = one()?;
+            (format!("≥ {v}"), Box::new(move |a| a >= v))
+        }
+        "mustBeLessThan" => {
+            let v = one()?;
+            (format!("< {v}"), Box::new(move |a| a < v))
+        }
+        "mustBeLessOrEqualTo" | "mustBeLessThanOrEqualTo" => {
+            let v = one()?;
+            (format!("≤ {v}"), Box::new(move |a| a <= v))
+        }
+        "mustBeBetween" => {
+            let (lo, hi) = two()?;
+            (
                 format!("between {lo} and {hi}"),
                 Box::new(move |a| a >= lo && a <= hi),
-            );
+            )
         }
-        if let Some([lo, hi]) = self.must_not_be_between {
-            return (
+        "mustNotBeBetween" => {
+            let (lo, hi) = two()?;
+            (
                 format!("not between {lo} and {hi}"),
                 Box::new(move |a| a < lo || a > hi),
-            );
+            )
         }
-        let mut parts: Vec<(String, Check)> = Vec::new();
-        if let Some(v) = self.must_be_greater_than {
-            parts.push((format!("> {v}"), Box::new(move |a| a > v)));
-        }
-        if let Some(v) = self.must_be_greater_or_equal_to {
-            parts.push((format!("≥ {v}"), Box::new(move |a| a >= v)));
-        }
-        if let Some(v) = self.must_be_less_than {
-            parts.push((format!("< {v}"), Box::new(move |a| a < v)));
-        }
-        if let Some(v) = self.must_be_less_or_equal_to {
-            parts.push((format!("≤ {v}"), Box::new(move |a| a <= v)));
-        }
-        if parts.is_empty() {
-            return if default_zero {
-                ("= 0".into(), Box::new(|a| a == 0.0))
-            } else {
-                ("> 0".into(), Box::new(|a| a > 0.0))
-            };
-        }
-        let text = parts
-            .iter()
-            .map(|p| p.0.clone())
-            .collect::<Vec<_>>()
-            .join(" and ");
-        let checks: Vec<Check> = parts.into_iter().map(|p| p.1).collect();
-        (text, Box::new(move |a| checks.iter().all(|c| c(a))))
+        _ => return Err(format!("{key} is not a comparison berglens knows")),
+    })
+}
+
+impl Rule {
+    fn kind(&self) -> &str {
+        self.kind.as_deref().unwrap_or(if self.metric.is_some() {
+            "library"
+        } else if self.query.is_some() {
+            "sql"
+        } else {
+            "text"
+        })
     }
+
+    fn is_own(&self) -> bool {
+        self.kind() == "custom" && self.engine.as_deref() == Some("berglens")
+    }
+
+    /// Prose, or another engine's rule: reported, not run.
+    fn is_skipped(&self) -> bool {
+        matches!(self.kind(), "text" | "custom") && !self.is_own()
+    }
+
+    /// `(expectation text, check)`: every comparison of the rule must hold. Without one, library
+    /// metrics expect `= 0` and rowCount `> 0`; nothing else has an expectation of its own.
+    fn expectation(&self) -> std::result::Result<(String, Check), String> {
+        let mut parts = self
+            .other
+            .iter()
+            .filter(|(k, _)| k.to_ascii_lowercase().starts_with("must"))
+            .map(|(k, v)| comparison(k, v))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        if parts.is_empty() {
+            parts.push(match (self.kind(), self.metric.as_deref()) {
+                ("library", Some("rowCount")) => ("> 0".into(), Box::new(|a| a > 0.0)),
+                ("library", _) => ("= 0".into(), Box::new(|a| a == 0.0)),
+                _ => return Err("the rule needs a comparison (mustBe, mustBeBetween, …)".into()),
+            });
+        }
+        let (texts, checks): (Vec<String>, Vec<Check>) = parts.into_iter().unzip();
+        Ok((
+            texts.join(" and "),
+            Box::new(move |a| checks.iter().all(|c| c(a))),
+        ))
+    }
+}
+
+impl Rule {
+    /// The columns the rule names: the one it is written under, or `arguments.properties`. What a
+    /// `sql` rule reads besides is its author's.
+    fn columns(&self, column: Option<&str>, object: &SchemaObject) -> Vec<String> {
+        if let Some(c) = column {
+            return vec![c.to_string()];
+        }
+        let named = self.arguments.get("properties").and_then(Value::as_array);
+        named
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(|p| {
+                let property = object.properties.iter().find(|x| x.name == p);
+                property.map_or(p, |x| x.column()).to_string()
+            })
+            .collect()
+    }
+}
+
+/// Why `columns` cannot be judged: the caller sees one of them masked.
+fn masked<'a>(t: &LoadedTable, columns: impl IntoIterator<Item = &'a String>) -> Option<String> {
+    let masks = t.restrictions.summary().masks;
+    columns.into_iter().find_map(|c| {
+        let (_, action) = masks.iter().find(|(m, _)| m == c)?;
+        Some(format!(
+            "{c} is masked for you ({action}): a check would judge the mask, not the data"
+        ))
+    })
 }
 
 /// A compiled check: SQL returning `(bad, total)` or one value.
@@ -606,49 +691,131 @@ enum Plan {
     RowCount(String),
     /// Row-count change from the parent snapshot (`custom`, engine `berglens`).
     RowCountChange,
-    /// Not executable.
-    Skip(String),
     /// Invalid rule.
     Invalid(String),
 }
 
-fn literal(v: &Value) -> Option<String> {
-    match v {
-        Value::String(s) => Some(string_literal(s).to_string()),
-        Value::Number(n) => Some(n.to_string()),
-        Value::Bool(b) => Some(b.to_string()),
-        _ => None,
+/// `v` as the SQL literals of an `IN` list a column of type `ty` is compared with, or `None` when no value of that type
+/// equals it. Numbers are compared as numbers: `1` is `1.0`, `"1.50"` is `1.5`.
+fn literal(v: &Value, ty: Option<&PrimitiveType>) -> Option<String> {
+    let text = match v {
+        Value::String(s) => s.trim().to_string(),
+        other => other.to_string(),
+    };
+    let float = |sql: &str| {
+        let f = text.parse::<f64>().ok()?;
+        // Arrow tells the two zeros apart; people do not.
+        if f == 0.0 {
+            return Some(format!("CAST('0' AS {sql}), CAST('-0' AS {sql})"));
+        }
+        Some(format!("CAST('{f}' AS {sql})"))
+    };
+    match ty {
+        Some(PrimitiveType::Double) => float("DOUBLE"),
+        Some(PrimitiveType::Float) => float("REAL"),
+        Some(PrimitiveType::Int | PrimitiveType::Long | PrimitiveType::Decimal { .. }) => {
+            let text = match text.contains(['e', 'E']) {
+                true => text.parse::<f64>().ok()?.to_string(),
+                false => text,
+            };
+            let digits = text.trim_start_matches(['-', '+']);
+            let (int, frac) = digits.split_once('.').unwrap_or((digits, ""));
+            let (int, frac) = (int.trim_start_matches('0'), frac.trim_end_matches('0'));
+            let precision = int.len() + frac.len();
+            if digits.is_empty()
+                || digits == "."
+                || !digits.chars().all(|c| c.is_ascii_digit() || c == '.')
+                || !frac.chars().all(|c| c.is_ascii_digit())
+                || precision > 38
+                || (!frac.is_empty() && !matches!(ty, Some(PrimitiveType::Decimal { .. })))
+            {
+                return None;
+            }
+            let sign = if text.starts_with('-') { "-" } else { "" };
+            Some(format!(
+                "CAST('{sign}{}{}{frac}' AS DECIMAL({}, {}))",
+                if int.is_empty() { "0" } else { int },
+                if frac.is_empty() { "" } else { "." },
+                precision.max(1),
+                frac.len()
+            ))
+        }
+        Some(PrimitiveType::Boolean) => matches!(text.as_str(), "true" | "false").then_some(text),
+        // Everything else as text, exactly as written.
+        _ => Some(
+            string_literal(match v {
+                Value::String(s) => s,
+                _ => &text,
+            })
+            .to_string(),
+        ),
     }
+}
+
+/// SQL that is true where column `c` holds one of `list`, and whether the list holds NULL.
+fn one_of(
+    key: &str,
+    list: &[Value],
+    c: &str,
+    ty: Option<&PrimitiveType>,
+    strict: bool,
+) -> std::result::Result<(String, bool), String> {
+    let mut values = Vec::new();
+    let mut null = false;
+    for v in list {
+        match v {
+            Value::Null => null = true,
+            Value::Array(_) | Value::Object(_) => {
+                return Err(format!("{key}: {v} is not a single value"));
+            }
+            _ => match (literal(v, ty), ty) {
+                (Some(l), _) => values.push(l),
+                (None, Some(ty)) if strict => {
+                    return Err(format!(
+                        "{key}: {v} is not a value of a column of type {ty}"
+                    ));
+                }
+                (None, _) => {}
+            },
+        }
+    }
+    let typed = matches!(
+        ty,
+        Some(
+            PrimitiveType::Double
+                | PrimitiveType::Float
+                | PrimitiveType::Int
+                | PrimitiveType::Long
+                | PrimitiveType::Decimal { .. }
+                | PrimitiveType::Boolean
+        )
+    );
+    Ok((
+        match (values.is_empty(), typed) {
+            (true, _) => "false".into(),
+            (_, true) => format!("{c} IN ({})", values.join(", ")),
+            (_, false) => format!("CAST({c} AS VARCHAR) IN ({})", values.join(", ")),
+        },
+        null,
+    ))
 }
 
 fn compile(
     rule: &Rule,
     table: &str,
     column: Option<&str>,
+    ty: Option<&PrimitiveType>,
     object: &SchemaObject,
     on_ref: bool,
 ) -> Plan {
     let col = column.map(|c| quoted(c).to_string());
-    let kind = rule.kind.as_deref().unwrap_or(if rule.metric.is_some() {
-        "library"
-    } else if rule.query.is_some() {
-        "sql"
-    } else {
-        "text"
-    });
-    match kind {
+    match rule.kind() {
         "custom"
-            if rule.engine.as_deref() == Some("berglens")
-                && rule.implementation.as_ref().and_then(Value::as_str)
-                    == Some("rowCountChange") =>
+            if rule.implementation.as_ref().and_then(Value::as_str) == Some("rowCountChange") =>
         {
-            return if rule.has_expectation() {
-                Plan::RowCountChange
-            } else {
-                Plan::Invalid("rowCountChange needs a comparison (mustBeBetween, …)".into())
-            };
+            return Plan::RowCountChange;
         }
-        "custom" if rule.engine.as_deref() == Some("berglens") => {
+        "custom" => {
             return Plan::Invalid(format!(
                 "unknown berglens rule {}; berglens implements rowCountChange",
                 rule.implementation
@@ -656,9 +823,6 @@ fn compile(
                     .map(Value::to_string)
                     .unwrap_or_default()
             ));
-        }
-        "text" | "custom" => {
-            return Plan::Skip(format!("{kind} rules are not executable by berglens"));
         }
         "sql" => {
             let Some(q) = &rule.query else {
@@ -690,36 +854,34 @@ fn compile(
             "SELECT COUNT(*) FILTER (WHERE {c} IS NULL), COUNT(*) FROM {table}"
         )),
         ("missingValues", Some(c)) => {
-            let list: Vec<String> = rule
-                .arguments
-                .get("missingValues")
-                .and_then(Value::as_array)
-                .map(|a| a.iter().filter_map(literal).collect())
-                .unwrap_or_default();
-            let cond = if list.is_empty() {
-                format!("{c} IS NULL")
-            } else {
-                format!(
-                    "{c} IS NULL OR CAST({c} AS VARCHAR) IN ({})",
-                    list.join(", ")
-                )
+            let list = match rule.arguments.get("missingValues") {
+                None => &[][..],
+                Some(Value::Array(a)) => a,
+                Some(v) => return Plan::Invalid(format!("missingValues: {v} is not a list")),
+            };
+            // A marker the column cannot hold ("n/a" in a number) is simply never there.
+            let (marked, _) = match one_of("missingValues", list, c, ty, false) {
+                Ok(x) => x,
+                Err(m) => return Plan::Invalid(m),
             };
             Plan::Ratio(format!(
-                "SELECT COUNT(*) FILTER (WHERE {cond}), COUNT(*) FROM {table}"
+                "SELECT COUNT(*) FILTER (WHERE {c} IS NULL OR {marked}), COUNT(*) FROM {table}"
             ))
         }
         ("invalidValues", Some(c)) => {
             if let Some(list) = rule.arguments.get("validValues").and_then(Value::as_array) {
-                let vals: Vec<String> = list.iter().filter_map(literal).collect();
-                let null_ok = list.iter().any(Value::is_null);
-                let cond = format!(
-                    "({c} IS NULL AND NOT {null_ok}) OR ({c} IS NOT NULL AND CAST({c} AS VARCHAR) NOT IN ({}))",
-                    if vals.is_empty() {
-                        "NULL".to_string()
-                    } else {
-                        vals.join(", ")
-                    }
-                );
+                if list.is_empty() {
+                    return Plan::Invalid("validValues is empty: name the valid values".into());
+                }
+                let (valid, null_ok) = match one_of("validValues", list, c, ty, true) {
+                    Ok(x) => x,
+                    Err(m) => return Plan::Invalid(m),
+                };
+                let cond = if null_ok {
+                    format!("{c} IS NOT NULL AND NOT ({valid})")
+                } else {
+                    format!("{c} IS NULL OR NOT ({valid})")
+                };
                 Plan::Ratio(format!(
                     "SELECT COUNT(*) FILTER (WHERE {cond}), COUNT(*) FROM {table}"
                 ))
@@ -739,24 +901,10 @@ fn compile(
         )),
         ("duplicateValues", None) => {
             let props: Vec<String> = rule
-                .arguments
-                .get("properties")
-                .and_then(Value::as_array)
-                .map(|a| {
-                    a.iter()
-                        .filter_map(Value::as_str)
-                        .map(|p| {
-                            object
-                                .properties
-                                .iter()
-                                .find(|x| x.name == p)
-                                .map(|x| x.column().to_string())
-                                .unwrap_or_else(|| p.to_string())
-                        })
-                        .map(|p| quoted(&p).to_string())
-                        .collect()
-                })
-                .unwrap_or_default();
+                .columns(None, object)
+                .iter()
+                .map(|p| quoted(p).to_string())
+                .collect();
             if props.is_empty() {
                 return Plan::Invalid(
                     "table-level duplicateValues needs arguments.properties".into(),
@@ -804,7 +952,6 @@ impl NullStats {
 /// When data last arrived: the newest `append` or `overwrite` in the snapshot's ancestry, so a
 /// compaction or a delete does not make a stale table look fresh. Milliseconds since the epoch.
 fn last_data_commit(t: &LoadedTable, s: &SnapshotRef) -> std::result::Result<i64, String> {
-    use iceberg::spec::Operation;
     let mut cur = s.clone();
     loop {
         if matches!(
@@ -836,15 +983,25 @@ pub(crate) fn pinned(ns: &[String], tbl: &str, snapshot: Option<i64>) -> String 
     )
 }
 
+/// Whether a snapshot says it has no delete files. A summary without the count says nothing.
+pub(crate) fn no_delete_files(s: &SnapshotRef) -> bool {
+    s.summary()
+        .additional_properties
+        .get("total-delete-files")
+        .is_some_and(|v| v == "0")
+}
+
 /// The snapshot's row count from its summary, when that is exact for this caller: no
 /// restrictions (a restricted caller counts only their rows) and no delete files.
 fn metadata_count(t: &LoadedTable, s: &SnapshotRef) -> Option<f64> {
-    let summary = &s.summary().additional_properties;
-    let no_deletes = summary.get("total-delete-files").is_none_or(|v| v == "0");
-    if !t.restrictions.is_empty() || !no_deletes {
+    if !t.restrictions.is_empty() || !no_delete_files(s) {
         return None;
     }
-    summary.get("total-records")?.parse().ok()
+    s.summary()
+        .additional_properties
+        .get("total-records")?
+        .parse()
+        .ok()
 }
 
 fn first_number(out: &crate::session::QueryOutput, col: usize) -> std::result::Result<f64, String> {
@@ -881,8 +1038,10 @@ fn opt_number(
 
 impl Lens {
     /// Walk `main` back from its current snapshot and return the newest one every matching contract
-    /// passes: at most `depth` (≤ 50) snapshots, within the request's time budget overall. The
-    /// checks are not reported anywhere — they describe history.
+    /// passes: at most `depth` (≤ 50) snapshots, within the request's time budget overall. Latency
+    /// and frequency are left out: they measure now, not the snapshot. A blocking rule that cannot
+    /// run is an error, because that snapshot was not judged. The checks are not reported anywhere
+    /// — they describe history.
     pub async fn last_publishable(
         &self,
         contracts: &Contracts,
@@ -921,11 +1080,12 @@ impl Lens {
             // The walk as a whole keeps to one time budget, not one per check.
             let Ok(reports) = tokio::time::timeout_at(
                 deadline.into(),
-                self.check(
+                self.run_checks(
                     contracts,
                     None,
                     Some(table),
                     Some(&at),
+                    false,
                     credential.clone(),
                     corr.clone(),
                 ),
@@ -935,6 +1095,23 @@ impl Lens {
                 break;
             };
             let reports = reports?;
+            if let Some(x) = reports
+                .iter()
+                .flat_map(|r| &r.results)
+                .find(|x| x.blocking && x.status == Status::Error)
+            {
+                let m = format!(
+                    "rule {} could not be checked on snapshot {}: {}",
+                    x.rule,
+                    snap.snapshot_id(),
+                    x.message.as_deref().unwrap_or("no reason given")
+                );
+                return Err(if x.retry {
+                    Error::Upstream(m)
+                } else {
+                    Error::Config(m)
+                });
+            }
             out.checked += 1;
             if reports.iter().all(|r| r.publishable) {
                 out.snapshot_id = Some(snap.snapshot_id());
@@ -963,6 +1140,24 @@ impl Lens {
         credential: CatalogCredential,
         corr: Correlation,
     ) -> Result<Vec<TableReport>> {
+        self.run_checks(
+            contracts, contract, table, reference, true, credential, corr,
+        )
+        .await
+    }
+
+    /// [`Lens::check`]; `timely` says whether latency and frequency are measured.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_checks(
+        &self,
+        contracts: &Contracts,
+        contract: Option<&str>,
+        table: Option<&str>,
+        reference: Option<&str>,
+        timely: bool,
+        credential: CatalogCredential,
+        corr: Correlation,
+    ) -> Result<Vec<TableReport>> {
         let targets = contracts.targets(contract, table);
         if targets.is_empty() {
             return Err(Error::Config(match (contract, table) {
@@ -977,7 +1172,15 @@ impl Lens {
         for chunk in targets.chunks(4) {
             reports.extend(
                 futures::future::join_all(chunk.iter().map(|(c, o, ns, tbl)| {
-                    self.check_object(c, o, (ns, tbl), reference, credential.clone(), corr.clone())
+                    self.check_object(
+                        c,
+                        o,
+                        (ns, tbl),
+                        reference,
+                        timely,
+                        credential.clone(),
+                        corr.clone(),
+                    )
                 }))
                 .await,
             );
@@ -985,12 +1188,14 @@ impl Lens {
         Ok(reports)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn check_object(
         &self,
         c: &Contract,
         o: &SchemaObject,
         (ns, tbl): (&[String], &str),
         reference: Option<&str>,
+        timely: bool,
         cred: CatalogCredential,
         corr: Correlation,
     ) -> TableReport {
@@ -1081,18 +1286,21 @@ impl Lens {
                 ));
             }
         }
+        // The schema the checked snapshot is read with.
+        let schema = loaded.as_ref().ok().and_then(|(t, snap)| match snap {
+            Some(s) => t.schema_at(s).ok(),
+            None => Some(t.metadata.current_schema().clone()),
+        });
         // Manifest null counts, read at most once per report.
         let mut nulls: Option<Option<NullStats>> = None;
         for (rule, column, prop) in rules {
             // berglens's own custom rules are named by what they measure (`rowCountChange`).
-            let own = (rule.engine.as_deref() == Some("berglens"))
-                .then(|| {
-                    rule.implementation
-                        .as_ref()
-                        .and_then(Value::as_str)
-                        .map(String::from)
-                })
-                .flatten();
+            let own = rule
+                .implementation
+                .as_ref()
+                .filter(|_| rule.is_own())
+                .and_then(Value::as_str)
+                .map(String::from);
             let metric = rule
                 .metric
                 .clone()
@@ -1102,9 +1310,6 @@ impl Lens {
                 Some(p) => format!("{}.{p}.{metric}", o.name),
                 None => format!("{}.{metric}", o.name),
             });
-            let library =
-                rule.metric.is_some() && rule.kind.as_deref().unwrap_or("library") == "library";
-            let (expected, ok) = rule.expectation(library && metric != "rowCount");
             let mut res = RuleResult {
                 rule: id,
                 property: prop.clone(),
@@ -1114,22 +1319,50 @@ impl Lens {
                 blocking: blocking(rule.severity.as_deref()),
                 status: Status::Error,
                 actual: None,
-                expected,
+                expected: "n/a".into(),
                 source: "scan",
                 message: None,
+                retry: false,
                 unit: rule.unit.clone(),
             };
             if let Err(e) = &loaded {
-                res.message = Some(e.to_string());
+                res.fail_to_run(e);
                 results.push(res);
                 continue;
             }
+            if rule.is_skipped() {
+                res.status = Status::Skipped;
+                res.blocking = false;
+                res.message = Some(format!(
+                    "{} rules are not executable by berglens",
+                    rule.kind()
+                ));
+                results.push(res);
+                continue;
+            }
+            let reads = rule.columns(column.as_deref(), o);
+            if let Some(m) = loaded.as_ref().ok().and_then(|(t, _)| masked(t, &reads)) {
+                res.fail_to_run(m);
+                results.push(res);
+                continue;
+            }
+            let ok = match rule.expectation() {
+                Ok((text, ok)) => {
+                    res.expected = text;
+                    ok
+                }
+                Err(m) => {
+                    res.fail_to_run(m);
+                    results.push(res);
+                    continue;
+                }
+            };
             let percent = rule.unit.as_deref() == Some("percent");
             // nullValues on a top-level primitive column: from manifest statistics when exact.
-            if library
+            if rule.kind() == "library"
                 && metric == "nullValues"
                 && let (Some(col), Ok((t, Some(snap)))) = (&column, &loaded)
-                && let Some(field) = snap.schema(&t.metadata).ok().and_then(|sc| {
+                && let Some(field) = t.schema_at(snap).ok().and_then(|sc| {
                     sc.field_by_name(col)
                         .filter(|f| f.field_type.is_primitive())
                         .map(|f| f.id)
@@ -1153,71 +1386,65 @@ impl Lens {
                     continue;
                 }
             }
-            let measured: std::result::Result<f64, String> =
-                match compile(&rule, &table_ref, column.as_deref(), o, reference.is_some()) {
-                    Plan::Skip(m) => {
-                        res.status = Status::Skipped;
-                        res.blocking = false;
-                        res.message = Some(m);
-                        results.push(res);
-                        continue;
-                    }
-                    Plan::Invalid(m) => Err(m),
-                    Plan::RowCountChange => {
-                        let (t, snap) = loaded.as_ref().expect("checked above");
-                        match self
-                            .row_count_change(t, snap.as_ref(), (ns, tbl), percent, &cred, &corr)
-                            .await
-                        {
-                            Ok(None) => {
-                                res.status = Status::Skipped;
-                                res.blocking = false;
-                                res.message =
-                                    Some("the first snapshot has no parent to compare with".into());
-                                results.push(res);
-                                continue;
-                            }
-                            Ok(Some((v, src))) => {
-                                res.source = src;
-                                Ok(v)
-                            }
-                            Err(m) => Err(m),
-                        }
-                    }
-                    Plan::RowCount(sql) => match exact_count {
-                        Some(n) => {
-                            res.source = "metadata";
-                            Ok(n)
-                        }
-                        None => self
-                            .query(cred.clone(), corr.clone(), &sql)
-                            .await
-                            .map_err(|e| e.to_string())
-                            .and_then(|o| first_number(&o, 0)),
-                    },
-                    Plan::Value(sql) => self
-                        .query(cred.clone(), corr.clone(), &sql)
+            let measured: std::result::Result<f64, Unmeasured> = match compile(
+                &rule,
+                &table_ref,
+                column.as_deref(),
+                column
+                    .as_ref()
+                    .and_then(|c| schema.as_ref()?.field_by_name(c))
+                    .and_then(|f| f.field_type.as_primitive_type()),
+                o,
+                reference.is_some(),
+            ) {
+                Plan::Invalid(m) => Err(m.into()),
+                Plan::RowCountChange => {
+                    let (t, snap) = loaded.as_ref().expect("checked above");
+                    match self
+                        .row_count_change(t, snap.as_ref(), (ns, tbl), percent, &cred, &corr)
                         .await
-                        .map_err(|e| e.to_string())
-                        .and_then(|o| first_number(&o, 0)),
-                    Plan::Ratio(sql) => self
-                        .query(cred.clone(), corr.clone(), &sql)
-                        .await
-                        .map_err(|e| e.to_string())
-                        .and_then(|o| {
-                            let bad = first_number(&o, 0)?;
-                            let total = first_number(&o, 1)?;
-                            Ok(if percent {
-                                if total == 0.0 {
-                                    0.0
-                                } else {
-                                    bad * 100.0 / total
-                                }
+                    {
+                        Ok(None) => {
+                            res.status = Status::Skipped;
+                            res.blocking = false;
+                            res.message =
+                                Some("the table's first write has none to compare with".into());
+                            results.push(res);
+                            continue;
+                        }
+                        Ok(Some((v, src))) => {
+                            res.source = src;
+                            Ok(v)
+                        }
+                        Err(m) => Err(m),
+                    }
+                }
+                Plan::RowCount(sql) => match exact_count {
+                    Some(n) => {
+                        res.source = "metadata";
+                        Ok(n)
+                    }
+                    None => self.measure(&sql, &cred, &corr).await,
+                },
+                Plan::Value(sql) => self.measure(&sql, &cred, &corr).await,
+                Plan::Ratio(sql) => self
+                    .query(cred.clone(), corr.clone(), &sql)
+                    .await
+                    .map_err(Unmeasured::from)
+                    .and_then(|o| {
+                        let bad = first_number(&o, 0)?;
+                        let total = first_number(&o, 1)?;
+                        Ok(if percent {
+                            if total == 0.0 {
+                                0.0
                             } else {
-                                bad
-                            })
-                        }),
-                };
+                                bad * 100.0 / total
+                            }
+                        } else {
+                            bad
+                        })
+                    }),
+            };
             match measured {
                 Ok(v) => {
                     res.actual = Some(v);
@@ -1227,7 +1454,7 @@ impl Lens {
                         Status::Failed
                     };
                 }
-                Err(m) => res.message = Some(m),
+                Err(m) => res.fail_to_run(m),
             }
             results.push(res);
         }
@@ -1235,6 +1462,9 @@ impl Lens {
             let Some(kind) = Timeliness::parse(&sla.property) else {
                 continue;
             };
+            if !timely && kind != Timeliness::Retention {
+                continue;
+            }
             let Some(target) = c.sla_target(o, sla) else {
                 continue;
             };
@@ -1266,6 +1496,17 @@ impl Lens {
         }
     }
 
+    /// The single number a query returns.
+    async fn measure(
+        &self,
+        sql: &str,
+        cred: &CatalogCredential,
+        corr: &Correlation,
+    ) -> std::result::Result<f64, Unmeasured> {
+        let out = self.query(cred.clone(), corr.clone(), sql).await?;
+        Ok(first_number(&out, 0)?)
+    }
+
     /// One SLA (latency, frequency, retention) on the checked snapshot. Ages are compared in
     /// seconds and reported in the SLA's unit; anything unmeasurable is an error.
     #[allow(clippy::too_many_arguments)]
@@ -1280,10 +1521,7 @@ impl Lens {
         cred: &CatalogCredential,
         corr: &Correlation,
     ) -> RuleResult {
-        let value = sla
-            .value
-            .as_ref()
-            .and_then(|v| num(v).or_else(|| v.as_str()?.trim().parse().ok()));
+        let value = sla.value.as_ref().and_then(num);
         let unit = sla.unit.as_deref().map(str::trim);
         let mut res = RuleResult {
             rule: sla
@@ -1311,6 +1549,7 @@ impl Lens {
             },
             source: "metadata",
             message: None,
+            retry: false,
             unit: unit.map(String::from),
         };
         let limit = (|| {
@@ -1322,34 +1561,47 @@ impl Lens {
         })();
         let ((max, per), (_, snap), column) = match (limit, loaded, target) {
             (Err(m), _, _) | (_, _, Err(m)) => {
-                res.message = Some(m);
+                res.fail_to_run(m);
                 return res;
             }
             (_, Err(e), _) => {
-                res.message = Some(e.to_string());
+                res.fail_to_run(e);
                 return res;
             }
             (Ok(l), Ok(t), Ok(c)) => (l, t, c),
         };
         let now = jiff::Timestamp::now().as_millisecond() as f64 / 1000.0;
-        let age: std::result::Result<Option<f64>, String> = match (kind, column) {
+        // A clock may run a little ahead; a date or a timestamp without zone is written in local
+        // time, up to 14 hours ahead of UTC.
+        let mut ahead = 5.0 * 60.0;
+        let mut newest = "the last commit".to_string();
+        let age: std::result::Result<Option<f64>, Unmeasured> = match (kind, column) {
             (Timeliness::Retention, None) => Err(
                 "retention needs an element: the date or timestamp column whose oldest value is measured".into(),
             ),
             (Timeliness::Frequency, _) | (Timeliness::Latency, None) => match (loaded, snap) {
-                (Ok((t, _)), Some(s)) => last_data_commit(t, s).map(|ms| Some(now - ms as f64 / 1000.0)),
+                (Ok((t, _)), Some(s)) => last_data_commit(t, s)
+                    .map(|ms| Some(now - ms as f64 / 1000.0))
+                    .map_err(Unmeasured::from),
                 _ => Err("the table has no snapshot yet".into()),
             },
             (_, Some(col)) => {
                 res.source = "scan";
-                let masked = loaded.as_ref().ok().and_then(|(t, _)| {
-                    t.restrictions.summary().masks.into_iter().find(|(c, _)| *c == col)
-                });
-                if let Some((_, action)) = masked {
-                    res.message = Some(format!(
-                        "{col} is masked for you ({action}): its age cannot be measured"
-                    ));
+                if let Some(m) = loaded.as_ref().ok().and_then(|(t, _)| masked(t, [&col])) {
+                    res.fail_to_run(m);
                     return res;
+                }
+                newest = format!("the newest {col}");
+                let zoned = loaded.as_ref().ok().and_then(|(t, s)| {
+                    let schema = t.schema_at(s.as_ref()?).ok()?;
+                    let f = schema.field_by_name(&col)?;
+                    Some(matches!(
+                        *f.field_type,
+                        Type::Primitive(PrimitiveType::Timestamptz | PrimitiveType::TimestamptzNs)
+                    ))
+                });
+                if zoned != Some(true) {
+                    ahead = 14.0 * 3_600.0;
                 }
                 let agg = if kind == Timeliness::Latency { "MAX" } else { "MIN" };
                 let c = quoted(&col);
@@ -1358,7 +1610,7 @@ impl Lens {
                 );
                 self.query(cred.clone(), corr.clone(), &sql)
                     .await
-                    .map_err(|e| e.to_string())
+                    .map_err(Unmeasured::from)
                     .and_then(|out| {
                         let rows = first_number(&out, 0)?;
                         let values = first_number(&out, 1)?;
@@ -1366,12 +1618,16 @@ impl Lens {
                             Some(t) if values > 0.0 => Ok(Some(now - t)),
                             _ if rows == 0.0 && kind == Timeliness::Retention => Ok(None),
                             _ if rows == 0.0 => Err("the table has no rows: no age to measure".into()),
-                            _ => Err(format!("{col} is NULL in every row: no age to measure")),
+                            _ => Err(format!("{col} is NULL in every row: no age to measure").into()),
                         }
                     })
             }
         };
         match age {
+            Ok(Some(a)) if kind != Timeliness::Retention && a < -ahead => res.fail_to_run(format!(
+                "{newest} is {} in the future: no age to measure",
+                human_age(-a)
+            )),
             Ok(Some(a)) => {
                 res.actual = Some((a / per * 10_000.0).round() / 10_000.0);
                 res.status = if a <= max {
@@ -1384,7 +1640,7 @@ impl Lens {
                 res.status = Status::Passed;
                 res.message = Some("no rows: nothing is too old".into());
             }
-            Err(m) => res.message = Some(m),
+            Err(m) => res.fail_to_run(m),
         }
         res
     }
@@ -1394,11 +1650,7 @@ impl Lens {
     /// files. Any failure — unreadable or encrypted manifests, the time limit — means `None`, and
     /// the rule scans instead.
     async fn null_stats(&self, t: &LoadedTable, s: &SnapshotRef) -> Option<NullStats> {
-        let deletes = s.summary().additional_properties.get("total-delete-files");
-        if !t.restrictions.is_empty()
-            || t.planning != Planning::Client
-            || deletes.is_some_and(|v| v != "0")
-        {
+        if !t.restrictions.is_empty() || t.planning != Planning::Client || !no_delete_files(s) {
             return None;
         }
         use iceberg::spec::{DataContentType, Manifest, ManifestContentType, ManifestList};
@@ -1436,8 +1688,10 @@ impl Lens {
             .flatten()
     }
 
-    /// The row-count change from the snapshot's parent, or `None` for a first snapshot. Counts
-    /// come from metadata only when exact for the caller; otherwise both snapshots are scanned.
+    /// The row-count change of the last write: from its parent snapshot, or `None` for the table's
+    /// first. A `replace` snapshot (a compaction) rewrites files, not rows, so the write is the
+    /// newest snapshot before those. Counts come from metadata only when exact for the caller;
+    /// otherwise both snapshots are scanned.
     async fn row_count_change(
         &self,
         t: &LoadedTable,
@@ -1446,28 +1700,33 @@ impl Lens {
         percent: bool,
         cred: &CatalogCredential,
         corr: &Correlation,
-    ) -> std::result::Result<Option<(f64, &'static str)>, String> {
-        let snap = snap.ok_or("the table has no snapshot yet")?;
-        let Some(parent) = snap.parent_snapshot_id() else {
-            return Ok(None);
-        };
-        let count = |id: i64| async move {
-            if let Some(n) = t
+    ) -> std::result::Result<Option<(f64, &'static str)>, Unmeasured> {
+        let mut write = snap.ok_or("the table has no snapshot yet")?;
+        let parent = loop {
+            let Some(id) = write.parent_snapshot_id() else {
+                return Ok(None);
+            };
+            let parent = t
                 .metadata
                 .snapshot_by_id(id)
-                .and_then(|s| metadata_count(t, s))
-            {
+                .ok_or("the snapshot before the last write has expired: nothing to compare with")?;
+            if !matches!(write.summary().operation, Operation::Replace) {
+                break parent;
+            }
+            write = parent;
+        };
+        let count = |s: SnapshotRef| async move {
+            if let Some(n) = metadata_count(t, &s) {
                 return Ok((n, true));
             }
-            let sql = format!("SELECT COUNT(*) FROM {}", pinned(ns, tbl, Some(id)));
-            self.query(cred.clone(), corr.clone(), &sql)
-                .await
-                .map_err(|e| e.to_string())
-                .and_then(|o| first_number(&o, 0))
-                .map(|n| (n, false))
+            let sql = format!(
+                "SELECT COUNT(*) FROM {}",
+                pinned(ns, tbl, Some(s.snapshot_id()))
+            );
+            self.measure(&sql, cred, corr).await.map(|n| (n, false))
         };
-        let (now, m1) = count(snap.snapshot_id()).await?;
-        let (before, m2) = count(parent).await?;
+        let (now, m1) = count(write.clone()).await?;
+        let (before, m2) = count(parent.clone()).await?;
         let change = if !percent {
             now - before
         } else if before == 0.0 {
@@ -1491,17 +1750,31 @@ mod tests {
 
     #[test]
     fn expectations() {
-        let r = Rule {
-            must_be_between: Some([1.0, 3.0]),
-            ..Default::default()
-        };
-        let (t, f) = r.expectation(true);
+        let of = |yaml: &str| serde_saphyr::from_str::<Rule>(yaml).unwrap().expectation();
+        let (t, f) = of("{metric: nullValues, mustBeBetween: [1, '3']}")
+            .ok()
+            .unwrap();
         assert_eq!(t, "between 1 and 3");
         assert!(f(2.0) && !f(4.0));
-        let (t, f) = Rule::default().expectation(true);
+        let (t, f) = of("{metric: nullValues}").ok().unwrap();
         assert!(t == "= 0" && f(0.0) && !f(1.0));
-        let (t, f) = Rule::default().expectation(false);
-        assert!(t == "> 0" && f(5.0));
+        let (t, f) = of("{metric: rowCount}").ok().unwrap();
+        assert!(t == "> 0" && f(5.0) && !f(0.0));
+        let (t, f) = of("{metric: rowCount, mustNotBe: 3, mustBeLessThanOrEqualTo: 4}")
+            .ok()
+            .unwrap();
+        assert_eq!(t, "≤ 4 and ≠ 3");
+        assert!(f(4.0) && !f(3.0) && !f(5.0));
+        for bad in [
+            "{metric: rowCount, mustBeBetween: [1]}",
+            "{metric: rowCount, mustBeBetween: 1}",
+            "{metric: rowCount, mustBeLessThan: [1]}",
+            "{metric: rowCount, mustBe: NaN}",
+            "{metric: rowCount, mustbe: 1}",
+            "{type: sql, query: SELECT 1}",
+        ] {
+            assert!(of(bad).is_err(), "{bad}");
+        }
         assert!(!blocking(Some("Warning")) && blocking(Some("error")) && blocking(None));
     }
 

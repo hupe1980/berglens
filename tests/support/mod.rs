@@ -21,7 +21,10 @@ use berglens::config::{Config, IdentityMode};
 use berglens::secret::Secret;
 use futures::TryStreamExt;
 use iceberg::memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalogBuilder};
-use iceberg::spec::{DataFileFormat, NestedField, PrimitiveType, Schema, StructType, Type};
+use iceberg::spec::{
+    DataContentType, DataFileBuilder, DataFileFormat, Literal, NestedField, PrimitiveType, Schema,
+    Struct, StructType, Type, UnboundPartitionSpec,
+};
 use iceberg::transaction::{ApplyTransactionAction, Transaction};
 use iceberg::writer::base_writer::data_file_writer::DataFileWriterBuilder;
 use iceberg::writer::file_writer::ParquetWriterBuilder;
@@ -59,6 +62,10 @@ pub struct Policy {
     pub delete_references: Option<String>,
     /// Tables (`ns.table`) the catalog says do not exist for this caller.
     pub hidden: Vec<String>,
+    /// Namespaces (dotted) whose tables this caller may not list.
+    pub closed: Vec<String>,
+    /// Hand out each planned file as a plan task of its own.
+    pub plan_tasks: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -68,6 +75,8 @@ pub struct Recorded {
     pub authorization: Option<String>,
     pub request_id: Option<String>,
     pub traceparent: Option<String>,
+    /// JSON body, for plan requests.
+    pub body: Value,
 }
 
 #[derive(Default)]
@@ -81,6 +90,8 @@ pub struct StubState {
     pub warehouse: String,
     pub base: String,
     pub exchanges: Vec<(String, String)>, // (subject_token, issued)
+    pub overrides: HashMap<String, String>, // sent by /v1/config
+    pub fail_jwks: bool,
 }
 
 #[derive(Clone)]
@@ -117,7 +128,7 @@ pub fn orders_schema() -> Schema {
         .unwrap()
 }
 
-fn fid(f: Field, id: i32) -> Field {
+pub fn fid(f: Field, id: i32) -> Field {
     f.with_metadata(HashMap::from([(
         PARQUET_FIELD_ID_META_KEY.to_string(),
         id.to_string(),
@@ -370,6 +381,82 @@ impl Lake {
         f(md);
     }
 
+    /// Add `sales.<name>`, one commit per file, each with its partition values. Files are written
+    /// exactly as given: a batch without field ids gives a file without field ids.
+    pub async fn add_table(
+        &self,
+        name: &str,
+        schema: Schema,
+        spec: Option<UnboundPartitionSpec>,
+        files: Vec<(RecordBatch, Struct)>,
+        props: WriterProperties,
+    ) {
+        let ns = NamespaceIdent::new("sales".into());
+        let creation = TableCreation::builder()
+            .name(name.to_string())
+            .schema(schema);
+        let creation = match spec {
+            Some(s) => creation.partition_spec(s).build(),
+            None => creation.build(),
+        };
+        let mut table = self.catalog.create_table(&ns, creation).await.unwrap();
+        for (i, (batch, partition)) in files.into_iter().enumerate() {
+            // Not by name: file systems may not tell `Orders` from `orders`.
+            let file = format!("wh/{}-{i}.parquet", table.metadata().uuid());
+            let path = self.dir.path().join(file);
+            let mut w = parquet::arrow::ArrowWriter::try_new(
+                std::fs::File::create(&path).unwrap(),
+                batch.schema(),
+                Some(props.clone()),
+            )
+            .unwrap();
+            w.write(&batch).unwrap();
+            w.close().unwrap();
+            let file = DataFileBuilder::default()
+                .content(DataContentType::Data)
+                .file_path(format!("file://{}", path.display()))
+                .file_format(DataFileFormat::Parquet)
+                .file_size_in_bytes(std::fs::metadata(&path).unwrap().len())
+                .record_count(batch.num_rows() as u64)
+                .partition(partition)
+                .partition_spec_id(table.metadata().default_partition_spec_id())
+                .build()
+                .unwrap();
+            let tx = Transaction::new(&table);
+            let tx = tx
+                .fast_append()
+                .add_data_files(vec![file])
+                .apply(tx)
+                .unwrap();
+            table = tx.commit(self.catalog.as_ref()).await.unwrap();
+        }
+        self.stub.0.lock().unwrap().tables.insert(
+            format!("sales\u{1f}{name}"),
+            (
+                serde_json::to_value(table.metadata()).unwrap(),
+                table.metadata_location().unwrap_or_default().to_string(),
+            ),
+        );
+    }
+
+    /// Make `edit` of the current schema's fields the table's new current schema.
+    pub fn evolve(&self, ns: &str, table: &str, edit: impl FnOnce(&mut Vec<Value>)) {
+        self.edit_metadata(ns, table, |md| {
+            let current = md["current-schema-id"].clone();
+            let schemas = md["schemas"].as_array_mut().unwrap();
+            let mut next = schemas
+                .iter()
+                .find(|s| s["schema-id"] == current)
+                .unwrap()
+                .clone();
+            edit(next["fields"].as_array_mut().unwrap());
+            let id = schemas.len();
+            next["schema-id"] = json!(id);
+            schemas.push(next);
+            md["current-schema-id"] = json!(id);
+        });
+    }
+
     pub fn policy(&self, token: &str, p: Policy) {
         self.stub
             .0
@@ -377,6 +464,20 @@ impl Lake {
             .unwrap()
             .policies
             .insert(token.to_string(), p);
+    }
+
+    /// Create a table with rows and serve it.
+    pub async fn add_rows(&self, ns: &str, table: &str, cols: Vec<(&str, Col)>) {
+        create_cols(&self.catalog, &NamespaceIdent::new(ns.into()), table, cols).await;
+        let ident = TableIdent::from_strs([ns, table]).unwrap();
+        let t = self.catalog.load_table(&ident).await.unwrap();
+        self.stub.0.lock().unwrap().tables.insert(
+            format!("{ns}\u{1f}{table}"),
+            (
+                serde_json::to_value(t.metadata()).unwrap(),
+                t.metadata_location().unwrap_or_default().to_string(),
+            ),
+        );
     }
 
     pub fn recorded(&self) -> Vec<Recorded> {
@@ -899,13 +1000,20 @@ pub fn chrono_now() -> i64 {
         .as_secs() as i64
 }
 
+/// A path prefix the stub also answers under (`overrides["prefix"]`).
+pub const PREFIX: &str = "team/lake one";
+
 fn router(stub: Stub) -> Router {
+    let api = Router::new()
+        .route("/namespaces", get(namespaces))
+        .route("/namespaces/{ns}/tables", get(tables))
+        .route("/namespaces/{ns}/tables/{t}", get(load))
+        .route("/namespaces/{ns}/tables/{t}/plan", post(plan))
+        .route("/namespaces/{ns}/tables/{t}/tasks", post(tasks));
     Router::new()
         .route("/v1/config", get(config))
-        .route("/v1/namespaces", get(namespaces))
-        .route("/v1/namespaces/{ns}/tables", get(tables))
-        .route("/v1/namespaces/{ns}/tables/{t}", get(load))
-        .route("/v1/namespaces/{ns}/tables/{t}/plan", post(plan))
+        .nest("/v1", api.clone())
+        .nest("/v1/team/lake%20one", api)
         .route("/files/{*path}", get(file))
         .route("/idp/.well-known/openid-configuration", get(discovery))
         .route("/idp/jwks", get(jwks))
@@ -922,7 +1030,16 @@ impl Stub {
             authorization: g("authorization"),
             request_id: g("x-request-id"),
             traceparent: g("traceparent"),
+            body: Value::Null,
         });
+    }
+
+    /// Namespace levels joined by U+001F, however the configured separator wrote them.
+    fn levels(&self, ns: &str) -> String {
+        match self.0.lock().unwrap().overrides.get("namespace-separator") {
+            Some(s) => ns.replace(&s.replace("%2E", "."), "\u{1f}"),
+            None => ns.to_string(),
+        }
     }
 
     fn policy(&self, h: &HeaderMap) -> Result<Policy, Response> {
@@ -954,7 +1071,8 @@ async fn config(State(s): State<Stub>, h: HeaderMap) -> Response {
     if let Err(r) = s.policy(&h) {
         return r;
     }
-    Json(json!({"defaults": {}, "overrides": {}})).into_response()
+    let overrides = s.0.lock().unwrap().overrides.clone();
+    Json(json!({"defaults": {}, "overrides": overrides})).into_response()
 }
 
 async fn namespaces(
@@ -966,10 +1084,11 @@ async fn namespaces(
     if let Err(r) = s.policy(&h) {
         return r;
     }
-    let st = s.0.lock().unwrap();
     let parent: Option<Vec<String>> = q
         .get("parent")
+        .map(|p| s.levels(p))
         .map(|p| p.split('\u{1f}').map(str::to_string).collect());
+    let st = s.0.lock().unwrap();
     let list: Vec<&Vec<String>> = st
         .namespaces
         .iter()
@@ -985,10 +1104,21 @@ async fn namespaces(
     Json(body).into_response()
 }
 
-async fn tables(State(s): State<Stub>, h: HeaderMap, Path(ns): Path<String>) -> Response {
+/// Pages of one entry when asked for pages; a refusal otherwise, as for a list too long to send whole.
+async fn tables(
+    State(s): State<Stub>,
+    h: HeaderMap,
+    Path(ns): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
     s.record("GET", &format!("/v1/namespaces/{ns}/tables"), &h);
-    if let Err(r) = s.policy(&h) {
-        return r;
+    let p = match s.policy(&h) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let ns = s.levels(&ns);
+    if p.closed.contains(&ns.replace('\u{1f}', ".")) {
+        return StatusCode::FORBIDDEN.into_response();
     }
     let st = s.0.lock().unwrap();
     let ids: Vec<Value> = st
@@ -1000,7 +1130,15 @@ async fn tables(State(s): State<Stub>, h: HeaderMap, Path(ns): Path<String>) -> 
                 .then(|| json!({"namespace": n.split('\u{1f}').collect::<Vec<_>>(), "name": t}))
         })
         .collect();
-    Json(json!({"identifiers": ids})).into_response()
+    let Some(token) = q.get("pageToken") else {
+        return (StatusCode::BAD_REQUEST, "too many tables, use pageToken").into_response();
+    };
+    let at: usize = token.parse().unwrap_or(0);
+    let mut body = json!({"identifiers": ids.get(at).into_iter().collect::<Vec<_>>()});
+    if at + 1 < ids.len() {
+        body["next-page-token"] = json!((at + 1).to_string());
+    }
+    Json(body).into_response()
 }
 
 fn creds(st: &StubState, p: &Policy) -> Value {
@@ -1018,6 +1156,7 @@ async fn load(
         Ok(p) => p,
         Err(r) => return r,
     };
+    let ns = s.levels(&ns);
     let st = s.0.lock().unwrap();
     let hidden = p
         .hidden
@@ -1047,6 +1186,9 @@ async fn plan(
     Json(req): Json<Value>,
 ) -> Response {
     s.record("POST", &format!("/v1/namespaces/{ns}/tables/{t}/plan"), &h);
+    if let Some(r) = s.0.lock().unwrap().recorded.last_mut() {
+        r.body = req.clone();
+    }
     let p = match s.policy(&h) {
         Ok(p) => p,
         Err(r) => return r,
@@ -1080,7 +1222,9 @@ async fn plan(
                 .collect()
         })
         .unwrap_or_default();
-    let mut scan = table.scan().select(select);
+    // A real server binds names to the snapshot's schema only when told to; ids are the same.
+    let _ = select;
+    let mut scan = table.scan().select_empty();
     if let Some(id) = req["snapshot-id"].as_i64() {
         scan = scan.snapshot_id(id);
     }
@@ -1115,7 +1259,7 @@ async fn plan(
         .iter()
         .map(|task| {
             json!({
-                "data-file": {"content": "data", "file-path": to_url(task.data_file_path()), "file-format": "parquet", "spec-id": 0, "partition": [],
+                "data-file": {"content": "data", "file-path": to_url(task.data_file_path()), "file-format": "parquet", "spec-id": task.partition_spec().map(|s| s.spec_id()).unwrap_or(0), "partition": partition_json(task),
                     "file-size-in-bytes": task.file_size_in_bytes(), "record-count": task.record_count().unwrap_or(0)},
                 "delete-file-references": if delete_files.is_empty() { vec![] } else { vec![0] },
             })
@@ -1123,7 +1267,40 @@ async fn plan(
         .collect();
     let _ = warehouse;
     let st = s.0.lock().unwrap();
+    if p.plan_tasks {
+        let plan_tasks: Vec<String> = fst.iter().map(Value::to_string).collect();
+        return Json(json!({"status": "completed", "plan-tasks": plan_tasks, "storage-credentials": creds(&st, &p)})).into_response();
+    }
     Json(json!({"status": "completed", "file-scan-tasks": fst, "delete-files": delete_files, "storage-credentials": creds(&st, &p)})).into_response()
+}
+
+/// A plan task is the JSON of its one file scan task.
+async fn tasks(
+    State(s): State<Stub>,
+    h: HeaderMap,
+    Path((ns, t)): Path<(String, String)>,
+    Json(req): Json<Value>,
+) -> Response {
+    s.record("POST", &format!("/v1/namespaces/{ns}/tables/{t}/tasks"), &h);
+    s.delay().await;
+    let task: Value = serde_json::from_str(req["plan-task"].as_str().unwrap()).unwrap();
+    Json(json!({"file-scan-tasks": [task]})).into_response()
+}
+
+fn partition_json(task: &iceberg::scan::FileScanTask) -> Vec<Value> {
+    let (Some(spec), Some(values)) = (task.partition_spec(), task.partition()) else {
+        return vec![];
+    };
+    let types = spec.partition_type(task.schema()).unwrap();
+    values
+        .fields()
+        .iter()
+        .zip(types.fields())
+        .map(|(v, f)| match v {
+            Some(v) => Literal::try_into_json(v.clone(), &f.field_type).unwrap(),
+            None => Value::Null,
+        })
+        .collect()
 }
 
 async fn file(
@@ -1163,10 +1340,14 @@ async fn discovery(State(s): State<Stub>) -> Json<Value> {
     )
 }
 
-async fn jwks() -> Json<Value> {
+async fn jwks(State(s): State<Stub>, h: HeaderMap) -> Response {
+    s.record("GET", "/idp/jwks", &h);
+    if s.0.lock().unwrap().fail_jwks {
+        return StatusCode::BAD_GATEWAY.into_response();
+    }
     Json(
         json!({"keys": [{"kty": "RSA", "kid": "k1", "use": "sig", "alg": "RS256", "n": N.trim(), "e": "AQAB"}]}),
-    )
+    ).into_response()
 }
 
 async fn token_endpoint(State(s): State<Stub>, h: HeaderMap, body: String) -> Response {

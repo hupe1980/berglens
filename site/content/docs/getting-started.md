@@ -1,21 +1,23 @@
 +++
 title = "Getting started"
-description = "Install berglens, point it at an Iceberg REST catalog, and run your first governed query from the terminal, the web UI and an AI agent."
+description = "Install berglens, connect it to an Iceberg REST catalog, and run your first governed SQL query from the terminal, the web UI or an AI agent."
 weight = 1
+[extra]
+seo_title = "Getting started: query an Iceberg REST catalog"
 +++
 
-berglens needs one thing: the URL of an Iceberg REST catalog (Polaris, Lakekeeper, Gravitino,
-Unity Catalog, Nessie, rustberg, AWS Glue's REST endpoint…). It reads table metadata from the
+berglens needs one thing: the URL of an Iceberg REST catalog that accepts bearer tokens, such as
+Polaris, Lakekeeper, Gravitino, Unity Catalog, Nessie or rustberg. It reads table metadata from the
 catalog and data files from object storage. It never writes either.
 
 ## Install
 
 ```bash
 brew install hupe1980/tap/berglens   # macOS (Apple Silicon) and Linux (x86_64, arm64)
-cargo install berglens               # anywhere Rust 1.95+ builds; the UI comes with the crate
+cargo install berglens               # needs Rust 1.95+ and protoc; the UI is included
 ```
 
-`brew upgrade berglens` moves to a new release. Every release also carries one archive per
+Every release also carries one archive per
 platform (`berglens-v<version>-<target>.tar.gz`, a static binary on Linux) with a `.sha256` beside
 it and all of them in `checksums.txt`:
 
@@ -49,7 +51,8 @@ berglens query "select region, count(*) from sales.orders group by region"
 
 The footer is the answer's **provenance**: which tables and snapshots were read, which of the
 catalog's restrictions applied to you, and the request id the catalog's audit trail knows this read
-by. `--format json` or `--format csv` writes rows to stdout and provenance to stderr, so you can pipe.
+by. `--format json` or `--format csv` writes rows to stdout and provenance to stderr, so you can pipe;
+decimals stay exact ([values in JSON](@/docs/configuration.md#values-in-json)).
 
 Tables are addressed as `namespace.table`; a nested namespace is quoted: `"a.b".t`.
 
@@ -64,7 +67,9 @@ Paste your token under **Token** (it stays in that browser tab). Ask a question 
 a table. See [The UI](@/docs/ui.md).
 
 On any address other than loopback, `serve` refuses to start until you choose how callers are
-identified — see [Identity](@/docs/identity.md).
+identified — see [Identity](@/docs/identity.md). Reached by a name (`https://lens.example.com`,
+`http://berglens:7070`), it also needs to know that name: see
+[Operating berglens](@/docs/operating.md#container-image).
 
 ## Add metrics and contracts
 

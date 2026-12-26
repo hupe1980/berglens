@@ -2,6 +2,7 @@
 
 mod support;
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use arrow::array::{AsArray, Int64Array};
@@ -13,14 +14,18 @@ use berglens::session::Lens;
 use futures::TryStreamExt;
 use serde_json::json;
 use support::{AUDIENCE, Lake, Policy, token};
+use tokio::sync::Semaphore;
 use tonic::transport::Channel;
 
 async fn spawn(cfg: &Config) -> String {
+    spawn_with(cfg, Arc::new(Semaphore::new(4))).await
+}
+
+async fn spawn_with(cfg: &Config, slots: Arc<Semaphore>) -> String {
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = l.local_addr().unwrap();
-    drop(l);
     let lens = Lens::new(cfg).unwrap();
-    tokio::spawn(async move { berglens::flight::serve(lens, addr, 4).await.unwrap() });
+    tokio::spawn(async move { berglens::flight::serve(lens, l, slots).await.unwrap() });
     tokio::time::sleep(Duration::from_millis(150)).await;
     format!("http://{addr}")
 }
@@ -168,5 +173,77 @@ async fn writes_and_files_are_refused_and_budgets_apply() {
         run(&url, None, "select * from sales.orders limit 3")
             .await
             .is_ok()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_result_being_sent_holds_its_slot() {
+    let lake = Lake::new().await;
+    let slots = Arc::new(Semaphore::new(1));
+    let mut cfg = lake.config(None);
+    cfg.budget.rows = 100_000_000;
+    let url = spawn_with(&cfg, slots.clone()).await;
+    let ch = Channel::from_shared(url).unwrap().connect().await.unwrap();
+    let mut c = FlightSqlServiceClient::new(ch);
+    let info = c
+        .execute("select * from generate_series(1, 50000000)".into(), None)
+        .await
+        .unwrap();
+    let ticket = info.endpoint[0].ticket.clone().unwrap();
+    let mut stream = c.do_get(ticket).await.unwrap();
+    assert!(stream.try_next().await.unwrap().is_some());
+    assert_eq!(slots.available_permits(), 0, "still sending");
+    drop(stream);
+    drop(c);
+    for _ in 0..100 {
+        if slots.available_permits() == 1 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the slot was not given back");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_metadata_calls_list_the_catalog() {
+    let lake = Lake::new().await;
+    let url = spawn(&lake.config(None)).await;
+    run(&url, None, "select count(*) from sales.orders")
+        .await
+        .unwrap();
+    let lists = |lake: &Lake| {
+        lake.recorded()
+            .iter()
+            .filter(|r| r.path == "/v1/namespaces" || r.path.ends_with("/tables"))
+            .count()
+    };
+    assert_eq!(lists(&lake), 0);
+    let out = run(
+        &url,
+        None,
+        "select table_name from information_schema.tables where table_schema = 'sales'",
+    )
+    .await
+    .unwrap();
+    assert_eq!(out.iter().map(|b| b.num_rows()).sum::<usize>(), 3);
+    assert!(lists(&lake) > 0);
+}
+
+/// The same second run as over HTTP: sorts that want more memory than there is still answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn sorts_finish_in_little_memory() {
+    let lake = Lake::new().await;
+    let mut c = lake.config(None);
+    c.budget.memory = 48 << 20;
+    let url = spawn(&c).await;
+    let sql = "select v from (select value v, repeat(cast(value as varchar), 50) s \
+               from generate_series(1000000, 1399999)) order by s desc offset 399999";
+    let b = run(&url, None, sql).await.unwrap();
+    let v = b.iter().find(|b| b.num_rows() > 0).unwrap();
+    assert_eq!(
+        v.column(0)
+            .as_primitive::<arrow::datatypes::Int64Type>()
+            .value(0),
+        1000000
     );
 }

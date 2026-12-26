@@ -1,7 +1,5 @@
 {% extends "base.html" %}
 
-{# A 404 must not be indexed, or search engines accumulate one soft-404 per bad
-   link and treat the whole path as low quality. #}
 {% block robots %}<meta name="robots" content="noindex, follow">{% endblock robots %}
 
 {% block content %}
@@ -10,8 +8,7 @@
     <p class="notfound__code">404</p>
     <h1>That page is not here</h1>
     <p class="notfound__lede">
-      The link may be from an older version of this site — the documentation moved
-      from a flat set of pages to grouped sections. Everything below still exists.
+      The address may be mistyped or the page may have moved. These pages exist:
     </p>
 
     <div class="hero__actions">

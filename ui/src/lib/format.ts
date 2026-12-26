@@ -9,6 +9,21 @@ export function bytes(n: number | string | undefined): string {
   return i ? `${v.toFixed(1)} ${u[i]}` : `${v} ${u[i]}`;
 }
 
+/** Whether a column of this Arrow type holds plain numbers. */
+export const isNumeric = (type: string) => /^(U?Int|Float|Decimal)\d/.test(type);
+
+const POINT = (1.5).toLocaleString().charAt(1);
+
+/** A query result's value with every digit it came with: numbers are grouped, never rounded. The API sends
+ *  decimals and 64-bit integers a JavaScript number cannot hold as text. */
+export function cell(v: unknown, numeric: boolean): string {
+  const text = typeof v === "object" ? JSON.stringify(v) : String(v);
+  const [, sign, whole, fraction] = (numeric && /^(-?)(\d+)(?:\.(\d+))?$/.exec(text)) || [];
+  if (whole === undefined) return text;
+  return sign + BigInt(whole).toLocaleString() + (fraction === undefined ? "" : POINT + fraction);
+}
+
+/** A measurement for people, rounded to four decimals. */
 export function num(v: unknown): string {
   if (typeof v === "number") return Number.isInteger(v) ? v.toLocaleString() : v.toLocaleString(undefined, { maximumFractionDigits: 4 });
   if (v === null || v === undefined) return "";

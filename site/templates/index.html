@@ -2,8 +2,6 @@
 
 {% block body_class %}page-home{% endblock body_class %}
 
-
-
 {% block content %}
 <main id="content">
 
@@ -36,8 +34,8 @@
 
 <section class="strip" aria-label="At a glance">
   <div class="strip__inner">
-    <div class="stat"><span class="stat__n">9 / 9</span><span class="stat__l">Iceberg masking actions enforced</span></div>
-    <div class="stat"><span class="stat__n">43/43</span><span class="stat__l">Ossie SQL compliance cases exact, none wrong</span></div>
+    <div class="stat"><span class="stat__n">9/9</span><span class="stat__l">Iceberg masking actions enforced</span></div>
+    <div class="stat"><span class="stat__n">43/43</span><span class="stat__l">Ossie SQL compliance cases exact</span></div>
     <div class="stat"><span class="stat__n">0</span><span class="stat__l">writes to your tables</span></div>
     <div class="stat"><span class="stat__n">1</span><span class="stat__l">binary, any REST catalog</span></div>
   </div>
@@ -161,7 +159,8 @@ open http://localhost:7070/ui/</code></pre>
       </article>
       <article class="shape">
         <h3>In CI</h3>
-<pre><code class="language-bash">BERGLENS_CONTRACTS=contracts/ berglens check --ref audit
+<pre><code class="language-bash">BERGLENS_CONTRACTS=contracts/ berglens check \
+  --table sales.events --ref audit
 # exit 1: the staged branch is not publishable</code></pre>
       </article>
       <article class="shape">
@@ -170,6 +169,18 @@ open http://localhost:7070/ui/</code></pre>
     "url": "https://lens.example.com/mcp" } } }</code></pre>
       </article>
     </div>
+  </div>
+</section>
+
+<section class="section">
+  <div class="wrap">
+    <h2 class="section__title">Questions</h2>
+    <dl class="faq">
+      {%- for f in config.extra.faq %}
+      <dt>{{ f.q }}</dt>
+      <dd>{{ f.a }}</dd>
+      {%- endfor %}
+    </dl>
   </div>
 </section>
 

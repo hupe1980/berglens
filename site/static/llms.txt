@@ -1,0 +1,26 @@
+# berglens
+
+> Read-only SQL, governed metrics, data contracts and MCP for AI agents over any Apache Iceberg REST catalog, enforcing its row filters and column masks.
+
+## Docs
+
+- [Getting started](https://hupe1980.github.io/berglens/docs/getting-started/): Install berglens, connect it to an Iceberg REST catalog, and run your first governed SQL query from the terminal, the web UI or an AI agent.
+- [The UI](https://hupe1980.github.io/berglens/docs/ui/): The berglens web UI: ask in plain words or SQL, see the tables read and the policy applied, and check contracts, products and table health.
+- [SQL and provenance](https://hupe1980.github.io/berglens/docs/sql/): Run read-only SQL on Apache Iceberg tables: parameters, branches, tags and time travel, file pruning, query budgets and provenance.
+- [Metrics (Apache Ossie)](https://hupe1980.github.io/berglens/docs/metrics/): Define metrics once in Apache Ossie and query them by name: automatic joins, no double counting, and error codes instead of guesses.
+- [MCP for AI agents](https://hupe1980.github.io/berglens/docs/mcp/): Connect Claude, ChatGPT or any MCP client to Apache Iceberg: governed metrics, contract checks and scoped SQL, under the user's identity.
+- [Flight SQL, ADBC and Grafana](https://hupe1980.github.io/berglens/docs/flight-grafana/): Query Apache Iceberg from pandas, Polars and BI tools over Arrow Flight SQL and ADBC, and build Grafana dashboards on the HTTP API.
+- [Embedding berglens](https://hupe1980.github.io/berglens/docs/embedding/): Use berglens as a Rust library: one Lens per catalog, bound parameters, exact table names, fast repeated lookups and provenance.
+- [Read restrictions](https://hupe1980.github.io/berglens/docs/restrictions/): How berglens enforces Iceberg REST read restrictions: the row filter and all nine column masks apply inside the scan, or the query fails.
+- [Identity](https://hupe1980.github.io/berglens/docs/identity/): How berglens identifies callers to an Iceberg catalog: forward their token, exchange an SSO token (RFC 8693), or use one service credential.
+- [Data contracts and lineage](https://hupe1980.github.io/berglens/docs/quality/): Run ODCS data contracts on Apache Iceberg: quality rules, freshness and volume checks, CI exit codes, write-audit-publish and OpenLineage.
+- [Data products](https://hupe1980.github.io/berglens/docs/products/): Publish ODPS data products on Apache Iceberg: owners, support channels and output ports, checked against their data contracts.
+- [Erasure check](https://hupe1980.github.io/berglens/docs/erasure/): Check a GDPR erasure on Apache Iceberg: which snapshots, branches and tags still hold a subject's rows, and when expiry can remove them.
+- [Configuration](https://hupe1980.github.io/berglens/docs/configuration/): Every berglens setting, environment variable, exit code and HTTP API route, with defaults and the format of values in JSON.
+- [Operating berglens](https://hupe1980.github.io/berglens/docs/operating/): Run berglens in production: container image, host names, health probes, logs, Prometheus and OpenTelemetry metrics, and alert rules.
+- [Security model](https://hupe1980.github.io/berglens/docs/security/): What berglens guarantees and how: read-only access, per-caller identity, fail-closed Iceberg restrictions, query budgets, no printed secrets.
+
+## Source
+
+- [GitHub](https://github.com/hupe1980/berglens): Rust, Apache-2.0 OR MIT
+- [Rust API](https://docs.rs/berglens): the library

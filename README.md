@@ -2,7 +2,7 @@
 
 **Ask your Apache Iceberg lake — and get governed answers.**
 
-berglens is a read-only lens over any Iceberg REST catalog: SQL, metrics defined once in
+berglens is a read-only query layer over any Iceberg REST catalog: SQL, metrics defined once in
 [Apache Ossie](https://github.com/apache/ossie), [ODCS](https://bitol-io.github.io/open-data-contract-standard/)
 data-contract checks, and an [MCP](https://modelcontextprotocol.io/) server for AI agents. Every
 answer runs as the person asking, honours the catalog's row filters and column masks, and shows
@@ -38,6 +38,8 @@ what it read. It never writes your tables.
   failing table notifies its owner once.
 - 🧹 **Erasure you can prove.** Which retained snapshots, branches and tags still hold a
   subject's rows, and when expiry can remove them.
+- ⚡ **Skips what cannot match.** Files, row groups and pages; metadata stays in memory between
+  queries, restrictions never.
 - 🛰️ **Arrow Flight SQL** for ADBC, pandas, Polars and BI tools.
 
 [![An analyst's answer: only EU rows, emails masked, cards showing the last four digits](https://raw.githubusercontent.com/hupe1980/berglens/main/site/static/screenshots/ask-restricted.webp)](https://raw.githubusercontent.com/hupe1980/berglens/main/site/static/screenshots/ask-restricted.webp)
@@ -47,7 +49,7 @@ what it read. It never writes your tables.
 ## 🚀 Quick start
 
 ```bash
-brew install hupe1980/tap/berglens                           # or: cargo install berglens
+brew install hupe1980/tap/berglens                           # or: cargo install berglens (needs protoc)
 
 export BERGLENS_CATALOG=https://catalog.example/api/catalog
 export BERGLENS_TOKEN=…                                      # your token for the catalog
@@ -74,9 +76,9 @@ Metrics and contracts:
 export BERGLENS_MODELS=models/          # Apache Ossie models: *.ossie.yaml
 export BERGLENS_CONTRACTS=contracts/    # ODCS contracts: *.odcs.yaml
 
-berglens metric total_revenue --by customers.region --where "customers.segment = 'SMB'"
-berglens check                          # exit 1 when a blocking rule fails
-berglens check --ref audit              # the staged branch, before it is published
+berglens metric orders.total_revenue --by customers.region --where "customers.segment = 'SMB'"
+berglens check                                           # exit 1 when a blocking rule fails
+berglens check --table sales.events --ref audit          # the staged branch, before it is published
 berglens check --table sales.events --last-publishable   # main is broken: what to read instead
 ```
 
@@ -100,6 +102,7 @@ For an agent, run `berglens serve --identity exchange` and point the MCP client 
 | [Data products](https://hupe1980.github.io/berglens/docs/products/) | ODPS products, owners, ports and their tables |
 | [Erasure check](https://hupe1980.github.io/berglens/docs/erasure/) | where deleted rows are still readable, and until when |
 | [Flight SQL and Grafana](https://hupe1980.github.io/berglens/docs/flight-grafana/) | ADBC, pandas, dashboards |
+| [Embedding](https://hupe1980.github.io/berglens/docs/embedding/) | the Rust library: bound parameters, table names, fast lookups |
 | [Configuration](https://hupe1980.github.io/berglens/docs/configuration/) | every setting, the HTTP API, exit codes |
 | [Operating](https://hupe1980.github.io/berglens/docs/operating/) | the container image, Prometheus/OTel metrics, alert rules, health, logs |
 | [Security model](https://hupe1980.github.io/berglens/docs/security/) | what is guaranteed, and how |

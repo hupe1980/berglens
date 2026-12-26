@@ -1,22 +1,22 @@
 <script lang="ts">
   import type { Column } from "../lib/api";
-  import { num } from "../lib/format";
+  import { cell, isNumeric } from "../lib/format";
 
   let { columns, rows, caption = undefined }: { columns: Column[]; rows: unknown[][]; caption?: string } = $props();
-  const numeric = $derived(columns.map((c) => /Int|Float|Decimal|UInt/.test(c.type)));
+  const numeric = $derived(columns.map((c) => isNumeric(c.type)));
 </script>
 
 <div class="scroll">
   <table>
     {#if caption}<caption class="sr-only">{caption}</caption>{/if}
     <thead>
-      <tr>{#each columns as c}<th scope="col" class:right={numeric[columns.indexOf(c)]}>{c.name}</th>{/each}</tr>
+      <tr>{#each columns as c, i}<th scope="col" class:right={numeric[i]}>{c.name}</th>{/each}</tr>
     </thead>
     <tbody>
       {#each rows as row}
         <tr>
           {#each row as v, i}
-            {#if v === null}<td class="null" class:right={numeric[i]}>null</td>{:else}<td class:right={numeric[i]} class:num={numeric[i]}>{num(v)}</td>{/if}
+            {#if v === null}<td class="null" class:right={numeric[i]}>null</td>{:else}<td class:right={numeric[i]} class:num={numeric[i]}>{cell(v, numeric[i]!)}</td>{/if}
           {/each}
         </tr>
       {/each}

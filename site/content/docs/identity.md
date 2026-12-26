@@ -1,7 +1,9 @@
 +++
 title = "Identity"
-description = "How berglens identifies callers to the Iceberg catalog: forward a catalog token, exchange an SSO token (RFC 8693), or use one service credential — with request ids that join every read to the catalog's audit trail."
+description = "How berglens identifies callers to an Iceberg catalog: forward their token, exchange an SSO token (RFC 8693), or use one service credential."
 weight = 21
+[extra]
+seo_title = "Per-user identity for Iceberg catalogs"
 +++
 
 The catalog, not berglens, decides who may read what. berglens's job is to make sure the catalog
@@ -30,6 +32,10 @@ client_id = "berglens"
 client_secret_file = "/run/secrets/berglens"
 exchange = { audience = "catalog" }    # or resource = "…", scope = "…"
 ```
+
+**How soon a change applies.** An exchanged token is reused for at most five minutes, and never beyond
+the expiry of the token it came from. Signing keys are fetched again after ten minutes, so a key the
+provider withdraws stops working. When the provider cannot be reached by then, tokens are refused.
 
 ## Rules that hold in every mode
 

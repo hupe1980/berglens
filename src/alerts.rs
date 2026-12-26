@@ -1,15 +1,13 @@
 //! Telling a product's owner when its data fails.
 //!
-//! After a check run, every report that is not publishable — and describes the table itself (it
-//! loaded, without read restrictions; not one caller's view or access) — goes to the observability
-//! management ports of the products offering its table — for the current snapshot or a named branch
-//! or tag, never for a snapshot id picked from history. Only rules that ran and failed notify. A
-//! notice carries a one-line `text` (Slack and Teams incoming webhooks render it) and the failed
-//! rules' ids, values and expectations — never engine messages, which can quote row values. Each
-//! failing (url, table, snapshot, contract) is delivered once per process; a failed delivery is
-//! retried by the next check. Delivery failures are logged, never raised.
+//! A notice goes to the observability management ports of the products offering the table when a
+//! report is not publishable and describes the table itself: it loaded, without read restrictions,
+//! at the current snapshot or a named ref. It carries a one-line `text` (Slack and Teams incoming
+//! webhooks render it) and the failed rules' ids, values and expectations, never engine messages,
+//! which can quote row values. Each failing (url, table, snapshot, contract) is delivered once per
+//! process; a failed delivery is logged and counted, and the next check sends it again.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::Mutex;
 
 use serde_json::json;
@@ -21,7 +19,8 @@ use crate::quality::{Contracts, Status, TableReport};
 #[derive(Debug)]
 pub struct Alerts {
     http: reqwest::Client,
-    sent: Mutex<HashSet<String>>,
+    /// Notice → whether it arrived; `false` while it is on its way.
+    sent: Mutex<HashMap<String, bool>>,
 }
 
 impl Default for Alerts {
@@ -32,20 +31,29 @@ impl Default for Alerts {
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .unwrap_or_default(),
-            sent: Mutex::new(HashSet::new()),
+            sent: Mutex::new(HashMap::new()),
         }
     }
 }
 
 impl Alerts {
-    /// Send the notices `reports` call for; returns how many were delivered.
+    /// The notices for `keys` did not arrive: the next check sends them again.
+    fn forget(&self, keys: &[String]) {
+        let mut sent = self.sent.lock().unwrap();
+        for k in keys {
+            sent.remove(k);
+        }
+    }
+
+    /// Send the notices `reports` call for; returns how many have not arrived (failed, or still on
+    /// their way from another check).
     pub async fn notify(
         &self,
         reports: &[TableReport],
         products: &Products,
         contracts: &Contracts,
     ) -> usize {
-        let mut delivered = 0;
+        let mut missing = 0;
         for r in reports
             .iter()
             .filter(|r| !r.publishable && r.describes_table)
@@ -73,11 +81,17 @@ impl Alerts {
             }
             for p in products.offering(&r.table, contracts) {
                 for url in p.alert_urls() {
-                    // One notice per failing snapshot, however the ref was spelt.
-                    let key = format!(
-                        "{url}\u{1f}{}\u{1f}{:?}\u{1f}{}",
-                        r.table, r.snapshot_id, r.contract
-                    );
+                    // One notice per failing snapshot, however the ref was spelt, and another when a
+                    // rule fails that none has named: a contract changes while the snapshot stays.
+                    let mut keys: Vec<String> = failed
+                        .iter()
+                        .map(|x| {
+                            format!(
+                                "{url}\u{1f}{}\u{1f}{:?}\u{1f}{}\u{1f}{}\u{1f}{}",
+                                r.table, r.snapshot_id, r.contract, x["rule"], x["expected"]
+                            )
+                        })
+                        .collect();
                     {
                         // Reserved while in flight, so overlapping checks send it once; released
                         // again if delivery fails, so the next check retries.
@@ -85,9 +99,13 @@ impl Alerts {
                         if sent.len() >= 10_000 {
                             sent.clear(); // bounded memory: forget rather than grow without end
                         }
-                        if !sent.insert(key.clone()) {
+                        let on_its_way = keys.iter().any(|k| sent.get(k) == Some(&false));
+                        keys.retain(|k| !sent.contains_key(k));
+                        if keys.is_empty() {
+                            missing += usize::from(on_its_way);
                             continue;
                         }
+                        sent.extend(keys.iter().map(|k| (k.clone(), false)));
                     }
                     let at = match &r.reference {
                         Some(x) => format!("{}@{x}", r.table),
@@ -135,16 +153,20 @@ impl Alerts {
                     });
                     match self.http.post(url).json(&body).send().await {
                         Ok(resp) if resp.status().is_success() => {
-                            delivered += 1;
+                            let mut sent = self.sent.lock().unwrap();
+                            sent.extend(keys.into_iter().map(|k| (k, true)));
+                            drop(sent);
                             crate::telemetry::record_notice(true);
                         }
                         Ok(resp) => {
-                            self.sent.lock().unwrap().remove(&key);
+                            missing += 1;
+                            self.forget(&keys);
                             crate::telemetry::record_notice(false);
                             tracing::warn!("alert to {}: {}", p.id, resp.status())
                         }
                         Err(e) => {
-                            self.sent.lock().unwrap().remove(&key);
+                            missing += 1;
+                            self.forget(&keys);
                             crate::telemetry::record_notice(false);
                             tracing::warn!("alert to {}: {}", p.id, crate::catalog::without_url(&e))
                         }
@@ -152,6 +174,6 @@ impl Alerts {
                 }
             }
         }
-        delivered
+        missing
     }
 }

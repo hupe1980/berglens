@@ -3,7 +3,14 @@
 mod support;
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
+
+use arrow::array::{
+    ArrayRef, BooleanArray, Date32Array, Decimal128Array, Float32Array, Float64Array, Int64Array,
+    RecordBatch, StringArray,
+};
+use arrow::datatypes::{Field, Schema as ArrowSchema};
 
 use berglens::config::{Config, IdentityMode};
 use berglens::quality::{Contracts, Status, TableReport};
@@ -11,8 +18,10 @@ use berglens::secret::Secret;
 use berglens::server::{AppState, router};
 use berglens::session::Lens;
 use berglens::trace::Correlation;
+use iceberg::spec::{NestedField, PrimitiveType, Schema, Struct, Type};
+use parquet::file::properties::WriterProperties;
 use serde_json::{Value, json};
-use support::{Lake, Policy};
+use support::{Lake, Policy, fid};
 
 const CONTRACT: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -243,5 +252,367 @@ async fn check_all_is_computed_per_caller() {
         rows(&all(None).await),
         (false, json!(10.0)),
         "nothing carried over"
+    );
+}
+
+/// A config whose only contract is `yaml`.
+fn with_contract(lake: &Lake, dir: &tempfile::TempDir, yaml: &str) -> Config {
+    let path = dir.path().join("c.odcs.yaml");
+    std::fs::write(&path, yaml).unwrap();
+    let mut c = lake.config(None);
+    c.quality.contracts = vec![path];
+    c
+}
+
+fn statuses(r: &TableReport) -> HashMap<&str, Status> {
+    r.results
+        .iter()
+        .map(|x| (x.rule.as_str(), x.status))
+        .collect()
+}
+
+/// A comparison berglens cannot read is an error, never a different comparison.
+#[tokio::test]
+async fn comparisons_are_read_or_refused() {
+    let lake = Lake::new().await;
+    let dir = tempfile::tempdir().unwrap();
+    let c = with_contract(
+        &lake,
+        &dir,
+        r#"
+apiVersion: v3.2.0
+kind: DataContract
+id: comparisons
+servers:
+  - {server: lake, type: iceberg, namespace: sales}
+schema:
+  - name: orders
+    quality:
+      - {id: text.number, metric: rowCount, mustBe: "10"}
+      - {id: text.other, metric: rowCount, mustBe: "11"}
+      - {id: words, metric: rowCount, mustBe: ten}
+      - {id: words.not, metric: rowCount, mustNotBe: ten}
+      - {id: misspelt, metric: rowCount, mustBeAtMost: 5}
+      - {id: misspelt.library, type: library, metric: rowCount, mustBeLess: 5}
+      - {id: sql.bare, type: sql, query: "SELECT COUNT(*) FROM {object}"}
+      - {id: all.of.them, metric: rowCount, mustBe: 10, mustBeLessThan: 5}
+      - {id: between.and, metric: rowCount, mustBeBetween: [5, 20], mustNotBe: 10}
+      - {id: default, metric: rowCount}
+"#,
+    );
+    let r = check(&c).await;
+    let s = statuses(&r);
+    let mut wrong = Vec::new();
+    for (rule, want) in [
+        ("text.number", Status::Passed),
+        ("text.other", Status::Failed),
+        ("words", Status::Error),
+        ("words.not", Status::Error),
+        ("misspelt", Status::Error),
+        ("misspelt.library", Status::Error),
+        ("sql.bare", Status::Error),
+        ("all.of.them", Status::Failed),
+        ("between.and", Status::Failed),
+        ("default", Status::Passed),
+    ] {
+        if s[rule] != want {
+            wrong.push((rule, s[rule]));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+    let of = |id: &str| r.results.iter().find(|x| x.rule == id).unwrap();
+    assert_eq!(of("text.number").expected, "= 10");
+    assert_eq!(of("all.of.them").expected, "= 10 and < 5");
+    assert!(
+        of("misspelt")
+            .message
+            .as_ref()
+            .unwrap()
+            .contains("mustBeAtMost")
+    );
+}
+
+/// A list that allows nothing never means that everything is allowed.
+#[tokio::test]
+async fn lists_of_values_are_read_or_refused() {
+    let lake = Lake::new().await;
+    let dir = tempfile::tempdir().unwrap();
+    let c = with_contract(
+        &lake,
+        &dir,
+        r#"
+apiVersion: v3.2.0
+kind: DataContract
+id: lists
+servers:
+  - {server: lake, type: iceberg, namespace: sales}
+schema:
+  - name: orders
+    properties:
+      - name: region
+        quality:
+          - {id: empty, metric: invalidValues, arguments: {validValues: []}}
+          - {id: only.null, metric: invalidValues, arguments: {validValues: [null]}}
+          - {id: nested, metric: invalidValues, arguments: {validValues: [EU, US, {a: 1}]}}
+          - {id: missing.nested, metric: missingValues, arguments: {missingValues: [[n/a]]}}
+          - {id: missing.null, metric: missingValues, arguments: {missingValues: [null, "n/a"]}}
+      - name: id
+        quality:
+          - {id: ints, metric: invalidValues, arguments: {validValues: [1, 2, 3, 4, 5, 6, 7, 8, 9]}, mustBe: 1}
+"#,
+    );
+    let r = check(&c).await;
+    let s = statuses(&r);
+    assert_eq!(s["empty"], Status::Error, "{:?}", r.results);
+    let only = r.results.iter().find(|x| x.rule == "only.null").unwrap();
+    assert_eq!((only.status, only.actual), (Status::Failed, Some(10.0)));
+    assert_eq!(s["nested"], Status::Error);
+    assert_eq!(s["missing.nested"], Status::Error);
+    assert_eq!(s["missing.null"], Status::Passed);
+    assert_eq!(s["ints"], Status::Passed, "{:?}", r.results);
+}
+
+/// `1`, `1.0` and `"1"` are one number, whatever the column's type; a value the column cannot hold is
+/// a mistake in the contract.
+#[tokio::test]
+async fn listed_values_are_compared_in_the_columns_type() {
+    let lake = Lake::new().await;
+    let decimal = PrimitiveType::Decimal {
+        precision: 30,
+        scale: 2,
+    };
+    let big = 1234567890123456789012345678i128;
+    let columns: Vec<(&str, PrimitiveType, ArrayRef)> = vec![
+        (
+            "l",
+            PrimitiveType::Long,
+            Arc::new(Int64Array::from(vec![9007199254740993, 2, -1])),
+        ),
+        (
+            "d",
+            PrimitiveType::Double,
+            Arc::new(Float64Array::from(vec![1.0, 2.5, f64::NAN])),
+        ),
+        (
+            "f",
+            PrimitiveType::Float,
+            Arc::new(Float32Array::from(vec![0.1, 2.0, -0.0])),
+        ),
+        (
+            "m",
+            decimal,
+            Arc::new(
+                Decimal128Array::from(vec![big, 150, 100])
+                    .with_precision_and_scale(30, 2)
+                    .unwrap(),
+            ),
+        ),
+        (
+            "b",
+            PrimitiveType::Boolean,
+            Arc::new(BooleanArray::from(vec![true, false, true])),
+        ),
+        (
+            "s",
+            PrimitiveType::String,
+            Arc::new(StringArray::from(vec!["1", "1.0", "x"])),
+        ),
+        (
+            "day",
+            PrimitiveType::Date,
+            Arc::new(Date32Array::from(vec![0, 1, 2])),
+        ),
+    ];
+    let id = |i: usize| i as i32 + 1;
+    let schema = Schema::builder()
+        .with_fields(columns.iter().enumerate().map(|(i, (n, t, _))| {
+            NestedField::optional(id(i), *n, Type::Primitive(t.clone())).into()
+        }))
+        .build()
+        .unwrap();
+    let fields: Vec<Field> = columns
+        .iter()
+        .enumerate()
+        .map(|(i, (n, _, a))| fid(Field::new(*n, a.data_type().clone(), true), id(i)))
+        .collect();
+    let batch = RecordBatch::try_new(
+        Arc::new(ArrowSchema::new(fields)),
+        columns.iter().map(|(_, _, a)| a.clone()).collect(),
+    )
+    .unwrap();
+    lake.add_table(
+        "typed",
+        schema,
+        None,
+        vec![(batch, Struct::empty())],
+        WriterProperties::builder().build(),
+    )
+    .await;
+    let mut rules = String::new();
+    let mut want = Vec::new();
+    for (i, (col, metric, list, bad)) in [
+        (
+            "l",
+            "validValues",
+            "[9007199254740993, 2.0, \"-1\"]",
+            Some(0.0),
+        ),
+        ("l", "validValues", "[9007199254740992, 2, -1]", Some(1.0)),
+        ("d", "validValues", "[1, 2.5]", Some(1.0)),
+        ("d", "validValues", "[\"1\", \"2.50\", \"NaN\"]", Some(0.0)),
+        ("f", "validValues", "[0.1, 2, 0]", Some(0.0)),
+        (
+            "m",
+            "validValues",
+            "[\"12345678901234567890123456.78\", 1.5, 1]",
+            Some(0.0),
+        ),
+        ("m", "validValues", "[1.505, 1, 1e0]", Some(2.0)),
+        ("b", "validValues", "[true]", Some(1.0)),
+        ("s", "validValues", "[1, x]", Some(1.0)),
+        (
+            "day",
+            "validValues",
+            "[\"1970-01-01\", \"1970-01-02\"]",
+            Some(1.0),
+        ),
+        ("l", "validValues", "[1, \"many\"]", None),
+        ("l", "validValues", "[1.5]", None),
+        ("b", "validValues", "[1]", None),
+        ("l", "missingValues", "[\"n/a\", -1]", Some(1.0)),
+        ("d", "missingValues", "[\"n/a\"]", Some(0.0)),
+        ("s", "missingValues", "[x, \"\"]", Some(1.0)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let kind = if metric == "validValues" {
+            "invalidValues"
+        } else {
+            "missingValues"
+        };
+        rules.push_str(&format!(
+            "      - name: {col}\n        quality:\n          - {{id: r{i}, metric: {kind}, arguments: {{{metric}: {list}}}}}\n"
+        ));
+        want.push((format!("r{i} {col} {list}"), bad));
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let c = with_contract(
+        &lake,
+        &dir,
+        &format!(
+            "apiVersion: v3.2.0\nkind: DataContract\nid: typed\nservers:\n  - {{server: lake, type: iceberg, namespace: sales}}\nschema:\n  - name: typed\n    properties:\n{rules}"
+        ),
+    );
+    let r = check(&c).await;
+    let got: Vec<_> = r
+        .results
+        .iter()
+        .zip(&want)
+        .map(|(x, (what, _))| (what.clone(), x.actual))
+        .collect();
+    assert_eq!(got, want, "{:#?}", r.results);
+    let many = r.results.iter().find(|x| x.rule == "r10").unwrap();
+    assert_eq!(many.status, Status::Error);
+    let says = many.message.as_deref().unwrap();
+    assert!(says.contains("\"many\"") && says.contains("long"), "{says}");
+}
+
+/// A writer that does not record its delete files says nothing about them: rows are counted.
+#[tokio::test]
+async fn an_unknown_number_of_delete_files_is_not_zero() {
+    let lake = Lake::new().await;
+    lake.edit_metadata("sales", "orders", |md| {
+        for s in md["snapshots"].as_array_mut().unwrap() {
+            s["summary"]
+                .as_object_mut()
+                .unwrap()
+                .remove("total-delete-files");
+        }
+    });
+    let r = check(&cfg(&lake)).await;
+    for id in ["orders.rows", "orders.id.required"] {
+        let x = r.results.iter().find(|x| x.rule == id).unwrap();
+        assert_eq!((x.source, x.status), ("scan", Status::Passed), "{x:?}");
+    }
+}
+
+/// Lineage describes tables: a restricted caller's run is no event, a rule that did not run is no
+/// assertion, and a run on a branch says so.
+#[tokio::test]
+async fn lineage_describes_the_table() {
+    let lake = Lake::new().await;
+    lake.policy(
+        "eu",
+        Policy {
+            restrictions: Some(json!({"required-row-filter": {"type": "eq", "left": {"type": "reference", "id": 2}, "right": "EU"}})),
+            only_table: Some("sales.orders".into()),
+            ..Default::default()
+        },
+    );
+    lake.policy(
+        "hid",
+        Policy {
+            hidden: vec!["sales.orders".into()],
+            ..Default::default()
+        },
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let jsonl = dir.path().join("l.jsonl");
+    let mut c = cfg(&lake);
+    c.quality.contracts.push(
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/support/events.odcs.yaml"
+        )
+        .into(),
+    );
+    c.lineage.jsonl = Some(jsonl.clone());
+    let app = router(AppState::new(&c).unwrap());
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    let post = |token: Option<&'static str>, body: Value| {
+        let base = base.clone();
+        async move {
+            let mut r = reqwest::Client::new()
+                .post(format!("{base}/v1/quality/check"))
+                .json(&body);
+            if let Some(t) = token {
+                r = r.bearer_auth(t);
+            }
+            assert!(r.send().await.unwrap().status().is_success());
+        }
+    };
+    let events = || -> Vec<Value> {
+        std::fs::read_to_string(&jsonl)
+            .unwrap_or_default()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    };
+    for token in ["eu", "hid"] {
+        post(Some(token), json!({"table": "sales.orders"})).await;
+        assert!(events().is_empty(), "{token}: {:?}", events());
+    }
+    post(None, json!({"table": "sales.orders"})).await;
+    let ev = events().remove(0);
+    assert_eq!(ev["eventType"], "FAIL", "some rules could not run");
+    let facets = &ev["inputs"][0]["facets"];
+    let assertions = facets["dataQualityAssertions"]["assertions"]
+        .as_array()
+        .unwrap();
+    assert!(!assertions.is_empty());
+    assert!(
+        !assertions
+            .iter()
+            .any(|a| a["assertion"] == "orders.amount.string"),
+        "it did not run: neither met nor violated"
+    );
+    assert!(facets["version"].get("ref").is_none());
+    post(None, json!({"table": "sales.events", "ref": "audit"})).await;
+    assert_eq!(
+        events()[1]["inputs"][0]["facets"]["version"]["ref"],
+        "audit"
     );
 }

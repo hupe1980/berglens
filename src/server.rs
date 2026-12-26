@@ -2,43 +2,48 @@
 //! readiness, and the optional quality scheduler. Every request resolves its caller first; nothing
 //! about one caller outlives the request.
 
+mod guard;
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use axum::extract::{Query, State};
+use axum::extract::{FromRequest, FromRequestParts, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 
-use crate::config::{Config, IdentityMode, McpSettings, ServerSettings};
+use crate::config::{Config, IdentityMode, McpSettings};
 use crate::config::{McpServer, ToolGroup};
 use crate::error::{Error, Result};
 use crate::identity::CatalogCredential;
 use crate::mcp::{McpCaller, McpService, SQL_SCOPE};
+use crate::output::answer_json;
 use crate::semantic::{self, MetricQuery, Models};
 use crate::session::Lens;
 use crate::trace::Correlation;
 
 /// Definitions that reload while serving; [`Live::get`] is the current version.
 #[derive(Debug)]
-pub struct Live<T>(std::sync::RwLock<Arc<T>>);
+pub struct Live<T>(tokio::sync::watch::Sender<Arc<T>>);
 
 impl<T> Live<T> {
     fn new(v: T) -> Self {
-        Self(std::sync::RwLock::new(Arc::new(v)))
+        Self(tokio::sync::watch::Sender::new(Arc::new(v)))
     }
 
     /// The current version.
     pub fn get(&self) -> Arc<T> {
-        self.0.read().unwrap_or_else(|e| e.into_inner()).clone()
+        self.0.borrow().clone()
     }
 
     fn set(&self, v: T) {
-        *self.0.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(v);
+        self.0.send_replace(Arc::new(v));
     }
 }
 
@@ -69,7 +74,8 @@ pub struct AppState {
     /// Failure notices to product owners.
     pub alerts: Arc<crate::alerts::Alerts>,
     mcp: McpSettings,
-    server: ServerSettings,
+    guard: Arc<guard::Guard>,
+    public_url: Option<String>,
     issuer: Option<String>,
     slots: Arc<Semaphore>,
     ready: Arc<AtomicBool>,
@@ -108,7 +114,8 @@ impl AppState {
             sinks: Arc::new(crate::lineage::Sinks::new(&cfg.lineage)?),
             alerts: Arc::new(crate::alerts::Alerts::default()),
             mcp: cfg.mcp.clone(),
-            server: cfg.server.clone(),
+            guard: Arc::new(guard::Guard::new(&cfg.server)?),
+            public_url: cfg.server.public_url.clone(),
             issuer: cfg.identity.issuer.clone(),
             slots: Arc::new(Semaphore::new(cfg.server.max_concurrent.max(1))),
             ready: Arc::new(AtomicBool::new(false)),
@@ -171,18 +178,18 @@ impl AppState {
         &self,
         p: &crate::products::Product,
         visible: &std::collections::HashSet<String>,
-    ) -> serde_json::Value {
+    ) -> Value {
         let defs = self.defs.get();
         let contracts = &defs.contracts;
-        let ports: Vec<serde_json::Value> = p
+        let ports: Vec<Value> = p
             .resolve(contracts)
             .into_iter()
             .map(|mut r| {
                 r.tables.retain(|t| visible.contains(t));
-                serde_json::json!(r)
+                json!(r)
             })
             .collect();
-        serde_json::json!({
+        json!({
             "id": p.id,
             "name": p.name.clone().unwrap_or_else(|| p.id.clone()),
             "version": p.version,
@@ -206,7 +213,7 @@ impl AppState {
         credential: &CatalogCredential,
         corr: &Correlation,
         only: Option<&str>,
-    ) -> Vec<serde_json::Value> {
+    ) -> Vec<Value> {
         let defs = self.defs.get();
         let (products, contracts) = (&defs.products, &defs.contracts);
         let chosen: Vec<&crate::products::Product> = products
@@ -228,34 +235,32 @@ impl AppState {
             .collect()
     }
 
-    /// After a check run: its lineage events, then notices to the owners of failing tables.
-    pub async fn report(&self, reports: &[crate::quality::TableReport]) {
+    /// After a check run: its lineage events, then notices to the owners of failing tables. The
+    /// notices go out in the background, so a slow receiver never holds the caller or a slot; the
+    /// handle yields how many have not arrived.
+    pub async fn report(
+        &self,
+        reports: &[crate::quality::TableReport],
+    ) -> tokio::task::JoinHandle<usize> {
         crate::telemetry::record_reports(reports);
         self.sinks
             .emit(reports, self.lens.catalog().base().as_str())
             .await;
-        // Notices go out in the background: a slow receiver never holds the caller or a slot.
         // One definitions snapshot for the whole report.
         let (alerts, defs, reports) = (self.alerts.clone(), self.defs.get(), reports.to_vec());
         tokio::spawn(async move {
             alerts
                 .notify(&reports, &defs.products, &defs.contracts)
-                .await;
-        });
+                .await
+        })
     }
 
     /// Wait for a query slot, within the time budget.
-    pub async fn slot(
-        &self,
-        corr: &Correlation,
-    ) -> std::result::Result<tokio::sync::OwnedSemaphorePermit, Problem> {
+    pub async fn slot(&self) -> Result<tokio::sync::OwnedSemaphorePermit> {
         let t = self.lens.budget().timeout;
         match tokio::time::timeout(t, self.slots.clone().acquire_owned()).await {
             Ok(Ok(p)) => Ok(p),
-            _ => Err(Problem::new(
-                Error::Budget(crate::error::BudgetExceeded::Time(t)),
-                corr,
-            )),
+            _ => Err(Error::Budget(crate::error::BudgetExceeded::Time(t))),
         }
     }
 }
@@ -361,12 +366,9 @@ pub fn router(state: AppState) -> Router {
         let mut cfg = StreamableHttpServerConfig::default();
         cfg.legacy_session_mode = false;
         cfg.json_response = true;
-        cfg.allowed_hosts = state.server.allowed_hosts.clone();
-        cfg.allowed_origins = state.server.allowed_origins.clone();
-        if state.server.allowed_origins.is_empty() {
-            // No browser origin is trusted unless configured (DNS rebinding, cross-site calls).
-            cfg = cfg.enforce_origin_validation();
-        }
+        // Hosts and origins are the guard's, for every route alike.
+        cfg.allowed_hosts = vec![];
+        cfg.allowed_origins = vec![];
         for srv in state.mcp_servers.iter() {
             let (svc_state, svc_server) = (state.clone(), srv.clone());
             let mcp = StreamableHttpService::new(
@@ -406,11 +408,12 @@ pub fn router(state: AppState) -> Router {
     {
         r = r.merge(crate::ui::routes());
     }
-    r.with_state(state)
+    let guarded = axum::middleware::from_fn_with_state(state.guard.clone(), guard::guard);
+    r.with_state(state).layer(guarded)
 }
 
 fn base_url(s: &AppState, headers: &HeaderMap) -> String {
-    if let Some(u) = &s.server.public_url {
+    if let Some(u) = &s.public_url {
         return u.trim_end_matches('/').to_string();
     }
     let host = headers
@@ -440,7 +443,7 @@ fn protected_resource(s: &AppState, headers: &HeaderMap, srv: &McpServer) -> Res
     } else {
         format!("berglens {}", srv.name)
     };
-    Json(serde_json::json!({
+    Json(json!({
         "resource": format!("{base}{}", srv.path()),
         "authorization_servers": s.issuer.iter().collect::<Vec<_>>(),
         "scopes_supported": scopes,
@@ -499,13 +502,14 @@ async fn mcp_auth(
     if let (Some(scope), IdentityMode::Exchange) = (&srv.scope, credential.mode)
         && !credential.scopes.iter().any(|x| x == scope)
     {
-        let p = Problem::new(
-            Error::Unauthorized(format!("this MCP server needs the {scope} scope")),
+        let p = Problem::refusal(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Access refused",
+            format!("this MCP server needs the {scope} scope"),
             &corr,
         );
-        let mut r = p.into_response();
-        *r.status_mut() = StatusCode::FORBIDDEN;
-        return challenge(r, "insufficient_scope", Some(scope));
+        return challenge(p.into_response(), "insufficient_scope", Some(scope));
     }
     let sql = srv.has(ToolGroup::Sql)
         && match credential.mode {
@@ -523,141 +527,257 @@ async fn mcp_auth(
     next.run(req).await
 }
 
+/// The caller of one HTTP request. Extracted before the body, so nobody unknown learns whether a
+/// request is well-formed.
+struct Caller {
+    corr: Correlation,
+    cred: CatalogCredential,
+}
+
+impl FromRequestParts<AppState> for Caller {
+    type Rejection = Problem;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        s: &AppState,
+    ) -> std::result::Result<Self, Problem> {
+        let (corr, cred) = s.caller(&parts.headers).await?;
+        parts.extensions.insert(corr.clone());
+        Ok(Self { corr, cred })
+    }
+}
+
+impl Caller {
+    fn problem(&self, e: Error) -> Problem {
+        Problem::new(e, &self.corr)
+    }
+
+    async fn slot(&self, s: &AppState) -> Answer<tokio::sync::OwnedSemaphorePermit> {
+        s.slot().await.map_err(|e| self.problem(e))
+    }
+
+    /// `v`, or why not, under this request's ids.
+    fn json<T: serde::Serialize>(&self, v: Result<T>) -> Answer {
+        let v = v.map_err(|e| self.problem(e))?;
+        Ok(with_correlation(Json(v).into_response(), &self.corr))
+    }
+}
+
+type Answer<T = Response> = std::result::Result<T, Problem>;
+
+/// A JSON body. One that is missing, malformed or says something `T` does not know is a problem
+/// response like any other.
+struct Body<T>(T);
+
+impl<T: DeserializeOwned> FromRequest<AppState> for Body<T> {
+    type Rejection = Problem;
+
+    async fn from_request(req: Request, s: &AppState) -> Answer<Self> {
+        let corr = req.extensions().get().cloned();
+        match Json::from_request(req, s).await {
+            Ok(Json(v)) => Ok(Self(v)),
+            Err(e) => Err(Problem::invalid(e.status(), e.body_text(), corr)),
+        }
+    }
+}
+
+/// A query string, refused like a [`Body`].
+struct Params<T>(T);
+
+impl<T: DeserializeOwned> FromRequestParts<AppState> for Params<T> {
+    type Rejection = Problem;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        s: &AppState,
+    ) -> Answer<Self> {
+        match Query::from_request_parts(parts, s).await {
+            Ok(Query(v)) => Ok(Self(v)),
+            Err(e) => {
+                let corr = parts.extensions.get().cloned();
+                Err(Problem::invalid(e.status(), e.body_text(), corr))
+            }
+        }
+    }
+}
+
+// What a caller can ask, over HTTP and as MCP tool arguments alike. An unknown key is refused: a
+// mistyped `ref` must not answer about `main`.
+
+/// One SQL statement.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SqlRequest {
+    pub sql: String,
+}
+
+/// One SQL statement and the values of its parameters.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct QueryRequest {
+    sql: String,
+    /// An array for `$1`, `$2`, …, an object for `$name`.
+    params: Option<Value>,
+}
+
+/// Which metrics to list.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MetricsRequest {
+    pub model: Option<String>,
+}
+
+/// One table's verdict, on its current snapshot or on a branch, tag or snapshot id.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct VerdictRequest {
+    pub table: String,
+    #[serde(rename = "ref")]
+    pub reference: Option<String>,
+}
+
+/// The newest snapshot of `main` that passes.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct LastPublishableRequest {
+    pub table: String,
+    /// How many snapshots to look back.
+    #[serde(default = "default_depth")]
+    pub depth: usize,
+}
+
+fn default_depth() -> usize {
+    20
+}
+
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CheckRequest {
+    contract: Option<String>,
+    table: Option<String>,
+    #[serde(rename = "ref")]
+    reference: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ErasureRequest {
     table: String,
     #[serde(rename = "where")]
     predicate: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TablesRequest {
+    namespace: Option<String>,
+}
+
+/// A metric query and the model it names (`{"model": …, "metrics": […], …}`).
+pub(crate) fn metric_request(mut body: Value) -> Result<(Option<String>, MetricQuery)> {
+    let model = match body.as_object_mut().and_then(|o| o.remove("model")) {
+        None => None,
+        Some(Value::String(m)) => Some(m),
+        Some(_) => {
+            return Err(Error::Metric {
+                code: "E_INVALID_QUERY",
+                message: "model must be a string".into(),
+            });
+        }
+    };
+    Ok((model, MetricQuery::from_json(&body)?))
+}
+
 /// Where rows matching a predicate are still readable: main and every retained snapshot.
 async fn erasure_check(
     State(s): State<AppState>,
-    headers: HeaderMap,
-    Json(req): Json<ErasureRequest>,
-) -> Response {
-    let (corr, cred) = match s.caller(&headers).await {
-        Ok(v) => v,
-        Err(p) => return p.into_response(),
-    };
-    let _slot = match s.slot(&corr).await {
-        Ok(p) => p,
-        Err(p) => return p.into_response(),
-    };
-    match s
-        .lens
-        .erasure(&req.table, &req.predicate, cred, corr.clone())
-        .await
-    {
-        Ok(v) => with_correlation(Json(v).into_response(), &corr),
-        Err(e) => Problem::new(e, &corr).into_response(),
-    }
-}
-
-#[derive(Deserialize)]
-struct LastPublishableQuery {
-    table: String,
-    depth: Option<usize>,
+    c: Caller,
+    Body(req): Body<ErasureRequest>,
+) -> Answer {
+    let _slot = c.slot(&s).await?;
+    c.json(
+        s.lens
+            .erasure(&req.table, &req.predicate, c.cred.clone(), c.corr.clone())
+            .await,
+    )
 }
 
 /// The newest snapshot of `main` that passes the table's contracts. Not reported: history.
 async fn quality_last_publishable(
     State(s): State<AppState>,
-    headers: HeaderMap,
-    Query(q): Query<LastPublishableQuery>,
-) -> Response {
-    let (corr, cred) = match s.caller(&headers).await {
-        Ok(v) => v,
-        Err(p) => return p.into_response(),
-    };
-    let _slot = match s.slot(&corr).await {
-        Ok(p) => p,
-        Err(p) => return p.into_response(),
-    };
+    c: Caller,
+    Params(q): Params<LastPublishableRequest>,
+) -> Answer {
+    let _slot = c.slot(&s).await?;
     let defs = s.defs.get();
-    match s
-        .lens
-        .last_publishable(
-            &defs.contracts,
-            &q.table,
-            q.depth.unwrap_or(20),
-            cred,
-            corr.clone(),
-        )
-        .await
-    {
-        Ok(v) => with_correlation(Json(v).into_response(), &corr),
-        Err(e) => Problem::new(e, &corr).into_response(),
-    }
-}
-
-/// Every data product, with the tables behind its ports that the caller can load.
-async fn products_list(State(s): State<AppState>, headers: HeaderMap) -> Response {
-    let (corr, cred) = match s.caller(&headers).await {
-        Ok(v) => v,
-        Err(p) => return p.into_response(),
-    };
-    let products = s.products_json(&cred, &corr, None).await;
-    with_correlation(
-        Json(serde_json::json!({ "products": products })).into_response(),
-        &corr,
+    c.json(
+        s.lens
+            .last_publishable(
+                &defs.contracts,
+                &q.table,
+                q.depth,
+                c.cred.clone(),
+                c.corr.clone(),
+            )
+            .await,
     )
 }
 
+/// Every data product, with the tables behind its ports that the caller can load.
+async fn products_list(State(s): State<AppState>, c: Caller) -> Answer {
+    let _slot = c.slot(&s).await?;
+    let products = s.products_json(&c.cred, &c.corr, None).await;
+    c.json(Ok(json!({ "products": products })))
+}
+
 /// One data product.
-async fn product_one(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    axum::extract::Path(id): axum::extract::Path<String>,
-) -> Response {
-    let (corr, cred) = match s.caller(&headers).await {
-        Ok(v) => v,
-        Err(p) => return p.into_response(),
-    };
-    match s.products_json(&cred, &corr, Some(&id)).await.pop() {
-        Some(p) => with_correlation(Json(p).into_response(), &corr),
-        None => {
-            let mut r =
-                Problem::new(Error::Config(format!("no data product {id}")), &corr).into_response();
-            *r.status_mut() = StatusCode::NOT_FOUND;
-            r
-        }
+async fn product_one(State(s): State<AppState>, c: Caller, Path(id): Path<String>) -> Answer {
+    let _slot = c.slot(&s).await?;
+    match s.products_json(&c.cred, &c.corr, Some(&id)).await.pop() {
+        Some(p) => c.json(Ok(p)),
+        None => Err(Problem::refusal(
+            StatusCode::NOT_FOUND,
+            "not-found",
+            "Product not found",
+            format!("no data product {id}"),
+            &c.corr,
+        )),
     }
 }
 
 /// Everything the table page shows, loaded under the caller's identity.
 async fn table_facts(
     State(s): State<AppState>,
-    headers: HeaderMap,
-    axum::extract::Path((namespace, table)): axum::extract::Path<(String, String)>,
-) -> Response {
-    let (corr, cred) = match s.caller(&headers).await {
-        Ok(v) => v,
-        Err(p) => return p.into_response(),
-    };
+    c: Caller,
+    Path((namespace, table)): Path<(String, String)>,
+) -> Answer {
+    let _slot = c.slot(&s).await?;
     let ns: Vec<String> = namespace.split('.').map(str::to_string).collect();
-    let t = match s.lens.load_table(cred, corr.clone(), &ns, &table).await {
-        Ok(t) => t,
-        Err(e) => return Problem::new(e, &corr).into_response(),
-    };
+    let t = s
+        .lens
+        .load_table(c.cred.clone(), c.corr.clone(), &ns, &table)
+        .await
+        .map_err(|e| c.problem(e))?;
     let md = &t.metadata;
-    let schema: Vec<serde_json::Value> = md
+    let schema: Vec<Value> = md
         .current_schema()
         .as_struct()
         .fields()
         .iter()
-        .map(|f| serde_json::json!({"id": f.id, "name": f.name, "type": f.field_type.to_string(), "required": f.required, "doc": f.doc}))
+        .map(|f| json!({"id": f.id, "name": f.name, "type": f.field_type.to_string(), "required": f.required, "doc": f.doc}))
         .collect();
+    // Counts in the metadata are of the whole table: who sees only some rows does not get them.
+    let counts = t.restrictions.row_filter.is_none();
     let snapshot = md.current_snapshot().map(|sn| {
-        serde_json::json!({
+        json!({
             "id": sn.snapshot_id().to_string(),
             "timestamp_ms": sn.timestamp_ms(),
             "operation": format!("{:?}", sn.summary().operation).to_lowercase(),
-            "summary": sn.summary().additional_properties,
+            "summary": counts.then(|| &sn.summary().additional_properties),
         })
     });
     // Branches and tags (TableMetadata keeps refs private; its JSON form has them). `main` first.
-    let mut refs: Vec<serde_json::Value> = serde_json::to_value(md.as_ref())
+    let mut refs: Vec<Value> = serde_json::to_value(md.as_ref())
         .ok()
         .and_then(|j| j.get("refs").and_then(|r| r.as_object()).cloned())
         .unwrap_or_default()
@@ -665,12 +785,12 @@ async fn table_facts(
         .map(|(name, r)| {
             let id = r["snapshot-id"].as_i64();
             let sn = id.and_then(|id| md.snapshot_by_id(id));
-            serde_json::json!({
+            json!({
                 "name": name,
                 "type": r["type"],
                 "snapshot_id": id.map(|i| i.to_string()),
                 "timestamp_ms": sn.map(|s| s.timestamp_ms()),
-                "records": sn.and_then(|s| s.summary().additional_properties.get("total-records").cloned()),
+                "records": sn.filter(|_| counts).and_then(|s| s.summary().additional_properties.get("total-records").cloned()),
             })
         })
         .collect();
@@ -683,13 +803,13 @@ async fn table_facts(
     let props = md.properties();
     let pick = |k: &str| props.get(k).cloned();
     let full = t.display_name();
-    let contracts: Vec<serde_json::Value> = s
+    let contracts: Vec<Value> = s
         .defs.get().contracts
         .targets(None, Some(&full))
         .into_iter()
         .map(|(c, o, _, _)| {
             let rules = o.quality.len() + c.checked_slas(o) + o.properties.iter().map(|p| p.quality.len() + usize::from(p.required) + usize::from(p.unique)).sum::<usize>();
-            serde_json::json!({"id": c.id.clone().or_else(|| c.name.clone()), "version": c.version, "object": o.name, "rules": rules})
+            json!({"id": c.id.clone().or_else(|| c.name.clone()), "version": c.version, "object": o.name, "rules": rules})
         })
         .collect();
     let owner = pick("owner").or_else(|| pick("comment.owner"));
@@ -710,16 +830,24 @@ async fn table_facts(
                 })
         })
         .collect();
-    let lineage = recent_lineage(&s, &full, 10);
-    let products: Vec<serde_json::Value> = s
+    let lineage = match s.sinks.jsonl_path().map(std::path::Path::to_path_buf) {
+        Some(path) => {
+            let table = full.clone();
+            tokio::task::spawn_blocking(move || recent_lineage(&path, &table, 10))
+                .await
+                .unwrap_or_default()
+        }
+        None => vec![],
+    };
+    let products: Vec<Value> = s
         .defs
         .get()
         .products
         .offering(&full, &s.defs.get().contracts)
         .into_iter()
-        .map(|p| serde_json::json!({"id": p.id, "name": p.name.clone().unwrap_or_else(|| p.id.clone())}))
+        .map(|p| json!({"id": p.id, "name": p.name.clone().unwrap_or_else(|| p.id.clone())}))
         .collect();
-    let body = serde_json::json!({
+    let body = json!({
         "table": full,
         "namespace": t.namespace,
         "name": t.name,
@@ -742,20 +870,40 @@ async fn table_facts(
         "lineage": lineage,
         "products": products,
     });
-    with_correlation(Json(body).into_response(), &corr)
+    c.json(Ok(body))
 }
 
-/// The last `n` lineage events for a table from the JSON-lines sink, newest first.
-fn recent_lineage(s: &AppState, table: &str, n: usize) -> Vec<serde_json::Value> {
-    let Some(path) = s.sinks.jsonl_path() else {
-        return vec![];
+/// How much of the lineage file's end is searched for a table's latest events.
+const LINEAGE_TAIL: u64 = 4 * 1024 * 1024;
+
+/// The last `n` lineage events for a table from the JSON-lines sink, newest first. Reads only the
+/// file's end: the file grows with every check and is never cut.
+fn recent_lineage(path: &std::path::Path, table: &str, n: usize) -> Vec<Value> {
+    use std::io::{Read, Seek, SeekFrom};
+    let read = || -> std::io::Result<Vec<u8>> {
+        let mut f = std::fs::File::open(path)?;
+        let skip = f.metadata()?.len().saturating_sub(LINEAGE_TAIL);
+        f.seek(SeekFrom::Start(skip))?;
+        let mut tail = Vec::new();
+        f.take(LINEAGE_TAIL).read_to_end(&mut tail)?;
+        if skip > 0 {
+            // The first line is most likely cut in half.
+            let end = tail
+                .iter()
+                .position(|b| *b == b'\n')
+                .map_or(tail.len(), |i| i + 1);
+            tail.drain(..end);
+        }
+        Ok(tail)
     };
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return vec![];
-    };
-    text.lines()
+    let tail = read().unwrap_or_default();
+    let named = json!(table).to_string();
+    String::from_utf8_lossy(&tail)
+        .lines()
         .rev()
-        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        // Only lines that mention the table are worth parsing.
+        .filter(|l| l.contains(&named))
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
         .filter(|e| {
             e["inputs"]
                 .as_array()
@@ -767,7 +915,7 @@ fn recent_lineage(s: &AppState, table: &str, n: usize) -> Vec<serde_json::Value>
                 .as_array()
                 .cloned()
                 .unwrap_or_default();
-            serde_json::json!({
+            json!({
                 "time": e["eventTime"],
                 "type": e["eventType"],
                 "job": e["job"]["name"],
@@ -780,24 +928,14 @@ fn recent_lineage(s: &AppState, table: &str, n: usize) -> Vec<serde_json::Value>
         .collect()
 }
 
-#[derive(Deserialize, Default)]
-struct CheckRequest {
-    contract: Option<String>,
-    table: Option<String>,
-    /// Branch, tag or snapshot id; the current snapshot when absent.
-    #[serde(rename = "ref")]
-    reference: Option<String>,
-}
-
 async fn run_checks(
     s: &AppState,
-    headers: &HeaderMap,
+    c: &Caller,
     contract: Option<&str>,
     table: Option<&str>,
     reference: Option<&str>,
-) -> std::result::Result<(Correlation, Vec<crate::quality::TableReport>), Problem> {
-    let (corr, cred) = s.caller(headers).await?;
-    let _slot = s.slot(&corr).await?;
+) -> Answer<Vec<crate::quality::TableReport>> {
+    let _slot = c.slot(s).await?;
     let reports = s
         .lens
         .check(
@@ -805,59 +943,35 @@ async fn run_checks(
             contract,
             table,
             reference,
-            cred,
-            corr.clone(),
+            c.cred.clone(),
+            c.corr.clone(),
         )
         .await
-        .map_err(|e| Problem::new(e, &corr))?;
+        .map_err(|e| c.problem(e))?;
     s.report(&reports).await;
-    Ok((corr, reports))
+    Ok(reports)
 }
 
 async fn quality_check(
     State(s): State<AppState>,
-    headers: HeaderMap,
-    body: Option<Json<CheckRequest>>,
-) -> Response {
-    let req = body.map(|b| b.0).unwrap_or_default();
-    match run_checks(
-        &s,
-        &headers,
-        req.contract.as_deref(),
-        req.table.as_deref(),
-        req.reference.as_deref(),
-    )
-    .await
-    {
-        Ok((corr, reports)) => with_correlation(
-            Json(serde_json::json!({ "reports": reports })).into_response(),
-            &corr,
-        ),
-        Err(p) => p.into_response(),
-    }
-}
-
-#[derive(Deserialize)]
-struct VerdictQuery {
-    table: String,
-    #[serde(rename = "ref")]
-    reference: Option<String>,
+    c: Caller,
+    Body(q): Body<CheckRequest>,
+) -> Answer {
+    let (contract, table) = (q.contract.as_deref(), q.table.as_deref());
+    let reports = run_checks(&s, &c, contract, table, q.reference.as_deref()).await?;
+    c.json(Ok(json!({ "reports": reports })))
 }
 
 /// Is the table's current snapshot — or the snapshot of `ref`, for write-audit-publish —
 /// publishable under its contracts?
 async fn quality_verdict(
     State(s): State<AppState>,
-    headers: HeaderMap,
-    Query(q): Query<VerdictQuery>,
-) -> Response {
-    match run_checks(&s, &headers, None, Some(&q.table), q.reference.as_deref()).await {
-        Ok((corr, reports)) => {
-            let body = verdict_json(&q.table, q.reference.as_deref(), &reports);
-            with_correlation(Json(body).into_response(), &corr)
-        }
-        Err(p) => p.into_response(),
-    }
+    c: Caller,
+    Params(q): Params<VerdictRequest>,
+) -> Answer {
+    let reference = q.reference.as_deref();
+    let reports = run_checks(&s, &c, None, Some(&q.table), reference).await?;
+    c.json(Ok(verdict_json(&q.table, reference, &reports)))
 }
 
 /// A verdict: is the checked snapshot publishable, and which blocking rules say no. Shared by the
@@ -866,14 +980,14 @@ pub fn verdict_json(
     table: &str,
     reference: Option<&str>,
     reports: &[crate::quality::TableReport],
-) -> serde_json::Value {
+) -> Value {
     use crate::quality::Status;
     let failed: Vec<&crate::quality::RuleResult> = reports
         .iter()
         .flat_map(|r| r.results.iter())
         .filter(|x| x.blocking && matches!(x.status, Status::Failed | Status::Error))
         .collect();
-    serde_json::json!({
+    json!({
         "table": table,
         "ref": reference,
         "snapshot_id": reports.first().and_then(|r| r.snapshot_id).map(|s| s.to_string()),
@@ -884,16 +998,38 @@ pub fn verdict_json(
 }
 
 /// Re-check tables whose snapshot changed — and tables with a freshness SLA every time — as the
-/// service identity.
+/// service identity. A snapshot is done when its rules ran and its notices arrived; until then every
+/// tick checks it again. Reloaded definitions are checked at once, on every table: a new rule says
+/// something new about an old snapshot.
 pub async fn schedule_checks(s: AppState, every: std::time::Duration) {
     let mut last: std::collections::HashMap<String, Option<i64>> = Default::default();
     let mut tick = tokio::time::interval(every);
+    // A run that takes longer than `every` is not followed by the ticks it missed.
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut definitions = s.defs.0.subscribe();
+    let mut checked = definitions.borrow_and_update().clone();
     loop {
-        tick.tick().await;
-        for (c, o, ns, tbl) in s.defs.get().contracts.targets(None, None) {
-            let name = format!("{}.{tbl}", ns.join("."));
-            // Freshness changes while nothing commits: such tables are checked every tick.
+        tokio::select! {
+            _ = tick.tick() => {}
+            Ok(()) = definitions.changed() => {}
+        }
+        let defs = definitions.borrow_and_update().clone();
+        if !Arc::ptr_eq(&defs, &checked) {
+            last.clear();
+            checked = defs.clone();
+        }
+        // One check covers every contract of a table. Freshness changes while nothing commits: a
+        // table with such an SLA is checked every tick.
+        let mut tables: std::collections::BTreeMap<String, (Vec<String>, String, bool)> =
+            Default::default();
+        for (c, o, ns, tbl) in defs.contracts.targets(None, None) {
             let timely = c.has_timeliness(o);
+            tables
+                .entry(format!("{}.{tbl}", ns.join(".")))
+                .or_insert((ns, tbl, false))
+                .2 |= timely;
+        }
+        for (name, (ns, tbl, timely)) in tables {
             let corr = Correlation::new(None, None);
             let Ok(cred) = s.lens.identity().for_cli(&corr).await else {
                 continue;
@@ -914,12 +1050,15 @@ pub async fn schedule_checks(s: AppState, every: std::time::Duration) {
             }
             match s
                 .lens
-                .check(&s.defs.get().contracts, None, Some(&name), None, cred, corr)
+                .check(&defs.contracts, None, Some(&name), None, cred, corr)
                 .await
             {
                 Ok(reports) => {
-                    s.report(&reports).await;
-                    last.insert(name, snap);
+                    let missing = s.report(&reports).await.await.unwrap_or(1);
+                    let again = reports.iter().flat_map(|r| &r.results).any(|x| x.retry);
+                    if missing == 0 && !again {
+                        last.insert(name, snap);
+                    }
                 }
                 Err(e) => tracing::warn!("quality: {name}: {e}"),
             }
@@ -927,105 +1066,95 @@ pub async fn schedule_checks(s: AppState, every: std::time::Duration) {
     }
 }
 
-#[derive(Deserialize)]
-struct MetricsListQuery {
-    model: Option<String>,
-}
-
-async fn metrics_list(State(s): State<AppState>, Query(q): Query<MetricsListQuery>) -> Response {
+async fn metrics_list(
+    State(s): State<AppState>,
+    c: Caller,
+    Params(q): Params<MetricsRequest>,
+) -> Answer {
     let defs = s.defs.get();
-    Json(serde_json::json!({
-        "metrics": semantic::list(&defs.models, q.model.as_deref()),
-        "verified_queries": semantic::verified_queries(&defs.models, q.model.as_deref()),
+    c.json(Ok(metrics_json(&defs.models, q.model.as_deref())))
+}
+
+/// The metrics of `models` and the questions their owners verified.
+pub(crate) fn metrics_json(models: &Models, model: Option<&str>) -> Value {
+    json!({
+        "metrics": semantic::list(models, model),
+        "verified_queries": semantic::verified_queries(models, model),
+    })
+}
+
+async fn metrics_explain(State(s): State<AppState>, c: Caller, Body(body): Body<Value>) -> Answer {
+    c.json(explain_json(&s.defs.get().models, body))
+}
+
+/// How a metric query would run, without running it.
+pub(crate) fn explain_json(models: &Models, body: Value) -> Result<Value> {
+    let (model, q) = metric_request(body)?;
+    let (model, l) = semantic::explain(models, model.as_deref(), &q)?;
+    let verified = semantic::verified(models, Some(&model), &q);
+    Ok(json!({
+        "model": model,
+        "sql": l.sql,
+        "columns": l.columns,
+        "branches": l.branches,
+        "notes": l.notes,
+        "verified": verified,
     }))
-    .into_response()
 }
 
-fn metric_body(
-    body: &serde_json::Value,
-) -> std::result::Result<(Option<String>, MetricQuery), Error> {
-    let mut b = body.clone();
-    let model = b
-        .as_object_mut()
-        .and_then(|o| o.remove("model"))
-        .and_then(|v| v.as_str().map(str::to_string));
-    Ok((model, MetricQuery::from_json(&b)?))
-}
-
-async fn metrics_explain(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    Json(body): Json<serde_json::Value>,
-) -> Response {
-    let corr = Correlation::new(
-        None,
-        headers.get("x-request-id").and_then(|v| v.to_str().ok()),
-    );
-    match metric_body(&body).and_then(|(m, q)| {
-        let defs = s.defs.get();
-        semantic::explain(&defs.models, m.as_deref(), &q).map(|(model, l)| {
-            let verified = semantic::verified(&defs.models, Some(&model), &q);
-            (model, l, verified)
-        })
-    }) {
-        Ok((model, l, verified)) => Json(serde_json::json!({"model": model, "sql": l.sql, "columns": l.columns, "branches": l.branches, "notes": l.notes, "verified": verified})).into_response(),
-        Err(e) => Problem::new(e, &corr).into_response(),
-    }
-}
-
-async fn metrics_query(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    Json(body): Json<serde_json::Value>,
-) -> Response {
-    let (corr, cred) = match s.caller(&headers).await {
-        Ok(v) => v,
-        Err(p) => return p.into_response(),
-    };
-    let _slot = match s.slot(&corr).await {
-        Ok(p) => p,
-        Err(p) => return p.into_response(),
-    };
-    let (model, q) = match metric_body(&body) {
-        Ok(v) => v,
-        Err(e) => return Problem::new(e, &corr).into_response(),
-    };
-    match s
+async fn metrics_query(State(s): State<AppState>, c: Caller, Body(body): Body<Value>) -> Answer {
+    let (model, q) = metric_request(body).map_err(|e| c.problem(e))?;
+    let _slot = c.slot(&s).await?;
+    let models = &s.defs.get().models;
+    let a = s
         .lens
-        .metric(
-            &s.defs.get().models,
-            model.as_deref(),
-            &q,
-            cred,
-            corr.clone(),
-        )
+        .metric(models, model.as_deref(), &q, c.cred.clone(), c.corr.clone())
         .await
-    {
-        Ok(a) => {
-            let body = serde_json::json!({
-                "columns": a.output.schema.fields().iter().map(|f| serde_json::json!({"name": f.name(), "type": f.data_type().to_string()})).collect::<Vec<_>>(),
-                "rows": rows_json(&a.output.schema, &a.output.batches),
-                "provenance": a.output.provenance,
-                "sql": a.lowered.sql,
-                "notes": a.lowered.notes,
-                "verified": a.verified,
-            });
-            with_correlation(Json(body).into_response(), &corr)
-        }
-        Err(e) => Problem::new(e, &corr).into_response(),
-    }
+        .map_err(|e| c.problem(e))?;
+    c.json(answer_json(&a.output).map(|mut v| {
+        v["sql"] = json!(a.lowered.sql);
+        v["notes"] = json!(a.lowered.notes);
+        v["verified"] = json!(a.verified);
+        v
+    }))
 }
 
-/// Serve until Ctrl-C.
+/// Bind `addr`, or say which address could not be had.
+fn bind(addr: std::net::SocketAddr) -> Result<std::net::TcpListener> {
+    std::net::TcpListener::bind(addr)
+        .and_then(|l| l.set_nonblocking(true).map(|()| l))
+        .map_err(|e| Error::Config(format!("cannot listen on {addr}: {e}")))
+}
+
+/// Resolves on Ctrl-C and, as container runtimes and service managers stop a process, SIGTERM.
+fn stopped() -> std::io::Result<impl Future<Output = ()>> {
+    #[cfg(unix)]
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    Ok(async move {
+        #[cfg(unix)]
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = term.recv() => {}
+        }
+        #[cfg(not(unix))]
+        let _ = tokio::signal::ctrl_c().await;
+    })
+}
+
+/// Serve until Ctrl-C or SIGTERM; requests already running are answered first.
 pub async fn serve(cfg: Config) -> Result<()> {
     check_listen(&cfg)?;
     let state = AppState::new(&cfg)?;
-    let listener = tokio::net::TcpListener::bind(cfg.server.listen)
-        .await
-        .map_err(|e| Error::Config(format!("cannot listen on {}: {e}", cfg.server.listen)))?;
-    let addr = listener
-        .local_addr()
-        .map_err(|e| Error::Config(e.to_string()))?;
+    // Every address is taken before any is announced.
+    let config = |e: std::io::Error| Error::Config(e.to_string());
+    let http = tokio::net::TcpListener::from_std(bind(cfg.server.listen)?).map_err(config)?;
+    let addr = http.local_addr().map_err(config)?;
+    let flight = cfg.flight.listen.map(bind).transpose()?;
+    let telemetry = match cfg.telemetry.listen {
+        Some(t) => Some(tokio::net::TcpListener::from_std(bind(t)?).map_err(config)?),
+        None => None,
+    };
+    let stopped = stopped().map_err(config)?;
     let catalog = state.lens.catalog().base().to_string();
     let mode = state.lens.identity().mode().as_str();
     eprintln!(
@@ -1073,7 +1202,7 @@ pub async fn serve(cfg: Config) -> Result<()> {
     }
     if let Some(every) = cfg.quality.interval {
         if state.lens.identity().mode() == IdentityMode::Service
-            && !state.defs.get().contracts.is_empty()
+            && !cfg.quality.contracts.is_empty()
         {
             eprintln!(
                 "   quality  every {} ({} contract(s))",
@@ -1085,20 +1214,21 @@ pub async fn serve(cfg: Config) -> Result<()> {
             eprintln!("   quality  schedule off — needs --identity service and quality.contracts");
         }
     }
-    if let Some(f) = cfg.flight.listen {
-        let lens = state.lens.clone();
-        let n = cfg.server.max_concurrent;
-        eprintln!("   flight   grpc://{f}  (Arrow Flight SQL)");
+    if let Some(l) = flight {
+        let at = l.local_addr().map_err(config)?;
+        eprintln!("   flight   grpc://{at}  (Arrow Flight SQL)");
+        let (lens, slots) = (state.lens.clone(), state.slots.clone());
         tokio::spawn(async move {
-            if let Err(e) = crate::flight::serve(lens, f, n).await {
+            if let Err(e) = crate::flight::serve(lens, l, slots).await {
                 tracing::error!("flight sql stopped: {e}");
             }
         });
     }
-    if let Some(t) = cfg.telemetry.listen {
-        eprintln!("   metrics  http://{t}/metrics  (Prometheus)");
+    if let Some(l) = telemetry {
+        let at = l.local_addr().map_err(config)?;
+        eprintln!("   metrics  http://{at}/metrics  (Prometheus)");
         tokio::spawn(async move {
-            if let Err(e) = crate::telemetry::serve(t).await {
+            if let Err(e) = crate::telemetry::serve(l).await {
                 tracing::error!("telemetry stopped: {e}");
             }
         });
@@ -1109,10 +1239,8 @@ pub async fn serve(cfg: Config) -> Result<()> {
         state.clone(),
         std::time::Duration::from_secs(2),
     ));
-    axum::serve(listener, router(state))
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
+    axum::serve(http, router(state))
+        .with_graceful_shutdown(stopped)
         .await
         .map_err(|e| Error::Upstream(e.to_string()))
 }
@@ -1151,107 +1279,40 @@ async fn readyz(State(s): State<AppState>) -> Response {
     }
 }
 
-#[derive(Deserialize)]
-struct QueryRequest {
-    sql: String,
-}
-
-async fn query(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    Json(req): Json<QueryRequest>,
-) -> Response {
-    let (corr, cred) = match s.caller(&headers).await {
-        Ok(v) => v,
-        Err(p) => return p.into_response(),
-    };
-    let _slot = match s.slot(&corr).await {
-        Ok(p) => p,
-        Err(p) => return p.into_response(),
-    };
+async fn query(State(s): State<AppState>, c: Caller, Body(req): Body<QueryRequest>) -> Answer {
+    let _slot = c.slot(&s).await?;
     let started = Instant::now();
-    // Measures (`AGG()` over model relations) expand into the statement that runs.
-    let expanded = match crate::semantic::relational::expand(
-        &s.defs.get().models,
-        &req.sql,
-        crate::session::CATALOG_NAME,
-    ) {
-        Ok(x) => x.map(|x| x.sql),
-        Err(e) => return Problem::new(e, &corr).into_response(),
-    };
-    let ran = expanded.as_deref().unwrap_or(&req.sql);
-    let result = s.lens.query(cred, corr.clone(), ran).await;
-    let status = match &result {
-        Ok(_) => 200,
-        Err(e) => e.problem().0,
-    };
-    tracing::info!(request_id = %corr.request_id, status, elapsed_ms = started.elapsed().as_millis() as u64, "query");
-    match result {
-        Ok(out) => {
-            let body = serde_json::json!({
-                "columns": out.schema.fields().iter().map(|f| serde_json::json!({"name": f.name(), "type": f.data_type().to_string()})).collect::<Vec<_>>(),
-                "rows": rows_json(&out.schema, &out.batches),
-                "provenance": out.provenance,
-                "sql": ran,
-            });
-            with_correlation(Json(body).into_response(), &corr)
-        }
-        Err(e) => Problem::new(e, &corr).into_response(),
+    let mut statement = crate::session::Statement::new(req.sql);
+    if let Some(params) = &req.params {
+        statement = statement.bind_json(params).map_err(|e| c.problem(e))?;
     }
+    let answer = s
+        .lens
+        .sql(
+            &s.defs.get().models,
+            statement,
+            c.cred.clone(),
+            c.corr.clone(),
+        )
+        .await
+        .and_then(|a| {
+            let mut v = answer_json(&a.output)?;
+            // With measures expanded: the statement that ran.
+            v["sql"] = json!(a.sql);
+            Ok(v)
+        });
+    let status = answer.as_ref().map_or_else(|e| e.problem().0, |_| 200);
+    tracing::info!(request_id = %c.corr.request_id, status, elapsed_ms = started.elapsed().as_millis() as u64, "query");
+    c.json(answer)
 }
 
-/// Rows as JSON arrays, column order preserved.
-pub fn rows_json(
-    schema: &arrow::datatypes::SchemaRef,
-    batches: &[arrow::array::RecordBatch],
-) -> Vec<Vec<serde_json::Value>> {
-    let mut buf = Vec::new();
-    {
-        let mut w = arrow::json::ArrayWriter::new(&mut buf);
-        let refs: Vec<&arrow::array::RecordBatch> = batches.iter().collect();
-        let _ = w.write_batches(&refs);
-        let _ = w.finish();
-    }
-    let objs: Vec<serde_json::Map<String, serde_json::Value>> = if buf.is_empty() {
-        vec![]
-    } else {
-        serde_json::from_slice(&buf).unwrap_or_default()
-    };
-    objs.into_iter()
-        .map(|o| {
-            schema
-                .fields()
-                .iter()
-                .map(|f| o.get(f.name()).cloned().unwrap_or(serde_json::Value::Null))
-                .collect()
-        })
-        .collect()
-}
-
-#[derive(Deserialize)]
-struct TablesQuery {
-    namespace: Option<String>,
-}
-
-async fn tables(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    Query(q): Query<TablesQuery>,
-) -> Response {
-    let (corr, cred) = match s.caller(&headers).await {
-        Ok(v) => v,
-        Err(p) => return p.into_response(),
-    };
+async fn tables(State(s): State<AppState>, c: Caller, Params(q): Params<TablesRequest>) -> Answer {
+    let _slot = c.slot(&s).await?;
     let ns = q
         .namespace
         .map(|n| n.split('.').map(str::to_string).collect());
-    match s.lens.tables(cred, corr.clone(), ns).await {
-        Ok(t) => with_correlation(
-            Json(serde_json::json!({ "tables": t })).into_response(),
-            &corr,
-        ),
-        Err(e) => Problem::new(e, &corr).into_response(),
-    }
+    let tables = s.lens.tables(c.cred.clone(), c.corr.clone(), ns).await;
+    c.json(tables.map(|t| json!({ "tables": t })))
 }
 
 fn with_correlation(mut r: Response, corr: &Correlation) -> Response {
@@ -1266,49 +1327,100 @@ fn with_correlation(mut r: Response, corr: &Correlation) -> Response {
 
 /// An RFC 9457 problem response.
 #[derive(Debug)]
-pub struct Problem {
-    error: Box<Error>,
+pub struct Problem(Box<Details>);
+
+#[derive(Debug)]
+struct Details {
+    status: StatusCode,
+    kind: &'static str,
+    title: &'static str,
+    detail: String,
     corr: Correlation,
 }
 
 impl Problem {
-    /// Wrap an error.
+    /// An error, as what it is.
     pub fn new(error: Error, corr: &Correlation) -> Self {
-        Self {
-            error: Box::new(error),
-            corr: corr.clone(),
-        }
+        let (status, kind) = error.problem();
+        let status = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        Self::refusal(status, kind, error.title(), error.to_string(), corr)
     }
 
-    /// The error.
-    pub fn error(&self) -> &Error {
-        &self.error
+    /// A request refused before anything ran.
+    fn refusal(
+        status: StatusCode,
+        kind: &'static str,
+        title: &'static str,
+        detail: String,
+        corr: &Correlation,
+    ) -> Self {
+        Self(Box::new(Details {
+            status,
+            kind,
+            title,
+            detail,
+            corr: corr.clone(),
+        }))
+    }
+
+    /// A body or query string that is not what the route takes.
+    fn invalid(status: StatusCode, detail: String, corr: Option<Correlation>) -> Self {
+        let corr = corr.unwrap_or_else(|| Correlation::new(None, None));
+        Self::refusal(status, "invalid-request", "Invalid request", detail, &corr)
     }
 }
 
 impl IntoResponse for Problem {
     fn into_response(self) -> Response {
-        let (status, kind) = self.error.problem();
-        let body = serde_json::json!({
-            "type": format!("https://hupe1980.github.io/berglens/problems/{kind}"),
-            "title": self.error.title(),
-            "status": status,
-            "detail": self.error.to_string(),
-            "request_id": self.corr.request_id,
+        let p = *self.0;
+        let body = json!({
+            "type": format!("https://hupe1980.github.io/berglens/problems/{}", p.kind),
+            "title": p.title,
+            "status": p.status.as_u16(),
+            "detail": p.detail,
+            "request_id": p.corr.request_id,
         });
-        let mut r = (
-            StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
-            Json(body),
-        )
-            .into_response();
+        let mut r = (p.status, Json(body)).into_response();
         r.headers_mut().insert(
             header::CONTENT_TYPE,
             HeaderValue::from_static("application/problem+json"),
         );
-        if status == 401 {
+        if p.status == StatusCode::UNAUTHORIZED {
             r.headers_mut()
                 .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
         }
-        with_correlation(r, &self.corr)
+        with_correlation(r, &p.corr)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The lineage file only grows; the table page reads its end.
+    #[test]
+    fn recent_lineage_reads_the_end_of_a_long_file() {
+        let f = tempfile::NamedTempFile::new().unwrap();
+        let line = |t: &str, run: usize| {
+            json!({"eventTime": "t", "eventType": "COMPLETE", "job": {"name": "j"},
+                   "run": {"runId": run.to_string()}, "inputs": [{"name": t}]})
+            .to_string()
+        };
+        let mut text = line("sales.old", 0) + "\n";
+        let mut run = 0;
+        while (text.len() as u64) < LINEAGE_TAIL + 1000 {
+            run += 1;
+            text += &(line("sales.orders", run) + "\n");
+        }
+        std::fs::write(f.path(), text).unwrap();
+        let last = recent_lineage(f.path(), "sales.orders", 3);
+        let runs: Vec<&str> = last.iter().map(|e| e["run"].as_str().unwrap()).collect();
+        assert_eq!(
+            runs,
+            [run, run - 1, run - 2].map(|r| r.to_string()),
+            "newest first"
+        );
+        assert!(recent_lineage(f.path(), "sales.old", 3).is_empty());
+        assert!(recent_lineage(f.path(), "orders", 3).is_empty());
     }
 }

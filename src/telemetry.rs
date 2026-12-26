@@ -133,23 +133,22 @@ fn label(v: &str) -> String {
 pub fn render() -> String {
     let r = &*REGISTRY;
     let n = |a: &AtomicU64| a.load(Ordering::Relaxed);
-    let mut s = String::new();
-    let mut family = |name: &str, kind: &str, help: &str| {
-        let _ = writeln!(s, "# HELP {name} {help}\n# TYPE {name} {kind}");
-    };
-    family("berglens_build_info", "gauge", "The running berglens.");
-    let _ = writeln!(
-        s,
-        "berglens_build_info{{version=\"{}\"}} 1",
-        env!("CARGO_PKG_VERSION")
-    );
-    let mut out = s;
+    let mut out = String::new();
     let mut put = |name: &str, kind: &str, help: &str, lines: Vec<String>| {
         let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} {kind}");
         for l in lines {
             let _ = writeln!(out, "{l}");
         }
     };
+    put(
+        "berglens_build_info",
+        "gauge",
+        "The running berglens.",
+        vec![format!(
+            "berglens_build_info{{version=\"{}\"}} 1",
+            env!("CARGO_PKG_VERSION")
+        )],
+    );
     put(
         "berglens_queries_total",
         "counter",
@@ -298,11 +297,8 @@ pub fn router() -> axum::Router {
 }
 
 /// Serve `/metrics` until the process ends.
-pub async fn serve(listen: std::net::SocketAddr) -> crate::error::Result<()> {
-    let l = tokio::net::TcpListener::bind(listen)
-        .await
-        .map_err(|e| crate::error::Error::Config(format!("cannot listen on {listen}: {e}")))?;
-    axum::serve(l, router())
+pub async fn serve(listener: tokio::net::TcpListener) -> crate::error::Result<()> {
+    axum::serve(listener, router())
         .await
         .map_err(|e| crate::error::Error::Config(e.to_string()))
 }

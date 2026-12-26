@@ -68,12 +68,13 @@ pub struct StorageCredential {
 /// `GET …/tables/{table}`.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub struct LoadTableResult {
+pub struct LoadTableResult<'a> {
     /// Location of the metadata file.
     #[serde(default)]
     pub metadata_location: Option<String>,
-    /// The table metadata.
-    pub metadata: iceberg::spec::TableMetadata,
+    /// The table metadata, as sent (see [`crate::cache::Cache::metadata`]).
+    #[serde(borrow)]
+    pub metadata: &'a serde_json::value::RawValue,
     /// Table configuration (FileIO properties, `scan-planning-mode`, `token`).
     #[serde(default)]
     pub config: HashMap<String, String>,
@@ -86,20 +87,20 @@ pub struct LoadTableResult {
 }
 
 /// `POST …/plan` request.
-#[derive(Debug, Serialize, Default)]
+#[derive(Debug, Serialize)]
 #[serde(rename_all = "kebab-case")]
-pub struct PlanTableScanRequest {
-    /// Snapshot to scan; current when absent.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub snapshot_id: Option<i64>,
+pub struct PlanTableScanRequest<'a> {
+    /// Snapshot to scan.
+    pub snapshot_id: i64,
     /// Columns to read.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub select: Option<Vec<String>>,
+    pub select: &'a [String],
     /// Pruning filter.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub filter: Option<serde_json::Value>,
+    pub filter: Option<&'a serde_json::Value>,
     /// Case-sensitive name binding.
     pub case_sensitive: bool,
+    /// Bind names to the snapshot's schema instead of the table's current one.
+    pub use_snapshot_schema: bool,
 }
 
 /// Planning status.
@@ -168,9 +169,6 @@ pub struct FileScanTaskWire {
     /// Indices into the response's `delete-files`.
     #[serde(default)]
     pub delete_file_references: Vec<usize>,
-    /// Residual filter (applied anyway by berglens's own row filter where it matters).
-    #[serde(default)]
-    pub residual_filter: Option<serde_json::Value>,
 }
 
 /// A data or delete file on the wire.
@@ -185,6 +183,9 @@ pub struct ContentFile {
     pub file_format: String,
     /// Partition spec id.
     pub spec_id: i32,
+    /// Partition values, in the order of the spec's fields.
+    #[serde(default)]
+    pub partition: Vec<serde_json::Value>,
     /// File size.
     pub file_size_in_bytes: u64,
     /// Rows.

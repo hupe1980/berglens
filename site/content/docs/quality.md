@@ -1,7 +1,9 @@
 +++
 title = "Data contracts and lineage"
-description = "Run ODCS data-contract rules against Iceberg tables with berglens: freshness and volume checks, CI exit codes, a publishable verdict for pipelines, write-audit-publish checks on branches, metadata-first row counts, and OpenLineage events with data-quality assertions."
+description = "Run ODCS data contracts on Apache Iceberg: quality rules, freshness and volume checks, CI exit codes, write-audit-publish and OpenLineage."
 weight = 22
+[extra]
+seo_title = "Data contracts (ODCS) for Apache Iceberg"
 +++
 
 A [data contract (ODCS)](https://bitol-io.github.io/open-data-contract-standard/) describes a
@@ -38,15 +40,25 @@ Files named `*.odcs.yaml` under `quality.contracts` are loaded. The table is the
 | `rowCount` | from the snapshot's metadata when exact; otherwise counted |
 | `type: sql` | your query, with `{object}`/`{table}` and `{property}`/`{column}` filled in; must return one number |
 
+Listed values are compared in the column's type: `1`, `1.0` and `"1"` are the same number, and decimals
+keep every digit. Text and dates compare as text (`"2026-12-26"`). In `validValues`, a value the column
+cannot hold is an error; in `missingValues` it is ignored, so one list of markers fits every column.
+
 Comparisons: `mustBe`, `mustNotBe`, `mustBeGreaterThan`, `mustBeGreaterOrEqualTo`, `mustBeLessThan`,
-`mustBeLessOrEqualTo`, `mustBeBetween`, `mustNotBeBetween`. A failure blocks unless `severity` is
+`mustBeLessOrEqualTo`, `mustBeBetween`, `mustNotBeBetween`; numbers may be written as text (`"10"`).
+With several, all must hold. Without one, a metric expects 0 and `rowCount` more than 0; `type: sql`
+and `rowCountChange` need one. A failure blocks unless `severity` is
 `warning`, `warn`, `info` or `low`. `text` and `custom` rules are reported as skipped.
 
 **A rule that cannot be evaluated is an error, never a pass** — a query returning text or no row, a
-`DELETE`, a read of a file. Checks run under the caller's identity and restrictions, read-only.
+`DELETE`, a read of a file, a comparison that is misspelt or not a number, an empty `validValues`.
+Checks run under the caller's identity and restrictions, read-only. A rule on a column that is masked
+for the caller is an error too: it would judge the mask, not the data. That covers `{property}` in a `sql`
+rule, but not a masked column the query names itself.
 
 Every rule reads the same snapshot: the one the report names. Row counts come from that
-snapshot's metadata only when they are exact: no delete files and no restrictions on the caller.
+snapshot's metadata only when they are exact: the snapshot says it has no delete files, and the
+caller has no restrictions.
 NULL counts (`nullValues`, `required`) come from the null counts Iceberg writers record for each
 file, under the same conditions, when the table is planned by berglens and every file has a count
 for the column. A contract of required key columns then reads no data file at all.
@@ -73,7 +85,9 @@ slaProperties:
 Units: `s`, `min`, `h`, `d`, `w`, `mo` (30 days), `y` (365 days), or spelled out. `element` is
 `object.column` (just the column in a one-object contract), a date or timestamp. Only `append` and
 `overwrite` commits count as new data, so compactions and deletes never make a stale table look
-fresh. The age is reported in the SLA's unit (`3.2 d`). A masked or all-NULL element, an unknown
+fresh. The age is reported in the SLA's unit (`3.2 d`). A newest value in the future is an error, not
+fresh data: more than 5 minutes ahead, or 14 hours for dates and timestamps without a zone, which are
+written in local time. A masked or all-NULL element, an unknown
 unit or an unresolvable element is an error. SLA properties that are not about the data, such as
 availability, are not checked.
 
@@ -83,8 +97,7 @@ therefore re-checks tables with a freshness SLA on every interval, not only when
 ## Volume changes
 
 A write that drops half the rows, or loads a file twice, passes every rule that looks at single
-values. Iceberg already keeps the table's history, so berglens compares each snapshot with its
-parent. ODCS leaves room for tools in `type: custom`:
+values. `rowCountChange` compares each write with the snapshot before it:
 
 ```yaml
 quality:
@@ -95,8 +108,9 @@ quality:
     mustBeBetween: [0, 50]   # a write adds at most half again; nothing disappears
 ```
 
-The change is `rows now − rows in the parent snapshot` (or that as a percent of the parent). It
-needs a comparison. The first snapshot has no parent, so the rule is skipped there. Counts come
+The change is `rows after the last write − rows before it` (or that as a percent of the rows
+before). Compactions (`replace` snapshots) rewrite files, not rows, so berglens looks past them to
+the write itself. The first write has nothing before it, so the rule is skipped there. Counts come
 from metadata when they are exact. A caller under restrictions gets both snapshots scanned and
 counts only their own rows. Checked with `--ref audit`, it measures exactly what the staged
 write would change.
@@ -122,8 +136,8 @@ curl "$LENS/v1/quality/verdict?table=sales.events&ref=audit"
    ❌ events.max_id               sql             9 (expected ≤ 6)
 ```
 
-`ref` is a branch, tag or snapshot id (`snapshot-id=<id>` is always an id) (`POST /v1/quality/check` takes `{"table", "ref"}`). The
-ref is resolved once, and every rule reads that snapshot, even if the branch moves during the run.
+`ref` is a branch, tag or snapshot id (`snapshot-id=<id>` is always an id);
+`POST /v1/quality/check` takes `{"table", "ref"}`. The ref is resolved once, and every rule reads that snapshot, even if the branch moves during the run.
 A `type: sql` rule must name its table as `{object}` to be checked on a ref. A query that names the
 table directly would read `main`, so on a ref it is an error.
 The report names the ref and the snapshot. An unknown ref is an error, never a fallback to `main`.
@@ -131,8 +145,7 @@ On the [table page](@/docs/ui.md), each branch and tag has its own **Check**.
 
 ## The last publishable snapshot
 
-Not every table has a write-audit-publish branch. When a write goes straight to `main` and fails,
-readers need to know which snapshot was the last one that passed:
+When a write goes straight to `main` and fails, ask which snapshot was the last one that passed:
 
 ```bash
 berglens check --table sales.events --last-publishable
@@ -146,12 +159,13 @@ berglens check --table sales.events --last-publishable
 berglens walks `main` back from its current snapshot, checks each against the table's contracts,
 and stops at the first that passes: at most 20 snapshots (`depth`, up to 50), within one
 request's time budget. `GET /v1/quality/last-publishable?table=` returns
-`{snapshot_id, committed_at, behind, checked, restricted}`, MCP `check_table` takes
-`last_publishable: true` (and answers with `read_as`), and the table page has a **Last
-publishable** button. The CLI exits 1 when no checked snapshot passes. These checks describe
-history, so they send no notices and no lineage events, and they leave the
-[publishable gauge](@/docs/operating.md) alone. A maintenance job can point a `verified` tag at
-the answer.
+`{snapshot_id, committed_at, behind, checked, restricted}`, the MCP tool `last_publishable` answers the same with `read_as`, and the table page has a **Last
+publishable** button. The CLI exits 1 when no checked snapshot passes.
+
+`latency` and `frequency` are left out: they measure how old the data is now, not whether a snapshot
+was good. When a blocking rule cannot run, the walk stops with an error, because that snapshot was not
+judged. These checks send no notices and no lineage events, and leave the
+[publishable gauge](@/docs/operating.md#metrics) alone.
 
 ## Telling the owner
 
@@ -161,9 +175,16 @@ behind the table: once per failing snapshot, never for restricted runs, never wi
 ## Scheduled checks and lineage
 
 With `--identity service` and `quality.interval = "15m"`, `serve` re-checks a table whenever its
-snapshot changes. A table with a freshness SLA is re-checked on every interval. Every run — scheduled, CLI or HTTP — is emitted as an
-[OpenLineage](https://openlineage.io/) `RunEvent` whose input dataset carries the snapshot as its
-version and the results as `dataQualityAssertions` (aggregates only, never sample values):
+snapshot changes. A table with a freshness SLA is re-checked on every interval, and so is one whose
+last check hit a temporary problem — the catalog or storage did not answer, or a
+[notice](@/docs/products.md#telling-the-owner) did not arrive. When a contract, product or model file
+changes, every table is checked at once, whatever the interval.
+
+Every run — scheduled, CLI or HTTP — is emitted as an [OpenLineage](https://openlineage.io/)
+`RunEvent` whose input dataset carries the snapshot as its version (and the branch or tag as `ref`)
+and the results as `dataQualityAssertions` (aggregates only, never sample values). A rule that could
+not run is no assertion; it makes the event a `FAIL`. Runs under read restrictions, and tables the
+caller cannot load, are not emitted: they describe the caller, not the table.
 
 ```toml
 [lineage]

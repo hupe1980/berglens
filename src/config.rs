@@ -122,9 +122,9 @@ impl Default for McpSettings {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ToolGroup {
-    /// `list_metrics`, `search`, `explain`, `query_metric`.
+    /// `list_metrics`, `search`, `explain`, `query_metric`, `list_products`, `describe_product`.
     Metrics,
-    /// `check_table`.
+    /// `check_table`, `last_publishable`.
     Check,
     /// `query_sql` (exchange tokens also need `berglens:sql`).
     Sql,
@@ -138,10 +138,10 @@ pub struct McpServer {
     pub name: String,
     /// Tool groups.
     pub tools: Vec<ToolGroup>,
-    /// Models the metric tools see; empty means all.
+    /// Models the metric tools see and `AGG()` in SQL expands over; empty means all.
     #[serde(default)]
     pub models: Vec<String>,
-    /// `namespace.table` patterns that `check_table` and `query_sql` stay inside (see
+    /// `namespace.table` patterns that the check tools and `query_sql` stay inside (see
     /// [`table_matches`]); empty means all.
     #[serde(default)]
     pub tables: Vec<String>,
@@ -258,7 +258,8 @@ impl McpSettings {
         }
     }
 
-    /// Names unique and path-safe, tools present, scopes only where tokens carry them.
+    /// Names unique and path-safe, tools present, scopes only where tokens carry them, bindings
+    /// only where they limit something.
     pub fn validate(&self, mode: IdentityMode) -> Result<()> {
         let mut seen = std::collections::HashSet::new();
         for s in &self.servers {
@@ -290,19 +291,55 @@ impl McpSettings {
                     s.name
                 )));
             }
+            // A binding that binds nothing would read as a limit that is not there.
+            let refuse = |why: String| Err(Error::Config(format!("mcp server {}: {why}", s.name)));
+            let tables = s.has(ToolGroup::Check) || s.has(ToolGroup::Sql);
+            if !s.models.is_empty() && !s.has(ToolGroup::Metrics) && !s.has(ToolGroup::Sql) {
+                return refuse("models limits the metrics and sql tools; it offers neither".into());
+            }
+            if !s.tables.is_empty() && !tables {
+                return refuse(
+                    "tables limits the check and sql tools; it offers neither (models limits metrics)"
+                        .into(),
+                );
+            }
+            if !s.tables.is_empty() && s.has(ToolGroup::Metrics) && s.models.is_empty() {
+                return refuse(
+                    "tables does not limit the metric tools: name the server's models too".into(),
+                );
+            }
+            if let Some(p) = s.tables.iter().find(|p| !p.contains('.')) {
+                return refuse(format!(
+                    "the pattern {p:?} matches no table: write namespace.table, such as \"sales.*\""
+                ));
+            }
         }
         Ok(())
     }
 }
 
 /// The catalog to read.
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct CatalogSettings {
     /// Base URL, e.g. `https://catalog.example/catalog` (the part before `/v1/`).
     pub url: Option<String>,
     /// Warehouse sent to `/v1/config`.
     pub warehouse: Option<String>,
+    /// Memory for metadata files and Parquet footers reused between requests of one credential
+    /// (`"64MiB"`); 0 turns it off.
+    #[serde(deserialize_with = "de_bytes")]
+    pub cache: u64,
+}
+
+impl Default for CatalogSettings {
+    fn default() -> Self {
+        Self {
+            url: None,
+            warehouse: None,
+            cache: 64 * 1024 * 1024,
+        }
+    }
 }
 
 /// Identity mode.
@@ -394,6 +431,9 @@ pub struct Budget {
     /// Memory limit in bytes (TOML: `"512MiB"`, `"2GiB"` or a number of bytes).
     #[serde(deserialize_with = "de_bytes")]
     pub memory: u64,
+    /// Temporary disk space one query may use when it runs out of memory; 0 spills nothing.
+    #[serde(deserialize_with = "de_bytes")]
+    pub spill: u64,
 }
 
 impl Default for Budget {
@@ -402,6 +442,7 @@ impl Default for Budget {
             rows: 10_000,
             timeout: Duration::from_secs(30),
             memory: 512 * 1024 * 1024,
+            spill: 2 * 1024 * 1024 * 1024,
         }
     }
 }
@@ -414,11 +455,13 @@ pub struct ServerSettings {
     pub listen: SocketAddr,
     /// Queries running at once; more wait.
     pub max_concurrent: usize,
-    /// Host names accepted on `/mcp` (DNS-rebinding protection); loopback names by default.
+    /// Host names (`name` or `name:port`) the server answers to besides loopback names, its listen
+    /// address and `public_url`'s host. A request for any other host is refused (DNS rebinding).
     pub allowed_hosts: Vec<String>,
-    /// Browser origins accepted on `/mcp`; requests with any other `Origin` are refused.
+    /// Origins of other sites whose pages may call this server; its own pages always may.
     pub allowed_origins: Vec<String>,
-    /// Public base URL (for OAuth protected-resource metadata); derived from `Host` when unset.
+    /// The address people use when a proxy is in front (`https://lens.example.com`): its host and
+    /// origin are accepted, and OAuth metadata names it. Derived from `Host` when unset.
     pub public_url: Option<String>,
 }
 
@@ -427,7 +470,7 @@ impl Default for ServerSettings {
         Self {
             listen: "127.0.0.1:7070".parse().unwrap(),
             max_concurrent: 8,
-            allowed_hosts: vec!["localhost".into(), "127.0.0.1".into(), "::1".into()],
+            allowed_hosts: vec![],
             allowed_origins: vec![],
             public_url: None,
         }
@@ -457,8 +500,7 @@ impl Config {
             Some(p) => {
                 let text = std::fs::read_to_string(p)
                     .map_err(|e| Error::Config(format!("cannot read {}: {e}", p.display())))?;
-                Self::from_toml(&text)
-                    .map_err(|e| Error::Config(format!("{}: {e}", p.display())))?
+                Self::parse(&text).map_err(|e| Error::Config(format!("{}:{e}", p.display())))?
             }
             None => Self::default(),
         };
@@ -480,6 +522,21 @@ impl Config {
         if let Some(v) = env("BERGLENS_IDENTITY") {
             cfg.identity.mode = Some(v.parse()?);
         }
+        if let Some(v) = env("BERGLENS_LISTEN") {
+            cfg.server.listen = v.parse().map_err(|_| {
+                Error::Config(format!(
+                    "BERGLENS_LISTEN {v:?} is not an address and port, such as 0.0.0.0:7070"
+                ))
+            })?;
+        }
+        if let Some(v) = env("BERGLENS_PUBLIC_URL") {
+            cfg.server.public_url = Some(v);
+        }
+        if let Some(v) = env("BERGLENS_ALLOWED_HOSTS") {
+            let names = v.split(',').map(str::trim).filter(|h| !h.is_empty());
+            cfg.server.allowed_hosts = names.map(str::to_string).collect();
+        }
+        warn_unknown_env();
         cfg.identity.token = match env("BERGLENS_TOKEN") {
             Some(t) => Some(Secret::new(t)),
             None => read_secret(cfg.identity.token_file.as_deref())?,
@@ -500,9 +557,19 @@ impl Config {
         Ok(cfg)
     }
 
-    /// Parse a TOML document; unknown keys are errors that name the key.
-    pub fn from_toml(text: &str) -> std::result::Result<Self, String> {
-        toml::from_str(text).map_err(|e| e.message().to_string())
+    /// Parse a TOML document; unknown keys are errors that name the key. An error reads
+    /// `line:column: message` and never quotes the line, which may hold a misplaced secret.
+    pub fn from_toml(text: &str) -> Result<Self> {
+        Self::parse(text).map_err(Error::Config)
+    }
+
+    fn parse(text: &str) -> std::result::Result<Self, String> {
+        toml::from_str(text).map_err(|e| {
+            let before = e.span().and_then(|s| text.get(..s.start)).unwrap_or("");
+            let line = before.matches('\n').count() + 1;
+            let column = before.rsplit('\n').next().unwrap_or("").chars().count() + 1;
+            format!("{line}:{column}: {}", e.message())
+        })
     }
 
     /// The catalog URL, validated (`https`, or `http` to a loopback host).
@@ -521,6 +588,38 @@ impl Config {
     /// The identity mode in force.
     pub fn identity_mode(&self) -> IdentityMode {
         self.identity.mode.unwrap_or(IdentityMode::Direct)
+    }
+}
+
+/// The variables berglens reads.
+const ENV: [&str; 15] = [
+    "BERGLENS_ALLOWED_HOSTS",
+    "BERGLENS_CATALOG",
+    "BERGLENS_CLIENT_SECRET",
+    "BERGLENS_CONFIG",
+    "BERGLENS_CONTRACTS",
+    "BERGLENS_IDENTITY",
+    "BERGLENS_LINEAGE_TOKEN",
+    "BERGLENS_LISTEN",
+    "BERGLENS_LOG",
+    "BERGLENS_MODELS",
+    "BERGLENS_PRODUCTS",
+    "BERGLENS_PUBLIC_URL",
+    "BERGLENS_TOKEN",
+    "BERGLENS_WAREHOUSE",
+    // Read by the build, and set in the same shells.
+    "BERGLENS_REQUIRE_UI",
+];
+
+/// Name every `BERGLENS_*` variable nothing reads: a misspelt one would otherwise be silent.
+fn warn_unknown_env() {
+    for (k, _) in std::env::vars_os() {
+        if let Some(k) = k.to_str()
+            && k.starts_with("BERGLENS_")
+            && !ENV.contains(&k)
+        {
+            tracing::warn!("{k} is set but is no berglens setting; it does nothing");
+        }
     }
 }
 
@@ -605,7 +704,16 @@ mod tests {
     #[test]
     fn unknown_keys_are_named() {
         let err = Config::from_toml("[catalog]\nurl = \"x\"\nwarehose = \"w\"").unwrap_err();
-        assert!(err.contains("warehose"), "{err}");
+        assert!(
+            err.to_string().contains("3:1: ") && err.to_string().contains("warehose"),
+            "{err}"
+        );
+        // The line itself stays out of logs: a token does not belong there, but may be.
+        let err = Config::from_toml("[identity]\ntoken = \"s3cret\"").unwrap_err();
+        assert!(
+            err.to_string().contains("2:1: ") && !err.to_string().contains("s3cret"),
+            "{err}"
+        );
     }
 
     #[test]

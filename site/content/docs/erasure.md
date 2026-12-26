@@ -1,7 +1,9 @@
 +++
 title = "Erasure check"
-description = "Prove a GDPR erasure on Apache Iceberg: where a subject's deleted rows are still readable in retained snapshots, branches and tags, and when expiry can remove them — counts only, under your identity."
+description = "Check a GDPR erasure on Apache Iceberg: which snapshots, branches and tags still hold a subject's rows, and when expiry can remove them."
 weight = 24
+[extra]
+seo_title = "GDPR erasure check for Apache Iceberg"
 +++
 
 Deleting a subject's rows from an Iceberg table does not erase them. Every retained snapshot still
@@ -39,7 +41,9 @@ could not be counted (time budget), the result says so instead of showing 0 rows
 **The verdict is strict.** It says *erased* only when every retained snapshot was scanned, none
 matched, and your view of the table is unrestricted. Otherwise it gives the reason: a count over a
 row-filtered or masked view proves nothing about the whole table, and an unscanned snapshot proves
-nothing either. The command exits 0 only when the data is erased, so it can run as a compliance
+nothing either. Nor does a snapshot with delete files, or one that does not say whether it has any:
+delete files hide rows from queries, but the data files still hold them until a compaction rewrites
+them. The command exits 0 only when the data is erased, so it can run as a compliance
 check.
 
 **It shows no data.** The result has counts per snapshot, never values. The predicate is a single

@@ -8,8 +8,9 @@
 use futures::StreamExt;
 use serde::Serialize;
 
-use super::expr::{self, column, quoted};
-use super::model::{Dataset, Field, Models, norm};
+use super::expr;
+use super::lower::{field_expr, table_ref};
+use super::model::{Dataset, Field, Models};
 use crate::error::Result;
 use crate::identity::CatalogCredential;
 use crate::session::{CATALOG_NAME, Lens};
@@ -236,22 +237,15 @@ pub async fn search(
 
 /// `SELECT DISTINCT f AS v FROM t AS d WHERE strpos(lower(CAST(f AS VARCHAR)), lower('<term>')) > 0 LIMIT 5`, with
 /// the term as a printed (escaped) string literal.
-fn value_sql(d: &Dataset, f: &Field, term: &str) -> std::result::Result<String, String> {
-    let mut fe = expr::parse(f.expression.portable().unwrap_or_default())?;
-    let alias = norm(&d.name);
-    expr::rewrite_references(&mut fe, &mut |p| {
-        Ok(column(
-            &alias,
-            p.last().map(String::as_str).unwrap_or_default(),
-        ))
-    })?;
+fn value_sql(
+    d: &Dataset,
+    f: &Field,
+    term: &str,
+) -> std::result::Result<String, super::lower::OssieError> {
+    let fe = field_expr(d, f)?;
     let lit = expr::string_literal(term);
-    let (ns, table) = d.source_parts();
     Ok(format!(
-        "SELECT DISTINCT {fe} AS v FROM {}.{}.{} AS {} WHERE strpos(lower(CAST({fe} AS VARCHAR)), lower({lit})) > 0 LIMIT {VALUES_PER_FIELD}",
-        quoted(CATALOG_NAME),
-        quoted(&ns.join(".")),
-        quoted(&table),
-        quoted(&alias)
+        "SELECT DISTINCT {fe} AS v FROM {} WHERE strpos(lower(CAST({fe} AS VARCHAR)), lower({lit})) > 0 LIMIT {VALUES_PER_FIELD}",
+        table_ref(d, CATALOG_NAME)
     ))
 }

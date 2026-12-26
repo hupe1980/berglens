@@ -6,6 +6,25 @@
 //! of the REST specification — are enforced inside the scan, before any query expression sees a
 //! value. Nothing berglens does writes to a table.
 //!
+//! ```no_run
+//! use berglens::config::Config;
+//! use berglens::session::{Lens, Statement, table_name};
+//! use berglens::trace::Correlation;
+//!
+//! # async fn lookup(bearer: &str, order_id: &str) -> berglens::Result<()> {
+//! let cfg = Config::from_toml("[catalog]\nurl = \"https://catalog.example/api/catalog\"")?;
+//! let lens = Lens::new(&cfg)?; // once: queries share its caches
+//!
+//! let corr = Correlation::new(None, None);
+//! let caller = lens.identity().for_request(Some(bearer), &corr).await?;
+//! let orders = table_name(&["shop"], "Order Lines")?;
+//! let by_id = Statement::new(format!("SELECT * FROM {orders} WHERE order_id = $1")).bind([order_id]);
+//! let answer = lens.query(caller, corr, by_id).await?;
+//! println!("{} rows, {} bytes read", answer.provenance.rows, answer.provenance.bytes());
+//! # Ok(())
+//! # }
+//! ```
+//!
 //! The pieces an embedder uses:
 //!
 //! - [`config::Config`] — layered configuration.
@@ -22,14 +41,17 @@
 
 pub mod alerts;
 pub mod budget;
+pub mod cache;
 pub mod catalog;
 pub mod config;
 pub mod erasure;
 pub mod error;
+mod files;
 pub mod flight;
 pub mod identity;
 pub mod lineage;
 pub mod mcp;
+mod memory;
 pub mod output;
 pub mod products;
 pub mod provenance;

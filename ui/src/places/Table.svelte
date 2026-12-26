@@ -130,8 +130,12 @@
           <dl>
             <dt>Snapshot</dt><dd class="mono">{facts.snapshot.id}</dd>
             <dt>Committed</dt><dd>{new Date(facts.snapshot.timestamp_ms).toLocaleString()} · {facts.snapshot.operation}</dd>
-            <dt>Rows</dt><dd class="num">{num(Number(summary["total-records"] ?? 0))}</dd>
-            <dt>Data files</dt><dd class="num">{num(Number(summary["total-data-files"] ?? 0))} · {bytes(summary["total-files-size"])}</dd>
+            {#if facts.snapshot.summary}
+              <dt>Rows</dt><dd class="num">{num(Number(summary["total-records"] ?? 0))}</dd>
+              <dt>Data files</dt><dd class="num">{num(Number(summary["total-data-files"] ?? 0))} · {bytes(summary["total-files-size"])}</dd>
+            {:else}
+              <dt>Rows</dt><dd class="muted">not shown: you see only some of them</dd>
+            {/if}
             <dt>History</dt><dd>{plural(facts.snapshots, "snapshot")} kept</dd>
           </dl>
         {:else}

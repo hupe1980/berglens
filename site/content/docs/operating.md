@@ -1,7 +1,9 @@
 +++
 title = "Operating berglens"
-description = "Run berglens in production: Prometheus and OpenTelemetry metrics for queries, latency, bytes read, contract verdicts and reloads, alert rules, health endpoints and logs."
-weight = 41
+description = "Run berglens in production: container image, host names, health probes, logs, Prometheus and OpenTelemetry metrics, and alert rules."
+weight = 31
+[extra]
+seo_title = "Run berglens in production"
 +++
 
 ## Container image
@@ -16,9 +18,27 @@ docker run --rm -p 7070:7070 \
 
 The image holds the release's static binaries on a distroless base, runs as `nonroot`, for amd64
 and arm64. Tags: `<version>`, `<major>.<minor>`, `latest` (never a pre-release). It runs
-`serve --listen 0.0.0.0:7070`, which needs an identity mode (see [Identity](@/docs/identity.md)).
+`serve` with `BERGLENS_LISTEN=0.0.0.0:7070`, which needs an identity mode (see
+[Identity](@/docs/identity.md)).
 Mount `berglens.toml` and its `models/`, `contracts/`, `products/` in `/etc/berglens`. Ports: 7070
-(HTTP, UI, MCP), 32010 (Flight SQL), 9464 (`/metrics`), each only when configured.
+(HTTP, UI, MCP), 32010 (Flight SQL), 9464 (`/metrics`), each only when configured. An address that is
+taken stops the start.
+
+**Say which names it answers to.** A request for a host berglens does not know is refused with `403`
+and the setting to change, so a page that points its own name at your server reads nothing.
+Loopback names and IP addresses of the container work as they are. For anything else:
+
+| Reached as | Set |
+|---|---|
+| `https://lens.example.com`, through a proxy or ingress | `BERGLENS_PUBLIC_URL=https://lens.example.com` |
+| `http://berglens:7070`, from another container or pod | `BERGLENS_ALLOWED_HOSTS=berglens` (several: comma-separated) |
+
+`public_url` also covers a proxy that sends its upstream's name as `Host`, once that name is in
+`BERGLENS_ALLOWED_HOSTS`. `/healthz` and `/readyz` answer under any name, for probes.
+
+`SIGTERM` (`docker stop`, a pod's end) and Ctrl-C stop berglens cleanly: it takes no new HTTP
+requests, answers the ones running, and exits. A request runs at most `budget.timeout`, so give the
+container that long.
 
 ## Metrics
 
@@ -73,6 +93,6 @@ them for liveness and readiness probes.
 
 ## Logs
 
-berglens logs to stderr through `tracing` (`RUST_LOG=berglens=info`). Every request carries its
+berglens logs to stderr through `tracing` (`BERGLENS_LOG=info`; default `warn`). Every request carries its
 request id, the same id the catalog receives in `X-Request-Id`, so a log line joins to the
 catalog's audit trail.

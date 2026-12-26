@@ -2,6 +2,7 @@
 //!
 //! Without a bundle, a build that ships (`BERGLENS_REQUIRE_UI=1`: release workflow, image)
 //! fails; any other build warns and serves a page saying how to build it, so CI stays Node-free.
+//! Without the feature there is no `/ui` at all.
 
 use std::path::Path;
 

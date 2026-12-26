@@ -6,7 +6,7 @@
 //! validated.
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
@@ -244,7 +244,7 @@ pub struct Dataset {
     pub name: String,
     /// Source table, `namespace.table` in the catalog.
     pub source: String,
-    /// Primary key columns.
+    /// The primary key: names of its fields.
     #[serde(default)]
     pub primary_key: Vec<String>,
     /// Fields.
@@ -305,9 +305,9 @@ pub struct Relationship {
     pub from: String,
     /// To dataset.
     pub to: String,
-    /// Columns of `from`.
+    /// Fields of `from`.
     pub from_columns: Vec<String>,
-    /// Columns of `to`.
+    /// Fields of `to`, in the order of `from_columns`.
     pub to_columns: Vec<String>,
     /// Cardinality.
     #[serde(default)]
@@ -428,6 +428,12 @@ impl Model {
                 })?;
                 expr::parse(sql).map_err(|e| format!("field {}.{}: {e}", d.name, f.name))?;
             }
+            if let Some(k) = d.primary_key.iter().find(|k| d.field(k).is_none()) {
+                return Err(format!(
+                    "dataset {}: primary_key names {k}, which is not a field; add it to fields",
+                    d.name
+                ));
+            }
             for m in &d.metrics {
                 if !names.insert(norm(&m.name)) {
                     return Err(format!(
@@ -456,9 +462,15 @@ impl Model {
             expr::parse(sql).map_err(|e| format!("metric {}: {e}", m.name))?;
         }
         for r in &self.relationships {
-            for d in [&r.from, &r.to] {
-                if self.dataset(d).is_none() {
+            for (d, columns) in [(&r.from, &r.from_columns), (&r.to, &r.to_columns)] {
+                let Some(ds) = self.dataset(d) else {
                     return Err(format!("relationship {} names unknown dataset {d}", r.name));
+                };
+                if let Some(c) = columns.iter().find(|c| ds.field(c).is_none()) {
+                    return Err(format!(
+                        "relationship {}: {d}.{c} is not a field; add it to the fields of {d}",
+                        r.name
+                    ));
                 }
             }
             if r.from_columns.len() != r.to_columns.len() || r.from_columns.is_empty() {
@@ -481,11 +493,12 @@ pub struct Models {
 impl Models {
     /// Load models: each file path as given, and every `*.ossie.{yaml,yml,json}` under a directory.
     pub fn load(paths: &[PathBuf]) -> Result<Self> {
-        let mut files = Vec::new();
-        for p in paths {
-            collect(p, &mut files)?;
-        }
-        files.sort();
+        // Directories hold data contracts too: only `*.ossie.{yaml,yml,json}` are models.
+        let files = crate::files::collect(
+            paths,
+            "metrics model",
+            &[".ossie.yaml", ".ossie.yml", ".ossie.json"],
+        )?;
         let mut models = Vec::new();
         let mut seen = HashMap::new();
         for f in files {
@@ -558,33 +571,4 @@ impl Models {
     pub fn is_empty(&self) -> bool {
         self.models.is_empty()
     }
-}
-
-fn collect(p: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
-    let meta = std::fs::metadata(p)
-        .map_err(|e| Error::Config(format!("metrics model path {}: {e}", p.display())))?;
-    if meta.is_dir() {
-        // Directories hold data contracts too: only `*.ossie.{yaml,yml,json}` are models.
-        let entries =
-            std::fs::read_dir(p).map_err(|e| Error::Config(format!("{}: {e}", p.display())))?;
-        for e in entries.flatten() {
-            let path = e.path();
-            let name = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            if path.is_dir() {
-                collect(&path, out)?;
-            } else if [".ossie.yaml", ".ossie.yml", ".ossie.json"]
-                .iter()
-                .any(|s| name.ends_with(s))
-            {
-                out.push(path);
-            }
-        }
-    } else {
-        out.push(p.to_path_buf());
-    }
-    Ok(())
 }

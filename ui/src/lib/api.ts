@@ -160,7 +160,7 @@ export interface TableFacts {
   format_version: string;
   location: string;
   schema: { id: number; name: string; type: string; required: boolean; doc?: string | null }[];
-  snapshot: { id: string; timestamp_ms: number; operation: string; summary: Record<string, string> } | null;
+  snapshot: { id: string; timestamp_ms: number; operation: string; summary: Record<string, string> | null } | null;
   snapshots: number;
   refs: Ref[];
   owner: string | null;

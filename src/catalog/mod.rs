@@ -1,9 +1,10 @@
 //! A thin Iceberg REST client for the read path.
 //!
 //! berglens does not use `iceberg-catalog-rest`: it discards `read-restrictions` and has no
-//! server-side planning client. Everything here is per request — a [`CatalogSession`] carries
-//! one caller's credential and correlation and is dropped with the request, so nothing loaded
-//! for one identity can be served to another.
+//! server-side planning client. A [`CatalogSession`] carries one caller's credential and
+//! correlation and is dropped with the request: every table is loaded again for every statement,
+//! with the restrictions and storage credentials the catalog returns at that moment. What is
+//! remembered between requests, and why that is safe, is described in [`crate::cache`].
 
 pub mod wire;
 
@@ -11,12 +12,16 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use futures::StreamExt;
+use futures::{StreamExt, TryStreamExt};
 use iceberg::scan::{FileScanTask, FileScanTaskDeleteFile};
-use iceberg::spec::{DataContentType, DataFileFormat, SchemaRef, TableMetadata};
+use iceberg::spec::{
+    DataContentType, DataFileFormat, Literal, NameMapping, PartitionSpec, PartitionSpecRef,
+    SchemaRef, Struct, TableMetadata, TableProperties, Transform, UnboundPartitionField,
+};
 use reqwest::{Method, StatusCode};
 use serde::de::DeserializeOwned;
 
+use crate::cache::{Cache, Principal};
 use crate::error::{BudgetExceeded, Error, Result};
 use crate::identity::CatalogCredential;
 use crate::restrict::ReadRestrictions;
@@ -28,20 +33,38 @@ use wire::*;
 const MAX_BODY: usize = 64 * 1024 * 1024;
 /// Most pages followed in one listing.
 const MAX_PAGES: usize = 1_000;
+/// Entries asked for per page; a catalog may send fewer.
+const PAGE_SIZE: usize = 1_000;
 /// Most plan tasks expanded for one scan.
 const MAX_PLAN_TASKS: usize = 10_000;
+/// Requests one statement has in flight at once.
+pub(crate) const CONCURRENT_REQUESTS: usize = 8;
 
-/// A catalog endpoint. Holds no identity and no cache; cheap to share.
+/// A catalog endpoint; cheap to share.
 #[derive(Debug, Clone)]
 pub struct Catalog {
     http: reqwest::Client,
     base: url::Url,
     warehouse: Option<String>,
+    cache: Cache,
+}
+
+/// What `/v1/config` said.
+#[derive(Debug, Default)]
+pub struct CatalogConfig {
+    /// Path prefix, exactly as sent.
+    prefix: String,
+    /// Separator between namespace levels in a path, already URL-encoded.
+    separator: String,
+    /// Defaults with the overrides applied.
+    properties: HashMap<String, String>,
+    /// Advertised endpoints.
+    endpoints: Option<Vec<String>>,
 }
 
 impl Catalog {
     /// A catalog at `base` (the URL before `/v1/`).
-    pub fn new(base: url::Url, warehouse: Option<String>) -> Result<Self> {
+    pub fn new(base: url::Url, warehouse: Option<String>, cache: Cache) -> Result<Self> {
         let http = reqwest::Client::builder()
             .user_agent(concat!("berglens/", env!("CARGO_PKG_VERSION")))
             .redirect(reqwest::redirect::Policy::none())
@@ -52,6 +75,7 @@ impl Catalog {
             http,
             base,
             warehouse,
+            cache,
         })
     }
 
@@ -60,7 +84,8 @@ impl Catalog {
         &self.base
     }
 
-    /// Open a session for one request: reads `/v1/config` with the caller's credential.
+    /// Open a session for one request. The catalog's configuration is read with the caller's
+    /// credential, or reused from this credential's requests of the last minute.
     pub async fn session(
         self: &Arc<Self>,
         credential: CatalogCredential,
@@ -69,14 +94,16 @@ impl Catalog {
     ) -> Result<CatalogSession> {
         let mut s = CatalogSession {
             catalog: self.clone(),
+            principal: Principal::of(&credential),
             credential,
             correlation,
             deadline,
-            prefix: String::new(),
-            separator: "\u{1f}".to_string(),
-            properties: HashMap::new(),
-            endpoints: None,
+            config: Default::default(),
         };
+        if let Some(c) = self.cache.config(&s.principal).await {
+            s.config = c;
+            return Ok(s);
+        }
         let mut path = "v1/config".to_string();
         if let Some(w) = &self.warehouse {
             path.push_str("?warehouse=");
@@ -85,14 +112,21 @@ impl Catalog {
         let cfg: ConfigResponse = s
             .call(Method::GET, &path, None::<&()>, "catalog configuration")
             .await?;
-        let mut props = cfg.defaults;
-        props.extend(cfg.overrides);
-        s.prefix = props.get("prefix").cloned().unwrap_or_default();
-        if let Some(sep) = props.get("namespace-separator") {
-            s.separator = sep.clone();
-        }
-        s.endpoints = cfg.endpoints;
-        s.properties = props;
+        let mut properties = cfg.defaults;
+        properties.extend(cfg.overrides);
+        s.config = Arc::new(CatalogConfig {
+            prefix: properties
+                .get("prefix")
+                .map(|p| p.trim_matches('/').to_string())
+                .unwrap_or_default(),
+            separator: properties
+                .get("namespace-separator")
+                .cloned()
+                .unwrap_or_else(|| "%1F".into()),
+            endpoints: cfg.endpoints,
+            properties,
+        });
+        self.cache.put_config(s.principal, s.config.clone()).await;
         Ok(s)
     }
 }
@@ -138,6 +172,33 @@ impl LoadedTable {
     pub fn locked_down(&self) -> bool {
         self.planning == Planning::Server || !self.restrictions.is_empty()
     }
+
+    /// The schema snapshot `s` is read with: its own, or the current one on a restricted table. The
+    /// catalog wrote its restrictions for the current columns; one dropped since may be a secret it
+    /// no longer names.
+    pub(crate) fn schema_at(&self, s: &iceberg::spec::Snapshot) -> iceberg::Result<SchemaRef> {
+        if self.restrictions.is_empty() {
+            s.schema(&self.metadata)
+        } else {
+            Ok(self.metadata.current_schema().clone())
+        }
+    }
+}
+
+/// What a server is asked to plan.
+#[derive(Debug)]
+pub struct ScanRequest<'a> {
+    /// The schema the query was planned with; tasks are projected by its field ids.
+    pub schema: &'a SchemaRef,
+    /// Top-level columns to read.
+    pub columns: &'a [String],
+    /// Snapshot to read.
+    pub snapshot_id: i64,
+    /// `schema` is the snapshot's own (a tag or snapshot id) rather than the table's current one.
+    pub use_snapshot_schema: bool,
+    /// The user's filter, for pruning. Only for an unrestricted table: a filter over masked
+    /// columns or hidden rows would tell its author something about them.
+    pub filter: Option<serde_json::Value>,
 }
 
 /// Files to read for one scan, with the credentials that cover them.
@@ -157,17 +218,15 @@ pub struct CatalogSession {
     credential: CatalogCredential,
     correlation: Correlation,
     deadline: Instant,
-    prefix: String,
-    separator: String,
-    properties: HashMap<String, String>,
-    endpoints: Option<Vec<String>>,
+    principal: Principal,
+    config: Arc<CatalogConfig>,
 }
 
 impl std::fmt::Debug for CatalogSession {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CatalogSession")
             .field("base", &self.catalog.base.as_str())
-            .field("prefix", &self.prefix)
+            .field("prefix", &self.config.prefix)
             .field("mode", &self.credential.mode)
             .finish_non_exhaustive()
     }
@@ -184,6 +243,11 @@ impl CatalogSession {
         &self.correlation
     }
 
+    /// Metadata files and footers this caller has read before.
+    pub fn files(&self) -> crate::cache::FileCache {
+        self.catalog.cache.files(self.principal)
+    }
+
     /// The request deadline.
     pub fn deadline(&self) -> Instant {
         self.deadline
@@ -191,7 +255,7 @@ impl CatalogSession {
 
     /// Whether the catalog advertises an endpoint (`true` when it lists none).
     pub fn supports(&self, method: &str, path_suffix: &str) -> bool {
-        match &self.endpoints {
+        match &self.config.endpoints {
             None => true,
             Some(list) => list
                 .iter()
@@ -200,20 +264,30 @@ impl CatalogSession {
     }
 
     fn root(&self) -> String {
-        if self.prefix.is_empty() {
-            "v1".into()
-        } else {
-            format!("v1/{}", urlencode(&self.prefix))
+        match self.config.prefix.as_str() {
+            "" => "v1".into(),
+            p => format!("v1/{p}"),
         }
     }
 
     fn ns_path(&self, ns: &[String]) -> String {
-        urlencode(&ns.join(&self.separator))
+        let levels: Vec<String> = ns.iter().map(|l| urlencode(l)).collect();
+        levels.join(&self.config.separator)
+    }
+
+    fn table_path(&self, ns: &[String], name: &str) -> String {
+        format!(
+            "{}/namespaces/{}/tables/{}",
+            self.root(),
+            self.ns_path(ns),
+            urlencode(name)
+        )
     }
 
     /// Every namespace, all levels, in listing order.
     pub async fn list_namespaces(&self) -> Result<Vec<Vec<String>>> {
         let mut out = Vec::new();
+        let mut known = std::collections::HashSet::new();
         let mut queue: Vec<Option<Vec<String>>> = vec![None];
         while let Some(parent) = queue.pop() {
             let base = match &parent {
@@ -230,7 +304,7 @@ impl CatalogSession {
                     {
                         continue;
                     }
-                    if out.contains(&ns) {
+                    if !known.insert(ns.clone()) {
                         continue;
                     }
                     out.push(ns.clone());
@@ -244,7 +318,7 @@ impl CatalogSession {
     /// Tables in a namespace.
     pub async fn list_tables(&self, ns: &[String]) -> Result<Vec<TableIdentifierWire>> {
         let base = format!("{}/namespaces/{}/tables", self.root(), self.ns_path(ns));
-        let pages: Vec<ListTablesResponse> = self.paged(&base, "tables").await?;
+        let pages: Vec<ListTablesResponse> = self.paged(&base, &ns.join(".")).await?;
         Ok(pages.into_iter().flat_map(|p| p.identifiers).collect())
     }
 
@@ -254,17 +328,16 @@ impl CatalogSession {
         what: &str,
     ) -> Result<Vec<T>> {
         let mut out = Vec::new();
-        let mut token: Option<String> = None;
+        // An empty token asks for pages; without one a catalog has to send the whole list at once,
+        // and may refuse a long one.
+        let mut token = String::new();
         let mut seen = std::collections::HashSet::new();
+        let sep = if base.contains('?') { '&' } else { '?' };
         for _ in 0..MAX_PAGES {
-            let path = match &token {
-                None => base.to_string(),
-                Some(t) => format!(
-                    "{base}{}pageToken={}",
-                    if base.contains('?') { '&' } else { '?' },
-                    urlencode(t)
-                ),
-            };
+            let path = format!(
+                "{base}{sep}pageToken={}&pageSize={PAGE_SIZE}",
+                urlencode(&token)
+            );
             let page: T = self.call(Method::GET, &path, None::<&()>, what).await?;
             let next = page.next_page_token().filter(|t| !t.is_empty());
             out.push(page);
@@ -275,7 +348,7 @@ impl CatalogSession {
                         "the catalog returned the same page token twice while listing {what}"
                     )));
                 }
-                Some(t) => token = Some(t),
+                Some(t) => token = t,
             }
         }
         Err(Error::Upstream(format!(
@@ -286,14 +359,9 @@ impl CatalogSession {
     /// Load a table, keeping and validating its read restrictions.
     pub async fn load_table(&self, ns: &[String], name: &str) -> Result<LoadedTable> {
         let display = format!("{}.{name}", ns.join("."));
-        let path = format!(
-            "{}/namespaces/{}/tables/{}",
-            self.root(),
-            self.ns_path(ns),
-            urlencode(name)
-        );
-        let res: LoadTableResult = self
-            .call_with(
+        let path = self.table_path(ns, name);
+        let body = self
+            .fetch(
                 Method::GET,
                 &path,
                 None::<&()>,
@@ -301,7 +369,14 @@ impl CatalogSession {
                 Some("vended-credentials"),
             )
             .await?;
-        let schema = res.metadata.current_schema().clone();
+        let res: LoadTableResult = parse(&body, &display)?;
+        let metadata = self
+            .catalog
+            .cache
+            .metadata(&path, res.metadata.get())
+            .await
+            .map_err(|e| unreadable(&display, e))?;
+        let schema = metadata.current_schema().clone();
         let restrictions = match &res.read_restrictions {
             None => ReadRestrictions::default(),
             Some(raw) => {
@@ -321,13 +396,13 @@ impl CatalogSession {
                 });
             }
         };
-        let mut properties = self.properties.clone();
-        properties.extend(res.config.clone());
+        let mut properties = self.config.properties.clone();
+        properties.extend(res.config);
         properties.remove("token");
         Ok(LoadedTable {
             namespace: ns.to_vec(),
             name: name.to_string(),
-            metadata: Arc::new(res.metadata),
+            metadata,
             metadata_location: res.metadata_location,
             properties,
             storage_credentials: res.storage_credentials,
@@ -340,8 +415,7 @@ impl CatalogSession {
     pub async fn plan_scan(
         &self,
         table: &LoadedTable,
-        columns: &[String],
-        snapshot_id: Option<i64>,
+        request: ScanRequest<'_>,
     ) -> Result<PlannedScan> {
         let name = table.display_name();
         if !self.supports("POST", "/plan") {
@@ -350,17 +424,13 @@ impl CatalogSession {
                 reason: "the table requires server-side planning but the catalog does not advertise the plan endpoint".into(),
             });
         }
-        let tpath = format!(
-            "{}/namespaces/{}/tables/{}",
-            self.root(),
-            self.ns_path(&table.namespace),
-            urlencode(&table.name)
-        );
+        let tpath = self.table_path(&table.namespace, &table.name);
         let req = PlanTableScanRequest {
-            snapshot_id,
-            select: Some(columns.to_vec()),
-            filter: None,
+            snapshot_id: request.snapshot_id,
+            select: request.columns,
+            filter: request.filter.as_ref(),
             case_sensitive: true,
+            use_snapshot_schema: request.use_snapshot_schema,
         };
         let mut result: PlanResult = self
             .call(Method::POST, &format!("{tpath}/plan"), Some(&req), &name)
@@ -408,29 +478,36 @@ impl CatalogSession {
             }
             PlanStatus::Submitted => unreachable!(),
         }
-        let schema = table.metadata.current_schema().clone();
-        let field_ids = project_ids(&schema, columns)?;
+        let converter = TaskConverter {
+            metadata: &table.metadata,
+            schema: request.schema,
+            field_ids: project_ids(request.schema, request.columns)?,
+            name_mapping: name_mapping(&table.metadata)?,
+        };
         let mut aliases = HashMap::new();
-        let mut tasks = convert_tasks(&result.tasks, &schema, &field_ids, &mut aliases)?;
-        let mut pending: Vec<String> = result.tasks.plan_tasks.clone();
+        let mut tasks = converter.convert(&result.tasks, &mut aliases)?;
+        let mut pending: Vec<String> = result.tasks.plan_tasks;
         let mut expanded = 0usize;
-        while let Some(pt) = pending.pop() {
-            expanded += 1;
+        let (tasks_path, what) = (&format!("{tpath}/tasks"), &name);
+        while !pending.is_empty() {
+            expanded += pending.len();
             if expanded > MAX_PLAN_TASKS {
                 return Err(Error::Upstream(format!(
                     "the plan for {name} has more than {MAX_PLAN_TASKS} plan tasks"
                 )));
             }
-            let more: ScanTasks = self
-                .call(
-                    Method::POST,
-                    &format!("{tpath}/tasks"),
-                    Some(&FetchScanTasksRequest { plan_task: pt }),
-                    &name,
-                )
+            let round: Vec<ScanTasks> = futures::stream::iter(std::mem::take(&mut pending))
+                .map(|plan_task| async move {
+                    let req = FetchScanTasksRequest { plan_task };
+                    self.call(Method::POST, tasks_path, Some(&req), what).await
+                })
+                .buffered(CONCURRENT_REQUESTS)
+                .try_collect()
                 .await?;
-            tasks.extend(convert_tasks(&more, &schema, &field_ids, &mut aliases)?);
-            pending.extend(more.plan_tasks);
+            for more in round {
+                tasks.extend(converter.convert(&more, &mut aliases)?);
+                pending.extend(more.plan_tasks);
+            }
         }
         Ok(PlannedScan {
             tasks,
@@ -446,17 +523,18 @@ impl CatalogSession {
         body: Option<&B>,
         what: &str,
     ) -> Result<T> {
-        self.call_with(method, path, body, what, None).await
+        let bytes = self.fetch(method, path, body, what, None).await?;
+        parse(if bytes.is_empty() { b"null" } else { &bytes }, what)
     }
 
-    async fn call_with<T: DeserializeOwned, B: serde::Serialize>(
+    async fn fetch<B: serde::Serialize>(
         &self,
         method: Method,
         path: &str,
         body: Option<&B>,
         what: &str,
         delegation: Option<&str>,
-    ) -> Result<T> {
+    ) -> Result<Vec<u8>> {
         let url = format!(
             "{}/{path}",
             self.catalog.base.as_str().trim_end_matches('/')
@@ -506,18 +584,24 @@ impl CatalogSession {
                     name: what.to_string(),
                     suggestion: String::new(),
                 },
+                StatusCode::NOT_FOUND if path.contains("/namespaces/") => {
+                    Error::NamespaceNotFound(what.to_string())
+                }
                 _ => Error::Upstream(format!("the catalog answered {status} for {what}{detail}")),
             });
         }
-        if bytes.is_empty() {
-            return serde_json::from_slice(b"null").map_err(|e| Error::Upstream(e.to_string()));
-        }
-        serde_json::from_slice(&bytes).map_err(|e| {
-            Error::Upstream(format!(
-                "the catalog sent an unreadable response for {what}: {e}"
-            ))
-        })
+        Ok(bytes)
     }
+}
+
+fn parse<'a, T: serde::Deserialize<'a>>(body: &'a [u8], what: &str) -> Result<T> {
+    serde_json::from_slice(body).map_err(|e| unreadable(what, e))
+}
+
+fn unreadable(what: &str, e: serde_json::Error) -> Error {
+    Error::Upstream(format!(
+        "the catalog sent an unreadable response for {what}: {e}"
+    ))
 }
 
 trait HasNextPage {
@@ -608,7 +692,7 @@ pub fn urlencode(s: &str) -> String {
         .replace('+', "%20")
 }
 
-fn project_ids(schema: &SchemaRef, columns: &[String]) -> Result<Vec<i32>> {
+pub(crate) fn project_ids(schema: &SchemaRef, columns: &[String]) -> Result<Vec<i32>> {
     columns
         .iter()
         .map(|c| {
@@ -634,47 +718,127 @@ fn file_format(s: &str, location: &str) -> Result<DataFileFormat> {
     }
 }
 
-/// Convert server-planned tasks into the reader's tasks. Each task carries the table's current
-/// schema and the projected field ids; the reader applies its delete files.
-///
-/// Position deletes and deletion vectors name the data file they apply to by its *original*
-/// location. When the plan hands out a pre-signed URL instead, the task keeps the original
-/// location (taken from the delete files' `referenced-data-file`) so deletes still match, and
-/// `aliases` maps it to the URL the bytes are fetched from. If the original cannot be known, the
-/// scan fails: reading the file without its deletes would return deleted rows.
-fn convert_tasks(
-    t: &ScanTasks,
+/// The table's mapping from column names to field ids, for files written without ids.
+pub(crate) fn name_mapping(md: &TableMetadata) -> Result<Option<Arc<NameMapping>>> {
+    md.properties()
+        .get(TableProperties::PROPERTY_DEFAULT_NAME_MAPPING)
+        .map(|m| m.parse().map(Arc::new).map_err(Error::from))
+        .transpose()
+}
+
+/// The part of a file's partition that a scan with `schema` can use: the reader fills identity
+/// columns a file does not store from it. A field whose source column `schema` lacks (dropped
+/// since, or added later) has nothing to fill and is left out, because the reader rejects it.
+pub(crate) fn partition_for(
     schema: &SchemaRef,
-    field_ids: &[i32],
-    aliases: &mut HashMap<String, String>,
-) -> Result<Vec<FileScanTask>> {
-    let deletes = t
-        .delete_files
-        .iter()
-        .map(|d| {
-            let file_type = match d.content.as_str() {
-                "position-deletes" => DataContentType::PositionDeletes,
-                "equality-deletes" => DataContentType::EqualityDeletes,
-                other => {
-                    return Err(Error::Upstream(format!(
-                        "unknown delete file content {other:?}"
-                    )));
+    spec: &PartitionSpecRef,
+    values: Struct,
+) -> Result<(PartitionSpecRef, Struct)> {
+    if spec.partition_type(schema).is_ok() {
+        return Ok((spec.clone(), values));
+    }
+    let mut kept = PartitionSpec::builder(schema.clone()).with_spec_id(spec.spec_id());
+    let mut kept_values = Vec::new();
+    for (f, v) in spec.fields().iter().zip(values) {
+        if f.transform == Transform::Identity && schema.field_by_id(f.source_id).is_some() {
+            kept = kept.add_unbound_field(UnboundPartitionField {
+                source_id: f.source_id,
+                field_id: Some(f.field_id),
+                // The name plays no part in reading; this one cannot clash with a column's.
+                name: format!("\u{0}{}", f.field_id),
+                transform: f.transform,
+            })?;
+            kept_values.push(v);
+        }
+    }
+    Ok((Arc::new(kept.build()?), Struct::from_iter(kept_values)))
+}
+
+/// Converts server-planned tasks into the reader's tasks, carrying everything the reader needs
+/// to resolve a column: the query's schema and field ids, the file's partition values and the
+/// table's name mapping.
+struct TaskConverter<'a> {
+    metadata: &'a TableMetadata,
+    schema: &'a SchemaRef,
+    field_ids: Vec<i32>,
+    name_mapping: Option<Arc<NameMapping>>,
+}
+
+impl TaskConverter<'_> {
+    /// The partition spec and values of a data file.
+    fn partition(&self, f: &ContentFile) -> Result<(PartitionSpecRef, Struct)> {
+        let bad = |why: String| {
+            Error::Upstream(format!(
+                "the plan's partition of {} is unusable: {why}",
+                display_location(&f.file_path)
+            ))
+        };
+        let spec = self
+            .metadata
+            .partition_spec_by_id(f.spec_id)
+            .ok_or_else(|| bad(format!("the table has no partition spec {}", f.spec_id)))?;
+        if spec.fields().len() != f.partition.len() {
+            return Err(bad(format!(
+                "{} values for {} partition fields",
+                f.partition.len(),
+                spec.fields().len()
+            )));
+        }
+        let values = spec
+            .fields()
+            .iter()
+            .zip(&f.partition)
+            .map(|(p, v)| {
+                // Only identity values are ever read, and only for columns this scan knows.
+                match self.schema.field_by_id(p.source_id) {
+                    Some(col) if p.transform == Transform::Identity && !v.is_null() => {
+                        Literal::try_from_json(v.clone(), &col.field_type)
+                            .map_err(|e| bad(format!("{}: {e}", p.name)))
+                    }
+                    _ => Ok(None),
                 }
-            };
-            Ok(FileScanTaskDeleteFile::builder()
-                .with_file_path(d.file_path.clone())
-                .with_file_size_in_bytes(d.file_size_in_bytes)
-                .with_file_type(file_type)
-                .with_file_format(file_format(&d.file_format, &d.file_path)?)
-                .with_partition_spec_id(d.spec_id)
-                .with_equality_ids(d.equality_ids.clone())
-                .with_referenced_data_file(d.referenced_data_file.clone())
-                .with_content_offset(d.content_offset)
-                .with_content_size_in_bytes(d.content_size_in_bytes)
-                .build())
-        })
-        .collect::<Result<Vec<_>>>()?;
-    t.file_scan_tasks
+            })
+            .collect::<Result<Vec<_>>>()?;
+        partition_for(self.schema, spec, Struct::from_iter(values))
+    }
+
+    /// Position deletes and deletion vectors name the data file they apply to by its *original*
+    /// location. When the plan hands out a pre-signed URL instead, the task keeps the original
+    /// location (taken from the delete files' `referenced-data-file`) so deletes still match, and
+    /// `aliases` maps it to the URL the bytes are fetched from. If the original cannot be known, the
+    /// scan fails: reading the file without its deletes would return deleted rows.
+    fn convert(
+        &self,
+        t: &ScanTasks,
+        aliases: &mut HashMap<String, String>,
+    ) -> Result<Vec<FileScanTask>> {
+        let deletes = t
+            .delete_files
+            .iter()
+            .map(|d| {
+                let file_type = match d.content.as_str() {
+                    "position-deletes" => DataContentType::PositionDeletes,
+                    "equality-deletes" => DataContentType::EqualityDeletes,
+                    other => {
+                        return Err(Error::Upstream(format!(
+                            "unknown delete file content {other:?}"
+                        )));
+                    }
+                };
+                Ok(FileScanTaskDeleteFile::builder()
+                    .with_file_path(d.file_path.clone())
+                    .with_file_size_in_bytes(d.file_size_in_bytes)
+                    .with_file_type(file_type)
+                    .with_file_format(file_format(&d.file_format, &d.file_path)?)
+                    .with_partition_spec_id(d.spec_id)
+                    .with_equality_ids(d.equality_ids.clone())
+                    .with_referenced_data_file(d.referenced_data_file.clone())
+                    .with_content_offset(d.content_offset)
+                    .with_content_size_in_bytes(d.content_size_in_bytes)
+                    .build())
+            })
+            .collect::<Result<Vec<_>>>()?;
+        t.file_scan_tasks
         .iter()
         .map(|ft| {
             let df = &ft.data_file;
@@ -714,6 +878,7 @@ fn convert_tasks(
                 aliases.insert(original.clone(), df.file_path.clone());
                 path = original;
             }
+            let (spec, partition) = self.partition(df)?;
             FileScanTask::builder()
                 .with_file_size_in_bytes(df.file_size_in_bytes)
                 .with_start(0)
@@ -722,12 +887,16 @@ fn convert_tasks(
                 .with_first_row_id(df.first_row_id)
                 .with_data_file_path(path)
                 .with_data_file_format(fmt)
-                .with_schema(schema.clone())
-                .with_project_field_ids(field_ids.to_vec())
+                .with_schema(self.schema.clone())
+                .with_project_field_ids(self.field_ids.clone())
+                .with_partition(Some(partition))
+                .with_partition_spec(Some(spec))
+                .with_name_mapping(self.name_mapping.clone())
                 .with_deletes(task_deletes)
                 .with_case_sensitive(true)
                 .build()
                 .map_err(Error::from)
         })
         .collect()
+    }
 }

@@ -14,12 +14,12 @@ mod bundle {
     include!(concat!(env!("OUT_DIR"), "/ui_bundle.rs"));
 }
 
-/// What the console may load and where it may send: this origin, and nothing else.
+/// What the UI may load and where it may send: this origin, and nothing else.
 pub const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'; \
      style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self'; \
      object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
-/// Shown by a build compiled without the console. A build that ships refuses to compile instead
+/// Shown by a build compiled while `ui/dist` was empty. A build that ships refuses to compile instead
 /// (`BERGLENS_REQUIRE_UI=1`, see `build.rs`).
 const NOT_BUILT: &str = "<!doctype html><meta charset=utf-8><title>berglens</title>\
 <body style=\"font:15px/1.5 -apple-system,system-ui,sans-serif;max-width:36rem;margin:15vh auto;padding:0 1rem\">\
@@ -91,7 +91,7 @@ fn serve(name: &str, bytes: &'static [u8]) -> Response {
 
 /// `index.html` is revalidated every time, so it always names the current build's files. Every other
 /// file carries a content hash in its name — a new build has new names — so it can be cached for good,
-/// and a browser holding an old one can never mix it into a new console after an upgrade.
+/// and a browser holding an old one can never mix it into a new UI after an upgrade.
 fn cache_control(name: &str) -> &'static str {
     if name == "index.html" {
         "no-cache"
@@ -135,8 +135,9 @@ pub fn app_view() -> Option<String> {
     // Inline text must not end its own element — in any letter case.
     let js = escape_end_tag(js, "</script");
     let css = escape_end_tag(css, "</style");
+    let version = env!("CARGO_PKG_VERSION");
     Some(format!(
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+        "<!doctype html><html lang=\"en\" data-version=\"{version}\"><head><meta charset=\"utf-8\">\
 <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
 <title>berglens</title><style>{css}</style></head><body><div id=\"app\"></div>\
 <script>{js}</script></body></html>"

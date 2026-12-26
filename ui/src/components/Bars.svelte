@@ -1,14 +1,15 @@
 <script lang="ts">
   // One dimension and a numeric metric → horizontal bars. Shown only when it helps: 2–30 groups.
   import type { Column } from "../lib/api";
-  import { num } from "../lib/format";
+  import { cell, isNumeric } from "../lib/format";
 
   let { columns, rows }: { columns: Column[]; rows: unknown[][] } = $props();
-  const metric = $derived(columns.findIndex((c, i) => i > 0 && /Int|Float|Decimal|UInt/.test(c.type)));
+  const metric = $derived(columns.findIndex((c, i) => i > 0 && isNumeric(c.type)));
   const show = $derived(metric > 0 && rows.length >= 2 && rows.length <= 30);
-  // NULL is not zero: it gets no bar and shows a dash.
-  const values = $derived(rows.map((r) => (r[metric] === null || r[metric] === undefined ? null : Number(r[metric]))));
-  const max = $derived(Math.max(1, ...values.map((v) => Math.abs(v ?? 0))));
+  // Bars are drawn to scale; the text beside them is exact. NULL is not zero: it shows a dash, and like
+  // NaN and infinity it gets no bar.
+  const sizes = $derived(rows.map((r) => { const v = Math.abs(Number(r[metric] ?? 0)); return Number.isFinite(v) ? v : 0; }));
+  const max = $derived(Math.max(...sizes) || 1);
 </script>
 
 {#if show}
@@ -16,8 +17,8 @@
     {#each rows as row, i}
       <div class="row">
         <span class="label" title={String(row[0] ?? "null")}>{row[0] ?? "(null)"}</span>
-        <span class="track"><span class="bar" style={`width: ${(Math.abs(values[i] ?? 0) / max) * 100}%`}></span></span>
-        <span class="value num" class:muted={values[i] === null}>{values[i] === null ? "—" : num(values[i])}</span>
+        <span class="track"><span class="bar" style={`width: ${(sizes[i]! / max) * 100}%`}></span></span>
+        <span class="value num" class:muted={row[metric] === null}>{row[metric] === null ? "—" : cell(row[metric], true)}</span>
       </div>
     {/each}
     <figcaption class="muted">{columns[metric]!.name} by {columns[0]!.name}</figcaption>

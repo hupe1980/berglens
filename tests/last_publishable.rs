@@ -194,3 +194,47 @@ async fn the_cli_says_what_to_read() {
     );
     assert!(text.contains(r#""sales"."events@snapshot-id="#), "{text}");
 }
+
+/// A config whose contract has `more` appended.
+fn config_with(lake: &Lake, dir: &tempfile::TempDir, more: &str) -> Config {
+    let c = config(lake, dir, None);
+    std::fs::write(&c.quality.contracts[0], format!("{CONTRACT}{more}")).unwrap();
+    c
+}
+
+/// How old data is now says nothing about whether an old snapshot was good.
+#[tokio::test]
+async fn freshness_does_not_judge_history() {
+    let lake = Lake::new().await;
+    let dir = tempfile::tempdir().unwrap();
+    let c = config_with(
+        &lake,
+        &dir,
+        "slaProperties:\n  - {property: latency, value: 1, unit: d, element: events.day}\n  - {property: frequency, value: 0, unit: s}\n",
+    );
+    let v = walk(&c, 20).await;
+    assert!(v.snapshot_id.is_some(), "{v:?}");
+    assert_eq!(v.behind, 1);
+}
+
+/// "None passed" is a claim about snapshots that were checked. A rule that cannot run checks none.
+#[tokio::test]
+async fn a_rule_that_cannot_run_stops_the_walk() {
+    let lake = Lake::new().await;
+    let dir = tempfile::tempdir().unwrap();
+    let c = config_with(
+        &lake,
+        &dir,
+        "      - {id: events.broken, type: sql, query: \"SELECT 'x' FROM {object}\", mustBe: 0}\n",
+    );
+    let lens = Lens::new(&c).unwrap();
+    let corr = Correlation::new(None, None);
+    let cred = lens.identity().for_cli(&corr).await.unwrap();
+    let contracts = Contracts::load(&c.quality.contracts).unwrap();
+    let e = lens
+        .last_publishable(&contracts, "sales.events", 20, cred, corr)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("events.broken"), "{e}");
+}

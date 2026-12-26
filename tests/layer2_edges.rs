@@ -25,6 +25,8 @@ datasets:
     metrics:
       - {name: n, expression: {sql: COUNT(*)}}
       - {name: small_suppressed, expression: {sql: "CASE WHEN COUNT(*) BETWEEN 1 AND 3 THEN NULL ELSE COUNT(*) END"}}
+      - {name: commissioned, expression: {sql: "COUNT(comm) / COUNT(*)"}}
+      - {name: cents, expression: {sql: "SUM(CAST(empno AS DECIMAL(10, 2))) / 4"}}
   - name: nokey
     source: scott.emp
     fields:
@@ -263,4 +265,125 @@ async fn subqueries_beside_measures() {
         code(run(&lake, "SELECT x.deptno, AGG(x.n), (SELECT AGG(y.n) FROM zz.e y JOIN scott.dept d ON d.deptno = x.deptno) AS a FROM zz.e x GROUP BY x.deptno").await),
         "E_UNSUPPORTED"
     );
+}
+
+/// A CTE clause the expansion does not carry changes the rows a measure sees: refused, not dropped.
+#[tokio::test]
+async fn cte_clauses_are_never_dropped() {
+    let lake = Lake::new().await;
+    let mut answered = Vec::new();
+    for cte in [
+        "v AS (SELECT * FROM zz.e LIMIT 3)",
+        "v AS (SELECT * FROM zz.e ORDER BY empno LIMIT 3)",
+        "v AS (SELECT * FROM zz.e LIMIT 100 OFFSET 3)",
+        "v AS (SELECT * FROM zz.e FETCH FIRST 3 ROWS ONLY)",
+        "v AS (SELECT TOP 3 * FROM zz.e)",
+        "v AS (SELECT * FROM zz.e QUALIFY ROW_NUMBER() OVER (ORDER BY empno) <= 3)",
+        "v AS (SELECT * FROM zz.e TABLESAMPLE BERNOULLI (10))",
+        "v AS (SELECT * EXCEPT (n) FROM zz.e)",
+        "v AS (SELECT * REPLACE (1 AS deptno) FROM zz.e)",
+        "v (deptno, n) AS (SELECT job, n FROM zz.e)",
+        "v AS (SELECT * FROM zz.e AS t (a, b))",
+    ] {
+        let sql = format!("WITH {cte} SELECT AGG(n) AS n FROM v");
+        let got = code(run(&lake, &sql).await);
+        if got != "E_UNSUPPORTED" {
+            answered.push(format!("{cte}: {got}"));
+        }
+    }
+    assert!(answered.is_empty(), "{answered:#?}");
+}
+
+/// A name in a CTE's subquery belongs to the subquery's own tables. Qualified with the CTE's
+/// dataset it would compare each row with itself.
+#[tokio::test]
+async fn a_subquery_in_a_cte_filter_keeps_its_names() {
+    let lake = Lake::new().await;
+    let mut answered = Vec::new();
+    for filter in [
+        "empno IN (SELECT empno FROM scott.pet)",
+        "empno > (SELECT MIN(empno) FROM scott.pet)",
+        // Nobody numbered 7369 has a pet: no row passes.
+        "EXISTS (SELECT 1 FROM scott.pet WHERE empno = 7369)",
+    ] {
+        let sql =
+            format!("WITH v AS (SELECT * FROM zz.e WHERE {filter}) SELECT AGG(n) AS n FROM v");
+        let got = code(run(&lake, &sql).await);
+        if got != "E_UNSUPPORTED" {
+            answered.push(format!("{filter}: {got}"));
+        }
+    }
+    assert!(answered.is_empty(), "{answered:#?}");
+}
+
+/// A projected name that already means something else in the dataset would be read as the original.
+#[tokio::test]
+async fn a_cte_name_cannot_hide_another() {
+    let lake = Lake::new().await;
+    let mut answered = Vec::new();
+    for sql in [
+        "WITH v AS (SELECT deptno AS job, n FROM zz.e) SELECT job, AGG(n) AS n FROM v GROUP BY job",
+        "WITH v AS (SELECT job, small_suppressed AS n FROM zz.e) SELECT job, AGG(n) AS n FROM v GROUP BY job",
+        "WITH v AS (SELECT deptno AS a, job AS a, n FROM zz.e) SELECT a, AGG(n) AS n FROM v GROUP BY a",
+        "WITH v AS (SELECT * FROM zz.e WHERE deptno = 10), v AS (SELECT * FROM zz.e) SELECT AGG(n) AS n FROM v",
+    ] {
+        let got = code(run(&lake, sql).await);
+        if got != "E_NAME_COLLISION" {
+            answered.push(format!("{sql}: {got}"));
+        }
+    }
+    assert!(answered.is_empty(), "{answered:#?}");
+    // Renaming to a free name, or to itself, is fine.
+    assert_eq!(
+        run(
+            &lake,
+            "WITH v AS (SELECT deptno AS d, job AS job, n AS heads FROM zz.e WHERE deptno > 10) SELECT d, AGG(heads) AS n FROM v GROUP BY d ORDER BY d",
+        )
+        .await
+        .unwrap(),
+        ["20 5", "30 6"]
+    );
+}
+
+/// `/` is true division in measures and between them; the SQL around them keeps the engine's.
+#[tokio::test]
+async fn measures_divide_truly() {
+    let lake = Lake::new().await;
+    let ok = |sql: &'static str| {
+        let lake = &lake;
+        async move {
+            run(lake, sql)
+                .await
+                .unwrap_or_else(|e| panic!("{sql}\n{e:?}"))
+        }
+    };
+    assert_eq!(ok("SELECT AGG(x.n) / 4 AS q FROM zz.e x").await, ["3.5"]);
+    assert_eq!(
+        ok("SELECT ROUND(AGG(x.commissioned), 4) AS q FROM zz.e x").await,
+        ["0.2857"]
+    );
+    assert_eq!(
+        ok("SELECT x.deptno, AGG(x.n) / 4 AS q FROM zz.e x GROUP BY x.deptno HAVING AGG(x.n) / 4 > 1 ORDER BY AGG(x.n) / 4 DESC").await,
+        ["30 1.5", "20 1.25"]
+    );
+    assert_eq!(
+        ok("SELECT x.deptno, (SELECT AGG(y.n) FROM zz.e y WHERE y.deptno = x.deptno) / 4 AS q FROM zz.e x GROUP BY x.deptno ORDER BY 1").await,
+        ["10 0.75", "20 1.25", "30 1.5"]
+    );
+    // A chain, and an unnamed column keeps the name of what was written.
+    assert_eq!(
+        ok("SELECT AGG(x.n) / 4 / 2 AS q FROM zz.e x").await,
+        ["1.75"]
+    );
+    // DECIMAL stays DECIMAL: 14 employee numbers add up to 108172.
+    assert_eq!(
+        ok("SELECT arrow_typeof(AGG(x.cents)) LIKE 'Decimal%' AS t, AGG(x.cents) = 27043 AS v FROM zz.e x").await,
+        ["true true"]
+    );
+    // Not between measures: the engine's integer division, as in a statement without AGG().
+    assert_eq!(
+        ok("SELECT x.empno / 1000 AS k, AGG(x.n) AS n FROM zz.e x WHERE x.deptno / 20 = 1 GROUP BY x.empno / 1000 ORDER BY 1").await,
+        ["7 11"]
+    );
+    assert_eq!(ok("SELECT 5 / 2 AS q").await, ["2"]);
 }

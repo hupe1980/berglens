@@ -25,6 +25,9 @@ pub enum Error {
         /// "; did you mean …?" or empty.
         suggestion: String,
     },
+    /// A namespace does not exist or is not visible to the caller.
+    #[error("namespace {0} not found")]
+    NamespaceNotFound(String),
     /// The catalog returned a restriction berglens cannot apply in full; the query is refused.
     #[error("cannot apply the read restrictions on {table}: {reason}")]
     Restriction {
@@ -68,6 +71,8 @@ pub enum BudgetExceeded {
     Time(Duration),
     /// Memory limit for the query.
     Memory(u64),
+    /// Disk limit for what does not fit in memory.
+    Spill(u64),
 }
 
 impl std::fmt::Display for BudgetExceeded {
@@ -77,6 +82,11 @@ impl std::fmt::Display for BudgetExceeded {
                 f,
                 "query exceeded the time limit of {} (raise budget.timeout)",
                 humantime::format_duration(*d)
+            ),
+            Self::Spill(b) => write!(
+                f,
+                "query exceeded the disk limit of {} MiB for data that does not fit in memory (raise budget.spill)",
+                b / (1024 * 1024)
             ),
             Self::Memory(b) => write!(
                 f,
@@ -104,12 +114,14 @@ impl Error {
             Self::Config(_) => (400, "config"),
             Self::ReadOnly(_) => (400, "read-only"),
             Self::Sql(_) => (400, "sql"),
-            Self::TableNotFound { .. } => (404, "not-found"),
+            Self::TableNotFound { .. } | Self::NamespaceNotFound(_) => (404, "not-found"),
             Self::Restriction { .. } => (422, "restriction-unapplicable"),
             Self::Unauthorized(_) => (401, "unauthorized"),
             Self::Forbidden(_) => (403, "forbidden"),
             Self::Budget(BudgetExceeded::Time(_)) => (408, "budget-exceeded"),
-            Self::Budget(BudgetExceeded::Memory(_)) => (413, "budget-exceeded"),
+            Self::Budget(BudgetExceeded::Memory(_) | BudgetExceeded::Spill(_)) => {
+                (413, "budget-exceeded")
+            }
             Self::Upstream(_) => (502, "catalog-unavailable"),
             Self::Engine(_) => (500, "engine"),
             Self::Metric { .. } => (422, "metric-query"),

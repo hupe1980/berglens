@@ -112,8 +112,6 @@ pub struct Projection {
     pub field: FieldRef,
     /// What to do with its values.
     pub action: Action,
-    /// The field's Iceberg type.
-    pub field_type: Type,
 }
 
 /// Validated restrictions for one table and one caller.
@@ -140,6 +138,15 @@ impl ReadRestrictions {
     /// Whether anything is restricted.
     pub fn is_empty(&self) -> bool {
         self.row_filter.is_none() && self.projections.is_empty()
+    }
+
+    /// The fields the row filter reads.
+    pub fn row_filter_fields(&self) -> Vec<&FieldRef> {
+        let mut out = Vec::new();
+        if let Some(f) = &self.row_filter {
+            collect_fields(f, &mut out);
+        }
+        out
     }
 
     /// Parse the `read-restrictions` JSON of a `loadTable` response and validate it against
@@ -198,10 +205,11 @@ impl ReadRestrictions {
 
     /// The caller-facing summary.
     pub fn summary(&self) -> RestrictionSummary {
-        let mut cols = Vec::new();
-        if let Some(f) = &self.row_filter {
-            collect_columns(f, &mut cols);
-        }
+        let mut cols: Vec<String> = self
+            .row_filter_fields()
+            .into_iter()
+            .map(FieldRef::display)
+            .collect();
         cols.sort();
         cols.dedup();
         RestrictionSummary {
@@ -216,17 +224,17 @@ impl ReadRestrictions {
     }
 }
 
-fn collect_columns(f: &FilterExpr, out: &mut Vec<String>) {
+fn collect_fields<'a>(f: &'a FilterExpr, out: &mut Vec<&'a FieldRef>) {
     match f {
         FilterExpr::Bool(_) => {}
         FilterExpr::And(a, b) | FilterExpr::Or(a, b) => {
-            collect_columns(a, out);
-            collect_columns(b, out);
+            collect_fields(a, out);
+            collect_fields(b, out);
         }
-        FilterExpr::Not(a) => collect_columns(a, out),
+        FilterExpr::Not(a) => collect_fields(a, out),
         FilterExpr::Unary(_, r)
         | FilterExpr::Compare(_, r, _)
-        | FilterExpr::Set { field: r, .. } => out.push(r.display()),
+        | FilterExpr::Set { field: r, .. } => out.push(r),
     }
 }
 
@@ -365,7 +373,6 @@ fn parse_projection(v: &Value, fields: &FieldIndex) -> Result<Projection, String
             path: e.path.clone(),
         },
         action,
-        field_type: (*e.field.field_type).clone(),
     })
 }
 

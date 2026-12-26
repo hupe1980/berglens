@@ -594,3 +594,13 @@ img, svg { max-width: 100%; }
 .shot figcaption { margin-top: .6rem; font-size: .875rem; color: var(--text-muted); text-align: center; }
 .shots { display: grid; gap: 1.5rem; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); }
 .hero__shot { max-width: 1100px; margin: 3rem auto 0; padding: 0 1.25rem; }
+
+// ── Landing page questions ──────────────────────────────────────────────────
+
+.faq {
+  margin: 0;
+  max-width: 46rem;
+
+  dt { font-weight: 650; margin-top: 1.5rem; }
+  dd { margin: .35rem 0 0; color: var(--text-muted); }
+}

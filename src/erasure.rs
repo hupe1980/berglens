@@ -3,7 +3,8 @@
 //! or the table's expiry settings — and from when it can expire.
 //!
 //! Counts only, under the caller's identity. `erased` is claimed only when every retained snapshot
-//! was scanned, none matched, and the caller's view is unrestricted: anything less is no proof.
+//! was scanned, none matched, none has delete files (they hide rows the data files still hold), and
+//! the caller's view is unrestricted: anything less is no proof.
 
 use std::time::Instant;
 
@@ -26,9 +27,11 @@ pub struct Erasure {
     pub table: String,
     /// The predicate as it ran.
     pub predicate: String,
-    /// No retained snapshot holds a matching row, all were scanned, the view was unrestricted.
+    /// No retained snapshot holds a matching row or has delete files, all were scanned, the view was
+    /// unrestricted.
     pub erased: bool,
-    /// Why `erased` is false although no scanned snapshot matched (restricted view, unscanned).
+    /// Why `erased` is false although no scanned snapshot matched (restricted view, unscanned,
+    /// delete files).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub caveat: Option<String>,
     /// Rows matching at `main` now; `None` when main's snapshot was not counted.
@@ -174,6 +177,7 @@ impl Lens {
         };
         let now = jiff::Timestamp::now().as_millisecond();
         let mut unreadable = 0usize;
+        let mut with_deletes = 0usize;
         for s in snaps.iter().take(MAX_SNAPSHOTS) {
             if Instant::now() >= deadline {
                 break;
@@ -182,7 +186,7 @@ impl Lens {
                 "SELECT COUNT(*) FROM {} WHERE {predicate}",
                 crate::quality::pinned(&nsv, name, Some(s.snapshot_id()))
             );
-            // A snapshot that cannot be read (e.g. an older schema on a restricted table) is not
+            // A snapshot that cannot be read (e.g. it lacks a column of the predicate) is not
             // scanned, so it can never count as erased.
             let o = match tokio::time::timeout_at(
                 deadline.into(),
@@ -198,6 +202,7 @@ impl Lens {
                 }
             };
             out.scanned += 1;
+            with_deletes += usize::from(!crate::quality::no_delete_files(s));
             let rows = o
                 .batches
                 .iter()
@@ -284,6 +289,10 @@ impl Lens {
         } else if unscanned > 0 {
             Some(format!(
                 "{unscanned} older snapshots were not scanned (limit {MAX_SNAPSHOTS} or time budget)"
+            ))
+        } else if with_deletes > 0 {
+            Some(format!(
+                "{with_deletes} snapshots have delete files, or do not say whether they do: deleted rows stay in the data files until those are rewritten"
             ))
         } else {
             None

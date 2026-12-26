@@ -1,53 +1,136 @@
-//! The required row filter as a DataFusion expression over the table's raw (unmasked) columns.
+//! The required row filter as DataFusion expressions over the table's raw (unmasked) columns.
 //!
-//! Iceberg predicates never produce NULL; SQL comparisons do. The expression is wrapped in
-//! `IS TRUE`, so a row whose comparison is NULL is discarded — never kept. Discarding more than
-//! the catalog intended can hide a row; keeping one it excluded would disclose it.
+//! Iceberg predicates are two-valued: they never produce NULL. A comparison with a NULL value is
+//! false, and the negative forms (`not-eq`, `not-in`, `not-starts-with`, `not-nan`) are true for
+//! it, as in Iceberg's reference implementation. SQL would make both NULL, so every leaf says
+//! what NULL means, and `not` is pushed down to the leaves first: `not(lt(x, 5))` is `x >= 5`.
 
 use arrow::datatypes::{DataType, Schema as ArrowSchema};
 use datafusion::common::Column;
+use datafusion::functions::math::expr_fn::isnan;
+use datafusion::functions::string::expr_fn::starts_with;
 use datafusion::logical_expr::{Expr, lit};
 use datafusion::scalar::ScalarValue;
 use serde_json::Value;
 
 use super::{CompareOp, FieldRef, FilterExpr, UnaryOp};
 
-/// Build the filter expression; `schema` is the Arrow schema of the raw batch.
+/// The filter as Iceberg evaluates it; `schema` is the Arrow schema of the raw batch.
 pub fn to_expr(f: &FilterExpr, schema: &ArrowSchema) -> Result<Expr, String> {
-    Ok(build(f, schema)?.is_true())
+    Ok(match positive(f) {
+        FilterExpr::And(a, b) => to_expr(&a, schema)?.and(to_expr(&b, schema)?),
+        FilterExpr::Or(a, b) => to_expr(&a, schema)?.or(to_expr(&b, schema)?),
+        leaf => {
+            let (e, null_passes) = leaf_expr(&leaf, schema)?;
+            if null_passes {
+                e.is_not_false()
+            } else {
+                e.is_true()
+            }
+        }
+    })
 }
 
-fn build(f: &FilterExpr, schema: &ArrowSchema) -> Result<Expr, String> {
+/// The parts of the filter that hold for no row with a NULL in their columns, as plain SQL
+/// comparisons: every row the filter keeps satisfies all of them, so files and row groups may be
+/// skipped on them.
+pub fn prunable(f: &FilterExpr, schema: &ArrowSchema) -> Vec<Expr> {
+    match positive(f) {
+        FilterExpr::And(a, b) => {
+            let mut v = prunable(&a, schema);
+            v.extend(prunable(&b, schema));
+            v
+        }
+        f => plain(&f, schema).into_iter().collect(),
+    }
+}
+
+fn plain(f: &FilterExpr, schema: &ArrowSchema) -> Option<Expr> {
+    match positive(f) {
+        FilterExpr::And(a, b) => Some(plain(&a, schema)?.and(plain(&b, schema)?)),
+        FilterExpr::Or(a, b) => Some(plain(&a, schema)?.or(plain(&b, schema)?)),
+        leaf => match leaf_expr(&leaf, schema).ok()? {
+            (e, false) => Some(e),
+            _ => None,
+        },
+    }
+}
+
+/// `f` without a `not` at its root.
+fn positive(f: &FilterExpr) -> FilterExpr {
+    match f {
+        FilterExpr::Not(inner) => negate(inner),
+        other => other.clone(),
+    }
+}
+
+fn negate(f: &FilterExpr) -> FilterExpr {
+    let not = |f: &FilterExpr| Box::new(negate(f));
+    match f {
+        FilterExpr::Bool(b) => FilterExpr::Bool(!b),
+        FilterExpr::And(a, b) => FilterExpr::Or(not(a), not(b)),
+        FilterExpr::Or(a, b) => FilterExpr::And(not(a), not(b)),
+        FilterExpr::Not(a) => positive(a),
+        FilterExpr::Unary(op, r) => FilterExpr::Unary(
+            match op {
+                UnaryOp::IsNull => UnaryOp::NotNull,
+                UnaryOp::NotNull => UnaryOp::IsNull,
+                UnaryOp::IsNan => UnaryOp::NotNan,
+                UnaryOp::NotNan => UnaryOp::IsNan,
+            },
+            r.clone(),
+        ),
+        FilterExpr::Compare(op, r, v) => FilterExpr::Compare(
+            match op {
+                CompareOp::Lt => CompareOp::GtEq,
+                CompareOp::LtEq => CompareOp::Gt,
+                CompareOp::Gt => CompareOp::LtEq,
+                CompareOp::GtEq => CompareOp::Lt,
+                CompareOp::Eq => CompareOp::NotEq,
+                CompareOp::NotEq => CompareOp::Eq,
+                CompareOp::StartsWith => CompareOp::NotStartsWith,
+                CompareOp::NotStartsWith => CompareOp::StartsWith,
+            },
+            r.clone(),
+            v.clone(),
+        ),
+        FilterExpr::Set {
+            negated,
+            field,
+            values,
+        } => FilterExpr::Set {
+            negated: !negated,
+            field: field.clone(),
+            values: values.clone(),
+        },
+    }
+}
+
+/// A leaf as a SQL expression, and whether a NULL value passes it.
+fn leaf_expr(f: &FilterExpr, schema: &ArrowSchema) -> Result<(Expr, bool), String> {
     Ok(match f {
-        FilterExpr::Bool(b) => lit(*b),
-        FilterExpr::And(a, b) => build(a, schema)?.and(build(b, schema)?),
-        FilterExpr::Or(a, b) => build(a, schema)?.or(build(b, schema)?),
-        FilterExpr::Not(a) => Expr::Not(Box::new(build(a, schema)?.is_true())),
+        FilterExpr::Bool(b) => (lit(*b), false),
         FilterExpr::Unary(op, r) => {
             let (c, _) = column(r, schema)?;
             match op {
-                UnaryOp::IsNull => c.is_null(),
-                UnaryOp::NotNull => c.is_not_null(),
-                UnaryOp::IsNan => datafusion::functions::math::expr_fn::isnan(c),
-                UnaryOp::NotNan => {
-                    Expr::Not(Box::new(datafusion::functions::math::expr_fn::isnan(c)))
-                }
+                UnaryOp::IsNull => (c.is_null(), false),
+                UnaryOp::NotNull => (c.is_not_null(), false),
+                UnaryOp::IsNan => (isnan(c), false),
+                UnaryOp::NotNan => (!isnan(c), true),
             }
         }
         FilterExpr::Compare(op, r, v) => {
             let (c, dt) = column(r, schema)?;
             let l = literal(v, &dt)?;
             match op {
-                CompareOp::Lt => c.lt(l),
-                CompareOp::LtEq => c.lt_eq(l),
-                CompareOp::Gt => c.gt(l),
-                CompareOp::GtEq => c.gt_eq(l),
-                CompareOp::Eq => c.eq(l),
-                CompareOp::NotEq => c.not_eq(l),
-                CompareOp::StartsWith => datafusion::functions::string::expr_fn::starts_with(c, l),
-                CompareOp::NotStartsWith => Expr::Not(Box::new(
-                    datafusion::functions::string::expr_fn::starts_with(c, l),
-                )),
+                CompareOp::Lt => (c.lt(l), false),
+                CompareOp::LtEq => (c.lt_eq(l), false),
+                CompareOp::Gt => (c.gt(l), false),
+                CompareOp::GtEq => (c.gt_eq(l), false),
+                CompareOp::Eq => (c.eq(l), false),
+                CompareOp::NotEq => (c.not_eq(l), true),
+                CompareOp::StartsWith => (starts_with(c, l), false),
+                CompareOp::NotStartsWith => (!starts_with(c, l), true),
             }
         }
         FilterExpr::Set {
@@ -60,7 +143,10 @@ fn build(f: &FilterExpr, schema: &ArrowSchema) -> Result<Expr, String> {
                 .iter()
                 .map(|v| literal(v, &dt))
                 .collect::<Result<Vec<_>, _>>()?;
-            c.in_list(list, *negated)
+            (c.in_list(list, *negated), *negated)
+        }
+        FilterExpr::And(..) | FilterExpr::Or(..) | FilterExpr::Not(_) => {
+            return Err("a combined predicate is not a leaf".into());
         }
     })
 }

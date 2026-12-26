@@ -1,7 +1,9 @@
 +++
 title = "Read restrictions"
-description = "How berglens enforces Apache Iceberg REST read restrictions — the required row filter and all nine column projection actions — fail-closed, before any query expression sees a value."
+description = "How berglens enforces Iceberg REST read restrictions: the row filter and all nine column masks apply inside the scan, or the query fails."
 weight = 20
+[extra]
+seo_title = "Row filters and column masking for Apache Iceberg"
 +++
 
 ## What the catalog can ask for
@@ -15,8 +17,6 @@ table, per caller:
 A catalog can also set `scan-planning-mode: server`, meaning the client must ask the catalog to plan
 the scan and read only the files it returns. The specification is explicit: a reader that cannot apply
 a restriction in full **must fail the query**, not return raw, partial or empty results.
-
-Most engines today ignore the field. berglens implements it.
 
 ## The nine actions
 
@@ -42,14 +42,22 @@ does the batch move on. Because of where that is:
   finds nothing; it cannot tell you whether Alice exists.
 - **Your filters never run on hidden rows.** An expression that would error on a hidden row — a
   division by zero, a failed cast — cannot reveal that the row exists.
-- **No pruning with your filters.** Filters on an unrestricted table help skip files; on a
-  restricted one they are never pushed below the scan.
+- **Your filters skip no files.** On an unrestricted table they do; on a restricted one they are never
+  pushed below the scan, nor sent to the catalog. The catalog's own row filter does skip files.
+- **A filter keeps a row only when it is true.** Comparisons follow Iceberg, where a missing value is
+  different from every value: `region != 'EU'` keeps rows without a region, `region = 'EU'` does not.
+- **Columns by field id.** Renaming a column moves neither the filter nor the mask. A file written
+  without field ids is refused unless the table has a name mapping.
 - **Every snapshot.** Reading a branch, tag or old snapshot (`"orders@audit"`) applies the same
-  restrictions. A snapshot with an older schema is refused.
+  restrictions, and shows the table's current columns: under their current names, without columns
+  dropped since. The catalog's masks say nothing about a dropped column, so it stays out of reach.
 - **No statistics shortcut.** A restricted table reports no row counts or column bounds, so
-  `count(*)` and `min`/`max` are computed from the permitted rows.
+  `count(*)` and `min`/`max` are computed from the permitted rows. The table page leaves out its row and
+  file counts.
 - **`EXPLAIN` shows which columns are filtered and which are masked — never the filter's values.**
-- **Nothing is cached across callers.** Table loads, plans and results live for one request.
+- **Restrictions are never reused.** Every query loads its tables from the catalog again, so a changed
+  policy applies to the next query. What berglens keeps in memory (metadata files, Parquet footers)
+  is kept per credential; plans and results are not kept at all.
 
 ## When berglens refuses
 
