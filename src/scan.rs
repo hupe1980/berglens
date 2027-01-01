@@ -25,7 +25,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use arrow::array::RecordBatch;
+use arrow::array::{RecordBatch, RecordBatchOptions};
 use arrow::compute::filter_record_batch;
 use arrow::datatypes::SchemaRef;
 use async_trait::async_trait;
@@ -45,7 +45,9 @@ use iceberg::arrow::{ArrowFileReader, ArrowReader, ArrowReaderBuilder};
 use iceberg::expr::{Bind, BoundPredicate, Predicate};
 use iceberg::io::{FileIO, FileMetadata};
 use iceberg::scan::FileScanTask;
-use iceberg::spec::{PrimitiveType, TableMetadata, Transform, Type};
+use iceberg::spec::{
+    DataContentType, PrimitiveType, SchemaRef as IcebergSchemaRef, TableMetadata, Transform, Type,
+};
 use iceberg::table::Table;
 use iceberg::{Runtime, TableIdent};
 use parquet::file::metadata::ParquetMetaDataReader;
@@ -127,12 +129,7 @@ impl Prunable {
         schema: &iceberg::spec::Schema,
         arrow: &arrow::datatypes::Schema,
     ) -> Self {
-        let identity: HashSet<i32> = md
-            .partition_specs_iter()
-            .flat_map(|s| s.fields().iter())
-            .filter(|f| f.transform == Transform::Identity)
-            .map(|f| f.source_id)
-            .collect();
+        let identity: HashSet<i32> = identity_sources(md).collect();
         let field = |f: &arrow::datatypes::FieldRef| {
             schema.as_struct().field_by_name(f.name()).filter(|nf| {
                 nf.initial_default.is_none()
@@ -160,8 +157,10 @@ impl Prunable {
             files: keep(&|_, _| true),
             rows: keep(&|id, t| {
                 use PrimitiveType::*;
+                // Page indexes of the other types are an error or a panic in the reader, or hold
+                // timestamps of another unit.
                 !identity.contains(&id)
-                    && !matches!(t, Timestamp | Timestamptz | TimestampNs | TimestamptzNs)
+                    && matches!(t, Boolean | Int | Long | Float | Double | Date | String)
             }),
         }
     }
@@ -360,7 +359,14 @@ impl IcebergTableProvider {
                 (tasks, io, fetched)
             }
         };
-        let field_ids = project_ids(&self.iceberg_schema, columns)?;
+        let mut field_ids = project_ids(&self.iceberg_schema, columns)?;
+        // The reader matches columns by field id only when a batch has to change anyway. Same types
+        // in the same places, and it takes them by position: after a rename and a reorder, a mask
+        // would land on another column. The file's name is a column no file has, so there is always
+        // something to change. `conform` leaves it out.
+        if field_ids.len() > 1 {
+            field_ids.push(iceberg::metadata_columns::RESERVED_FIELD_ID_FILE);
+        }
         let mapping = name_mapping(&t.metadata)?;
         let tasks = tasks
             .into_iter()
@@ -567,8 +573,8 @@ impl TableProvider for IcebergTableProvider {
             .map(|f| f.name().clone())
             .collect();
         let deadline = tokio::time::Instant::from_std(self.ctx.session.deadline());
-        let select_pages = rows.is_some();
         let few = rows.as_ref().is_some_and(looks_for_few);
+        let filtered = rows.is_some();
         let (tasks, io, fetched) =
             tokio::time::timeout_at(deadline, self.plan(&columns, files, rows))
                 .await
@@ -588,8 +594,14 @@ impl TableProvider for IcebergTableProvider {
             files: tasks.len() as u64,
             bytes: 0,
         };
-        let check_ids =
-            !self.unrestricted() && tasks.first().is_some_and(|t| t.name_mapping().is_none());
+        // The keys of equality deletes go through the same page index as filters, and may have types
+        // it cannot read.
+        let select_pages = filtered
+            && !tasks
+                .iter()
+                .flat_map(|t| t.deletes())
+                .any(|d| d.file_type == DataContentType::EqualityDeletes);
+        let check = FileCheck::new(&self.table, &self.iceberg_schema);
         let groups = distribute(
             tasks,
             state.config().target_partitions(),
@@ -621,7 +633,8 @@ impl TableProvider for IcebergTableProvider {
             table: self.table.clone(),
             groups,
             reader,
-            check_ids: check_ids.then_some(io),
+            check: Arc::new(check),
+            io,
             salt: self.ctx.salt,
             read_schema,
             output,
@@ -654,7 +667,8 @@ pub struct IcebergScanExec {
     /// Shared by the partitions, so a delete file is loaded once.
     reader: ArrowReader,
     /// Where to read footers from when each file must be checked for field ids.
-    check_ids: Option<FileIO>,
+    check: Arc<FileCheck>,
+    io: FileIO,
     salt: [u8; 32],
     read_schema: SchemaRef,
     output: Vec<usize>,
@@ -766,13 +780,11 @@ impl ExecutionPlan for IcebergScanExec {
                 futures::stream::empty(),
             )));
         };
-        let check = self.check_ids.clone();
+        let (check, io) = (self.check.clone(), self.io.clone());
         let tasks = futures::stream::iter(tasks).then(move |t| {
-            let check = check.clone();
+            let (check, io) = (check.clone(), io.clone());
             async move {
-                if let Some(io) = check {
-                    require_field_ids(&io, &t).await?;
-                }
+                check.run(&io, &t).await?;
                 Ok(t)
             }
         });
@@ -809,35 +821,126 @@ impl ExecutionPlan for IcebergScanExec {
     }
 }
 
-/// Refuse a file that carries no field ids. The reader would match its columns by position, and
-/// then a mask or the row filter could land on another column than the catalog meant.
-async fn require_field_ids(io: &FileIO, t: &FileScanTask) -> iceberg::Result<()> {
-    let unusable = |why: String| {
-        iceberg::Error::new(
-            iceberg::ErrorKind::DataInvalid,
-            format!(
-                "{}: {why}",
-                crate::secret::display_location(t.data_file_path())
-            ),
-        )
-    };
-    let size = t.file_size_in_bytes();
-    let file = io.new_input(t.data_file_path())?.reader().await?;
-    let mut file = ArrowFileReader::new(FileMetadata { size }, file);
-    // The same read the reader starts with, so the footer cache serves the second one.
-    let md = ParquetMetaDataReader::new()
-        .with_prefetch_hint(Some(FOOTER_HINT))
-        .load_and_finish(&mut file, size)
-        .await
-        .map_err(|e| unusable(e.to_string()))?;
-    let schema = md.file_metadata().schema_descr();
-    let columns = schema.root_schema().get_fields();
-    if columns.iter().any(|c| !c.get_basic_info().has_id()) {
-        return Err(unusable(
-            "the file has no field ids and the table no name mapping (schema.name-mapping.default), so its read restrictions cannot be matched to columns".into(),
-        ));
+/// What a data file must be like for its rows to be read right. The reader finds columns by field id
+/// only at the top level, and only when the file has ids; where that could mask, filter or delete by
+/// the wrong column, the file is refused.
+#[derive(Debug)]
+struct FileCheck {
+    restricted: bool,
+    mapped: bool,
+    /// Top-level columns with a mask or row filter on a field inside them.
+    nested: HashSet<i32>,
+    /// Columns a file may leave out although their value is not NULL.
+    filled: HashSet<i32>,
+    schema: IcebergSchemaRef,
+}
+
+impl FileCheck {
+    fn new(t: &LoadedTable, schema: &IcebergSchemaRef) -> Self {
+        let r = &t.restrictions;
+        let nested = r
+            .row_filter_fields()
+            .into_iter()
+            .chain(r.projections.iter().map(|p| &p.field))
+            .filter(|f| f.path.len() > 1)
+            .filter_map(|f| Some(schema.as_struct().field_by_name(&f.path[0])?.id))
+            .collect();
+        let defaults = schema.as_struct().fields().iter();
+        let defaults = defaults
+            .filter(|f| f.initial_default.is_some())
+            .map(|f| f.id);
+        Self {
+            restricted: !r.is_empty(),
+            mapped: t
+                .metadata
+                .properties()
+                .contains_key(iceberg::spec::TableProperties::PROPERTY_DEFAULT_NAME_MAPPING),
+            nested,
+            filled: identity_sources(&t.metadata).chain(defaults).collect(),
+            schema: schema.clone(),
+        }
     }
-    Ok(())
+
+    async fn run(&self, io: &FileIO, t: &FileScanTask) -> iceberg::Result<()> {
+        let refuse = |why: String| {
+            iceberg::Error::new(
+                iceberg::ErrorKind::DataInvalid,
+                format!(
+                    "{}: {why}",
+                    crate::secret::display_location(t.data_file_path())
+                ),
+            )
+        };
+        let filled_keys: Vec<i32> = t
+            .deletes()
+            .iter()
+            .filter(|d| d.file_type == DataContentType::EqualityDeletes)
+            .flat_map(|d| d.equality_ids.iter().flatten().copied())
+            .filter(|id| self.filled.contains(id))
+            .collect();
+        let ids = self.restricted && !self.mapped;
+        if !ids && self.nested.is_empty() && filled_keys.is_empty() {
+            return Ok(());
+        }
+        let size = t.file_size_in_bytes();
+        let file = io.new_input(t.data_file_path())?.reader().await?;
+        let mut file = ArrowFileReader::new(FileMetadata { size }, file);
+        // The same read the reader starts with, so the footer cache serves the second one.
+        let md = ParquetMetaDataReader::new()
+            .with_prefetch_hint(Some(FOOTER_HINT))
+            .load_and_finish(&mut file, size)
+            .await
+            .map_err(|e| refuse(e.to_string()))?;
+        let columns = md.file_metadata().schema_descr().root_schema().get_fields();
+        let has_ids = columns.iter().all(|c| c.get_basic_info().has_id());
+        if ids && !has_ids {
+            return Err(refuse(
+                "the file has no field ids and the table no name mapping (schema.name-mapping.default), so its read restrictions cannot be matched to columns".into(),
+            ));
+        }
+        let of = |id: i32| {
+            columns
+                .iter()
+                .find(|c| c.get_basic_info().has_id() && c.get_basic_info().id() == id)
+        };
+        for id in &self.nested {
+            if !has_ids || of(*id).is_some_and(|c| !self.same_names(c)) {
+                return Err(refuse(
+                    "a read restriction names a field inside a column that this file stores without field ids or under other names, so it cannot be matched".into(),
+                ));
+            }
+        }
+        if let Some(id) = filled_keys.into_iter().find(|id| of(*id).is_none()) {
+            return Err(refuse(format!(
+                "rows are deleted by column {}, which this file does not store; the deletes cannot be applied",
+                self.schema.name_by_field_id(id).unwrap_or("?")
+            )));
+        }
+        Ok(())
+    }
+
+    /// Whether the fields inside `column` have the names the table gives them now.
+    fn same_names(&self, column: &parquet::schema::types::Type) -> bool {
+        column.is_primitive()
+            || column.get_fields().iter().all(|f| {
+                let info = f.get_basic_info();
+                let named = !info.has_id()
+                    || self.schema.name_by_field_id(info.id()).is_none_or(|n| {
+                        let last = n.rsplit('.').next().unwrap_or(n);
+                        // List and map parts are named by each writer as it likes.
+                        matches!(last, "element" | "key" | "value") || last == info.name()
+                    });
+                named && self.same_names(f)
+            })
+    }
+}
+
+/// The columns whose values partitions carry, in any of the table's partition specs.
+fn identity_sources(md: &TableMetadata) -> impl Iterator<Item = i32> + '_ {
+    md.partition_specs_iter()
+        .flat_map(|s| s.fields().iter())
+        .filter(|f| f.transform == Transform::Identity)
+        .map(|f| f.source_id)
 }
 
 /// Turns raw batches into what the caller may see.
@@ -899,7 +1002,12 @@ fn conform(batch: RecordBatch, schema: &SchemaRef) -> datafusion::error::Result<
             arrow::compute::cast(c, f.data_type())?
         });
     }
-    Ok(RecordBatch::try_new(schema.clone(), cols)?)
+    let rows = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
+    Ok(RecordBatch::try_new_with_options(
+        schema.clone(),
+        cols,
+        &rows,
+    )?)
 }
 
 /// The tables an executed plan read: scans of one table at one snapshot (a metric query scans a

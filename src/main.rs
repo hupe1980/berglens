@@ -84,7 +84,7 @@ enum Command {
     },
     /// Run the data-contract (ODCS) checks; exits 1 when a blocking check fails.
     Check {
-        /// Only this contract (id or name).
+        /// Only this contract (its id).
         #[arg(long)]
         contract: Option<String>,
         /// Only this table (`namespace.table`).
@@ -317,6 +317,7 @@ async fn run(cli: Cli) -> Result<(), Error> {
             ..
         } => {
             let contracts = berglens::quality::Contracts::load(&cfg.quality.contracts)?;
+            let products = berglens::products::Products::load(&cfg.quality.products)?;
             let sinks = berglens::lineage::Sinks::new(&cfg.lineage)?;
             let lens = Lens::new(&cfg)?;
             let corr = Correlation::new(None, None);
@@ -332,7 +333,6 @@ async fn run(cli: Cli) -> Result<(), Error> {
                 )
                 .await?;
             sinks.emit(&reports, lens.catalog().base().as_str()).await;
-            let products = berglens::products::Products::load(&cfg.quality.products)?;
             berglens::alerts::Alerts::default()
                 .notify(&reports, &products, &contracts)
                 .await;
@@ -378,7 +378,7 @@ async fn run(cli: Cli) -> Result<(), Error> {
             if e.erased {
                 Ok(())
             } else {
-                Err(Error::ChecksFailed(1))
+                Err(Error::NotErased)
             }
         }
         Command::Products { format } => {

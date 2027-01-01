@@ -23,7 +23,7 @@
   // Check every contract the product's output ports name, as the signed-in user.
   async function check(p: Product) {
     checking = p.id;
-    const contracts = [...new Set(p.output_ports.filter((o) => o.contract_loaded && o.contractId).map((o) => o.contractId!))];
+    const contracts = [...new Set(p.output_ports.filter((o) => o.contract_version && o.contractId).map((o) => o.contractId!))];
     try {
       const all: Report[] = [];
       for (const contract of contracts) all.push(...(await post<{ reports: Report[] }>("/v1/quality/check", { contract })).reports);
@@ -83,8 +83,9 @@
               <div class="port">
                 <span class="mono">{o.name}</span>
                 {#if o.contractId}
-                  {#if o.contract_loaded}
+                  {#if o.contract_version}
                     <span class="chip mono"><Symbol name="contract" size={12} />{o.contractId}{o.contract_version ? ` v${o.contract_version}` : ""}</span>
+                    {#if o.contract_status === "version-mismatch"}<span class="state restricted"><Symbol name="warning" size={12} />the port names v{o.version}</span>{/if}
                   {:else}
                     <span class="state restricted"><Symbol name="warning" size={12} />contract {o.contractId} not loaded</span>
                   {/if}
@@ -104,7 +105,7 @@
                     </li>
                   {/each}
                 </ul>
-              {:else if o.contract_loaded}
+              {:else if o.contract_version}
                 <p class="muted small">No table of this port is visible to you.</p>
               {/if}
             </li>

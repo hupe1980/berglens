@@ -3,7 +3,7 @@ title = "Operating berglens"
 description = "Run berglens in production: container image, host names, health probes, logs, Prometheus and OpenTelemetry metrics, and alert rules."
 weight = 31
 [extra]
-seo_title = "Run berglens in production"
+seo_title = "Production: deploy, monitor and alert"
 +++
 
 ## Container image
@@ -37,8 +37,12 @@ Loopback names and IP addresses of the container work as they are. For anything 
 `BERGLENS_ALLOWED_HOSTS`. `/healthz` and `/readyz` answer under any name, for probes.
 
 `SIGTERM` (`docker stop`, a pod's end) and Ctrl-C stop berglens cleanly: it takes no new HTTP
-requests, answers the ones running, and exits. A request runs at most `budget.timeout`, so give the
-container that long.
+requests, answers the ones running, and exits. A request waits for its turn at most `budget.timeout`, then
+runs at most `budget.timeout`, so give the container twice that.
+
+**When it is full.** `server.max_concurrent` requests run at once; more wait. One that waited
+`budget.timeout` in vain gets `503` (`busy`): raise the limit, or add an instance. A Flight SQL client
+that stops reading gives its place back when its time is up.
 
 ## Metrics
 

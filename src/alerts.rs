@@ -5,7 +5,8 @@
 //! at the current snapshot or a named ref. It carries a one-line `text` (Slack and Teams incoming
 //! webhooks render it) and the failed rules' ids, values and expectations, never engine messages,
 //! which can quote row values. Each failing (url, table, snapshot, contract) is delivered once per
-//! process; a failed delivery is logged and counted, and the next check sends it again.
+//! process, and once more when a snapshot that failed on a branch is published to `main`; a failed
+//! delivery is logged and counted, and the next check sends it again.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -13,7 +14,7 @@ use std::sync::Mutex;
 use serde_json::json;
 
 use crate::products::Products;
-use crate::quality::{Contracts, Status, TableReport};
+use crate::quality::{Contracts, Coverage, Status, TableReport};
 
 /// Notice delivery with its memory of what was sent.
 #[derive(Debug)]
@@ -56,7 +57,7 @@ impl Alerts {
         let mut missing = 0;
         for r in reports
             .iter()
-            .filter(|r| !r.publishable && r.describes_table)
+            .filter(|r| !r.publishable && r.coverage == Coverage::Table)
         {
             // History picked by id is not news; branches and tags are.
             if r.reference
@@ -83,11 +84,13 @@ impl Alerts {
                 for url in p.alert_urls() {
                     // One notice per failing snapshot, however the ref was spelt, and another when a
                     // rule fails that none has named: a contract changes while the snapshot stays.
+                    // Publishing a failing branch to main is news of its own.
+                    let published = r.reference.as_deref().is_none_or(|x| x == "main");
                     let mut keys: Vec<String> = failed
                         .iter()
                         .map(|x| {
                             format!(
-                                "{url}\u{1f}{}\u{1f}{:?}\u{1f}{}\u{1f}{}\u{1f}{}",
+                                "{url}\u{1f}{}\u{1f}{published}\u{1f}{:?}\u{1f}{}\u{1f}{}\u{1f}{}",
                                 r.table, r.snapshot_id, r.contract, x["rule"], x["expected"]
                             )
                         })

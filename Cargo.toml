@@ -1,6 +1,6 @@
 [package]
 name = "berglens"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 authors = ["hupe1980"]
 description = "Read-only SQL, governed metrics, data contracts and MCP for AI agents over any Apache Iceberg REST catalog, enforcing its row filters and column masks"

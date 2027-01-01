@@ -683,7 +683,8 @@ pub fn parse_bytes(s: &str) -> std::result::Result<u64, String> {
         "GiB" => 1 << 30,
         u => return Err(format!("unknown size unit {u:?}; use B, KiB, MiB or GiB")),
     };
-    Ok(n * mul)
+    n.checked_mul(mul)
+        .ok_or_else(|| format!("{s:?} is too large"))
 }
 
 mod humantime_serde_compat {

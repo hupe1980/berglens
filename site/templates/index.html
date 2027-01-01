@@ -127,7 +127,7 @@
       Point berglens at your <a href="https://bitol-io.github.io/open-data-contract-standard/" rel="noopener">ODCS</a> contracts and
       <code>berglens check</code> runs every rule against the lake and fails CI on a blocking failure. Freshness and
       volume come from the table's own snapshot history; <code>--ref audit</code> checks a branch before you publish it.
-      Each run is an OpenLineage event.
+      Results go out as OpenLineage events.
     </p>
     <figure class="shot">
   <a href="{{ get_url(path='screenshots/table.webp', trailing_slash=false) }}" aria-label="Open the full-size screenshot: The table page for sales.orders: snapshot, policy for the caller, retention, schema with masked columns, data contract results and lineage">

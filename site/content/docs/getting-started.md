@@ -7,7 +7,7 @@ seo_title = "Getting started: query an Iceberg REST catalog"
 +++
 
 berglens needs one thing: the URL of an Iceberg REST catalog that accepts bearer tokens, such as
-Polaris, Lakekeeper, Gravitino, Unity Catalog, Nessie or rustberg. It reads table metadata from the
+Polaris, Lakekeeper, Gravitino, Unity Catalog or Nessie. It reads table metadata from the
 catalog and data files from object storage. It never writes either.
 
 ## Install

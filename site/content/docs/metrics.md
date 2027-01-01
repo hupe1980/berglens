@@ -104,7 +104,13 @@ build. Supported:
 Refused: other correlations (`<`, `OR`, grouped), a subquery in `ORDER BY` (order by its alias
 instead), `DISTINCT`, `QUALIFY`, model-scoped metrics in `AGG()`. A CTE that measures travel through
 may not join, sort, limit, sample, contain a subquery, rename with a column list, or use
-`EXCEPT`/`REPLACE`: any of these changes the rows or names a measure sees.
+`EXCEPT`/`REPLACE`: any of these changes the rows or names a measure sees. Also refused: a modifier
+on `AGG()` (`DISTINCT`, `FILTER`, `OVER`, `WITHIN GROUP`; put the condition in `WHERE`), a model relation
+with a column list or `TABLESAMPLE`, pipe operators (`|>`), a nested `WITH` that reuses an outer CTE's
+name, and more than 64 grouping sets (a `CUBE` of six columns).
+
+A dataset's metric must be one value per group: every column inside an aggregate, no `OVER`. Another one
+stops the model load.
 
 | Code | When |
 |---|---|

@@ -35,6 +35,7 @@
 //!   ([`Lens::metric`](session::Lens::metric)).
 //! - [`quality`] — ODCS data-contract checks ([`Lens::check`](session::Lens::check)) and
 //!   [`lineage`] for their OpenLineage events.
+//! - [`evidence`] — proof that the rules one use needs ran and passed.
 //! - [`server`], [`mcp`], [`flight`] — the HTTP API, the MCP endpoint and Arrow Flight SQL.
 
 #![forbid(unsafe_code)]
@@ -46,6 +47,7 @@ pub mod catalog;
 pub mod config;
 pub mod erasure;
 pub mod error;
+pub mod evidence;
 mod files;
 pub mod flight;
 pub mod identity;

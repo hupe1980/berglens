@@ -97,14 +97,14 @@ impl McpService {
     }
 
     /// Of `tables` (`ns.table`), those the caller's credential loads.
-    async fn loadable(&self, c: &McpCaller, tables: Vec<String>) -> Vec<String> {
+    async fn loadable(&self, c: &McpCaller, tables: Vec<String>) -> Result<Vec<String>, Error> {
         self.state
             .loadable(&c.credential, &c.correlation, tables)
             .await
     }
 
     /// Whether the caller can load at least one dataset of the server's models.
-    async fn metrics_reachable(&self, c: &McpCaller) -> bool {
+    async fn metrics_reachable(&self, c: &McpCaller) -> Result<bool, Error> {
         let mut sources: Vec<String> = self
             .models()
             .all()
@@ -114,15 +114,15 @@ impl McpService {
         sources.sort();
         sources.dedup();
         for chunk in sources.chunks(8) {
-            if !self.loadable(c, chunk.to_vec()).await.is_empty() {
-                return true;
+            if !self.loadable(c, chunk.to_vec()).await?.is_empty() {
+                return Ok(true);
             }
         }
-        false
+        Ok(false)
     }
 
     /// Contract-covered tables inside the server's patterns that the caller can load.
-    async fn checkable(&self, c: &McpCaller) -> Vec<String> {
+    async fn checkable(&self, c: &McpCaller) -> Result<Vec<String>, Error> {
         let mut tables: Vec<String> = self
             .state
             .defs
@@ -245,8 +245,10 @@ fn tools(metrics: bool, products: bool, checkable: &[String], sql: bool) -> Vec<
             .with_raw_output_schema(obj(json!({"type": "object", "properties": {
                 "table": {"type": "string"}, "ref": {"type": ["string", "null"]}, "snapshot_id": {"type": ["string", "null"]},
                 "publishable": {"type": "boolean"}, "failed": {"type": "array"}, "results": {"type": "array"},
-                "contracts": {"type": "array", "items": {"type": "string"}}, "restricted": {"type": "boolean"}
-            }, "required": ["table", "publishable", "failed", "results"]})))
+                "contracts": {"type": "array", "items": {"type": "string"}}, "table_uuid": {"type": ["string", "null"]},
+                "coverage": {"enum": ["table", "restricted", "none"], "description": "what was checked: the whole table, only what the caller may see, or nothing because it could not be loaded"},
+                "skipped": {"type": "array", "items": {"type": "string"}, "description": "rules nobody checked; they do not count against publishable"}
+            }, "required": ["table", "coverage", "publishable", "failed", "skipped", "results"]})))
             .with_annotations(ro.clone()),
             Tool::new(
                 "last_publishable",
@@ -434,14 +436,14 @@ impl McpService {
             }
             "list_products" => {
                 let NoArguments {} = arguments(args)?;
-                let products = s.products_json(&c.credential, &c.correlation, None).await;
+                let products = s.products_json(&c.credential, &c.correlation, None).await?;
                 Ok(success(json!({ "products": products })))
             }
             "describe_product" => {
                 let q: ProductRequest = arguments(args)?;
                 let found = s
                     .products_json(&c.credential, &c.correlation, Some(&q.id))
-                    .await
+                    .await?
                     .pop();
                 found.map(success).ok_or_else(|| {
                     let defs = s.defs.get();
@@ -468,10 +470,9 @@ impl McpService {
                         c.correlation,
                     )
                     .await?;
-                s.report(&reports).await;
+                drop(s.report(&reports));
                 let mut v = crate::server::verdict_json(&q.table, q.reference.as_deref(), &reports);
                 v["results"] = json!(reports.iter().flat_map(|r| &r.results).collect::<Vec<_>>());
-                v["restricted"] = json!(reports.iter().any(|r| r.restricted));
                 Ok(success(v))
             }
             "last_publishable" => {
@@ -500,7 +501,7 @@ impl McpService {
 
     /// Metric definitions are shown to callers who can read data behind them, as `tools/list` does.
     async fn metrics_or_refuse(&self, c: &McpCaller) -> Result<(), Stop> {
-        if self.metrics_reachable(c).await {
+        if self.metrics_reachable(c).await? {
             return Ok(());
         }
         Err(stop(
@@ -518,11 +519,14 @@ impl McpService {
             ));
         }
         let defs = self.state.defs.get();
-        if !defs.contracts.targets(None, Some(table)).is_empty() {
+        // A table the catalog hides from the caller has no contract they may know of.
+        if !defs.contracts.targets(None, Some(table)).is_empty()
+            && !self.loadable(c, vec![table.to_string()]).await?.is_empty()
+        {
             return Ok(());
         }
         // Name only what this caller may check here.
-        let checkable = self.checkable(c).await;
+        let checkable = self.checkable(c).await?;
         let mut why = format!("no data contract covers {table}");
         if !checkable.is_empty() {
             why.push_str(&format!("; you can check: {}", checkable.join(", ")));
@@ -647,9 +651,11 @@ impl ServerHandler for McpService {
             .slot()
             .await
             .map_err(|e| rmcp::ErrorData::internal_error(e.to_string(), None))?;
-        let metrics = self.server.has(ToolGroup::Metrics) && self.metrics_reachable(&c).await;
+        let failed = |e: Error| rmcp::ErrorData::internal_error(e.to_string(), None);
+        let metrics = self.server.has(ToolGroup::Metrics)
+            && self.metrics_reachable(&c).await.map_err(failed)?;
         let checkable = if self.server.has(ToolGroup::Check) {
-            self.checkable(&c).await
+            self.checkable(&c).await.map_err(failed)?
         } else {
             vec![]
         };

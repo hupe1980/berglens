@@ -247,3 +247,57 @@ async fn sorts_finish_in_little_memory() {
         1000000
     );
 }
+
+/// Who stops reading keeps nothing: at the deadline the slot is free for others, and what the
+/// reader finds later is an error, not a result that looks complete.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_that_stops_reading_loses_its_slot() {
+    let lake = Lake::new().await;
+    let slots = Arc::new(Semaphore::new(1));
+    let mut cfg = lake.config(None);
+    cfg.budget.rows = 1_000_000_000;
+    cfg.budget.timeout = Duration::from_secs(2);
+    let url = spawn_with(&cfg, slots.clone()).await;
+    let ch = Channel::from_shared(url.clone())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut c = FlightSqlServiceClient::new(ch);
+    let info = c
+        .execute("select * from generate_series(1, 500000000)".into(), None)
+        .await
+        .unwrap();
+    let ticket = info.endpoint[0].ticket.clone().unwrap();
+    let mut stalled = c.do_get(ticket).await.unwrap();
+    assert!(stalled.try_next().await.unwrap().is_some());
+    assert_eq!(slots.available_permits(), 0);
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert_eq!(slots.available_permits(), 1, "given back at the deadline");
+    run(&url, None, "select 1").await.unwrap();
+    let rest = stalled.try_collect::<Vec<_>>().await;
+    let e = rest.unwrap_err().to_string();
+    assert!(e.contains("time limit"), "{e}");
+}
+
+/// A full server says so within the time budget, and only to callers it knows.
+#[tokio::test(flavor = "multi_thread")]
+async fn waiting_for_a_slot_ends() {
+    let lake = Lake::new().await;
+    let mut cfg = exchange(&lake);
+    cfg.budget.timeout = Duration::from_millis(400);
+    lake.policy("exchanged-ann", Policy::default());
+    let url = spawn_with(&cfg, Arc::new(Semaphore::new(0))).await;
+    let ann = token(&lake.issuer(), AUDIENCE, "ann", 300);
+    let wait = |t| tokio::time::timeout(Duration::from_secs(5), t);
+    let e = wait(run(&url, Some(&ann), "select 1"))
+        .await
+        .expect("an answer")
+        .unwrap_err();
+    assert!(e.message().contains("max_concurrent"), "{e}");
+    let e = wait(run(&url, None, "select 1"))
+        .await
+        .expect("an answer")
+        .unwrap_err();
+    assert!(e.message().contains("missing bearer"), "{e}");
+}

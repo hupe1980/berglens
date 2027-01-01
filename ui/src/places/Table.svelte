@@ -286,6 +286,7 @@
             <p class="verdict">
               {#if r.publishable}<span class="state allowed"><Symbol name="check" size={12} />publishable</span>{:else}<span class="state denied"><Symbol name="xmark" size={12} />not publishable</span>{/if}
               {#if r.ref}<span class="chip mono">@{r.ref}</span>{/if}
+              {#if r.coverage === "restricted"}<span class="chip"><Symbol name="lock" size={12} />your rows</span>{/if}
               <span class="muted small">snapshot {r.snapshot_id ?? "—"} · {r.elapsed_ms} ms</span>
             </p>
             <Rules results={r.results} />

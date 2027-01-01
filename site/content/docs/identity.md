@@ -21,7 +21,8 @@ ways to do that, chosen with `--identity` or `identity.mode`.
 berglens validates the inbound JWT — signature against the issuer's published keys (RS/PS/ES/EdDSA
 only, never `none` or HMAC), issuer, audience, expiry — then asks the identity provider's token
 endpoint for a token addressed to the catalog. The inbound token never leaves berglens. Works with
-any identity provider that implements token exchange (Keycloak, Entra ID on-behalf-of, Okta, Auth0…).
+any identity provider that implements RFC 8693 token exchange, such as Keycloak. Microsoft Entra ID's
+on-behalf-of flow is another protocol and is not supported.
 
 ```toml
 [identity]
@@ -36,6 +37,10 @@ exchange = { audience = "catalog" }    # or resource = "…", scope = "…"
 **How soon a change applies.** An exchanged token is reused for at most five minutes, and never beyond
 the expiry of the token it came from. Signing keys are fetched again after ten minutes, so a key the
 provider withdraws stops working. When the provider cannot be reached by then, tokens are refused.
+
+**When the exchange fails.** `401` means the caller's token was refused: signing in again helps. A
+provider that refuses berglens itself (its client, scope or audience) or does not answer gives `502`,
+and the error names the provider's code.
 
 ## Rules that hold in every mode
 

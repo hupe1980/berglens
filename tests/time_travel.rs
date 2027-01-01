@@ -10,7 +10,7 @@ use arrow::array::Int64Array;
 use arrow::util::pretty::pretty_format_batches;
 use berglens::config::Config;
 use berglens::error::Error;
-use berglens::quality::{Contracts, Status};
+use berglens::quality::{Contracts, Source, Status};
 use berglens::server::{AppState, router};
 use berglens::session::{Lens, QueryOutput};
 use berglens::trace::Correlation;
@@ -291,7 +291,7 @@ async fn write_audit_publish_verdict() {
         .unwrap();
     assert_eq!(
         (rows.source, rows.actual),
-        ("metadata", Some(9.0)),
+        (Source::Metadata, Some(9.0)),
         "the ref's own summary"
     );
     let max = audit
@@ -400,7 +400,7 @@ async fn a_ref_named_like_a_snapshot_id_cannot_redirect_a_check() {
 
 /// On a ref, a SQL rule that names its table directly would read main: it is an error.
 #[tokio::test]
-async fn sql_rules_must_use_the_placeholder_on_a_ref() {
+async fn sql_rules_must_use_the_placeholder() {
     let lake = Lake::new().await;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("c.odcs.yaml");
@@ -410,6 +410,7 @@ async fn sql_rules_must_use_the_placeholder_on_a_ref() {
 apiVersion: v3.2.0
 kind: DataContract
 id: direct
+version: 1.0.0
 servers:
   - {server: lake, type: iceberg, namespace: sales}
 schema:
@@ -423,7 +424,7 @@ schema:
     c.quality.contracts = vec![path];
     let lens = Lens::new(&c).unwrap();
     let contracts = Contracts::load(&c.quality.contracts).unwrap();
-    for (at, status) in [(None, Status::Passed), (Some("audit"), Status::Error)] {
+    for at in [None, Some("audit")] {
         let corr = Correlation::new(None, None);
         let cred = lens.identity().for_cli(&corr).await.unwrap();
         let r = lens
@@ -431,6 +432,11 @@ schema:
             .await
             .unwrap()
             .remove(0);
-        assert_eq!(r.results[0].status, status, "{at:?}: {:?}", r.results[0]);
+        assert_eq!(
+            r.results[0].status,
+            Status::Error,
+            "{at:?}: {:?}",
+            r.results[0]
+        );
     }
 }

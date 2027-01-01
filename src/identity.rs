@@ -348,7 +348,8 @@ impl Identity {
             .await?;
         let mut v = Validation::new(header.alg);
         v.algorithms = vec![header.alg];
-        v.set_issuer(&[self.issuer.as_deref().unwrap_or_default()]);
+        // As the provider spells it: some issuers end in a slash, and their tokens say so.
+        v.set_issuer(&[&self.discovery(corr).await?.issuer]);
         v.set_audience(&[self.audience.as_deref().unwrap_or_default()]);
         v.set_required_spec_claims(&["exp", "iss", "aud"]);
         v.leeway = 30;
@@ -513,6 +514,7 @@ impl Identity {
                     .ok_or_else(|| Error::Config("the identity provider advertises no token_endpoint; set identity.token_url".into()))?
             }
         };
+        let exchanging = form.iter().any(|(k, _)| *k == "subject_token");
         let id = self.client_id.clone().unwrap_or_default();
         let secret = self.client_secret.clone().map(|s| s.expose().to_string());
         let mut req = self
@@ -533,12 +535,25 @@ impl Identity {
         })?;
         let status = resp.status();
         if !status.is_success() {
-            return Err(if status.is_client_error() {
-                Error::Unauthorized(format!(
-                    "the identity provider refused the token request ({status})"
-                ))
+            let code = resp
+                .json::<serde_json::Value>()
+                .await
+                .ok()
+                .and_then(|v| Some(v.get("error")?.as_str()?.to_string()))
+                .filter(|c| c.len() <= 64 && c.bytes().all(|b| b.is_ascii_graphic()))
+                .unwrap_or_default();
+            let refused =
+                format!("the identity provider refused the token request ({status} {code})")
+                    .replace(" )", ")");
+            // Only a refusal of the token being exchanged is the caller's to fix. Anything else is
+            // about berglens's own client, or the provider: signing in again would not help.
+            let callers = exchanging
+                && status.is_client_error()
+                && matches!(code.as_str(), "invalid_grant" | "invalid_request");
+            return Err(if callers {
+                Error::Unauthorized(refused)
             } else {
-                Error::Upstream(format!("the identity provider answered {status}"))
+                Error::Upstream(refused)
             });
         }
         resp.json().await.map_err(|e| {

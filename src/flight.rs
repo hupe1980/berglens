@@ -31,6 +31,7 @@ fn status(e: Error) -> Status {
             Status::permission_denied(format!("the catalog refused access to {m}"))
         }
         Error::Budget(b) => Status::resource_exhausted(b.to_string()),
+        Error::Busy(_) => Status::resource_exhausted(e.to_string()),
         Error::Restriction { .. } => Status::failed_precondition(e.to_string()),
         Error::Config(m) | Error::Sql(m) => Status::invalid_argument(m),
         other => Status::unavailable(other.to_string()),
@@ -50,19 +51,19 @@ impl SessionStateProvider for LensSessions {
             .and_then(|v| v.split_once(' '))
             .filter(|(s, _)| s.eq_ignore_ascii_case("bearer"))
             .map(|(_, t)| t.trim());
-        // Held by the session's plans until their last batch is sent.
-        let slot = self
-            .slots
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| Status::unavailable("shutting down"))?;
+        // Who it is comes first: a slot is not given to, or waited for by, just anyone.
         let cred = self
             .lens
             .identity()
             .for_request(bearer, &corr)
             .await
             .map_err(status)?;
+        // Held by the session's plans until their last batch is sent or their time is up.
+        let wait = self.lens.budget().timeout;
+        let slot = match tokio::time::timeout(wait, self.slots.clone().acquire_owned()).await {
+            Ok(Ok(slot)) => slot,
+            _ => return Err(status(Error::Busy(wait))),
+        };
         tracing::info!(request_id = %corr.request_id, "flight sql call");
         self.lens
             .session_state(cred, corr, slot)

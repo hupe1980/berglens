@@ -162,9 +162,9 @@ async fn restricted_runs_never_notify() {
     assert_eq!(
         (
             r["reports"][0]["publishable"].clone(),
-            r["reports"][0]["restricted"].clone()
+            r["reports"][0]["coverage"].clone()
         ),
-        (json!(false), json!(true)),
+        (json!(false), json!("restricted")),
         "{r}"
     );
     assert!(settle(&got, 1).await.is_empty());
@@ -276,7 +276,7 @@ async fn history_and_errors_notify_nobody() {
     let broken = dir.path().join("broken.odcs.yaml");
     std::fs::write(
         &broken,
-        "apiVersion: v3.2.0\nkind: DataContract\nid: events-contract\nservers:\n  - {server: lake, type: iceberg, namespace: sales}\nschema:\n  - name: events\n    quality:\n      - {id: broken, type: sql, query: \"SELECT 'x' FROM {object}\", mustBe: 0}\n",
+        "apiVersion: v3.2.0\nkind: DataContract\nid: events-contract\nversion: 1.0.0\nservers:\n  - {server: lake, type: iceberg, namespace: sales}\nschema:\n  - name: events\n    quality:\n      - {id: broken, type: sql, query: \"SELECT 'x' FROM {object}\", mustBe: 0}\n",
     )
     .unwrap();
     c.quality.contracts = vec![
@@ -357,7 +357,7 @@ async fn the_scheduler_checks_again_after_a_failed_read_and_once_per_table() {
         let path = dir.path().join(format!("{id}.odcs.yaml"));
         std::fs::write(
             &path,
-            format!("apiVersion: v3.2.0\nkind: DataContract\nid: {id}\nservers:\n  - {{server: lake, type: iceberg, namespace: sales}}\nschema:\n  - name: orders\n    quality:\n      - {{id: max, type: sql, query: \"SELECT MAX(id) FROM {{object}}\", mustBe: 10}}\n"),
+            format!("apiVersion: v3.2.0\nkind: DataContract\nid: {id}\nversion: 1.0.0\nservers:\n  - {{server: lake, type: iceberg, namespace: sales}}\nschema:\n  - name: orders\n    quality:\n      - {{id: max, type: sql, query: \"SELECT MAX(id) FROM {{object}}\", mustBe: 10}}\n"),
         )
         .unwrap();
         path
@@ -414,7 +414,7 @@ async fn one_run_per_table_and_tick() {
             let path = dir.path().join(format!("{id}.odcs.yaml"));
             std::fs::write(
                 &path,
-                format!("apiVersion: v3.2.0\nkind: DataContract\nid: {id}\nservers:\n  - {{server: lake, type: iceberg, namespace: sales}}\nschema:\n  - name: orders\nslaProperties:\n  - {{property: latency, value: 1, unit: d}}\n"),
+                format!("apiVersion: v3.2.0\nkind: DataContract\nid: {id}\nversion: 1.0.0\nservers:\n  - {{server: lake, type: iceberg, namespace: sales}}\nschema:\n  - name: orders\nslaProperties:\n  - {{property: latency, value: 1, unit: d}}\n"),
             )
             .unwrap();
             path
@@ -452,7 +452,7 @@ async fn a_changed_contract_is_checked_at_once() {
             .collect();
         std::fs::write(
             &contract,
-            format!("apiVersion: v3.2.0\nkind: DataContract\nid: orders-contract\nservers:\n  - {{server: lake, type: iceberg, namespace: sales}}\nschema:\n  - name: orders\n    quality:\n{rules}"),
+            format!("apiVersion: v3.2.0\nkind: DataContract\nid: orders-contract\nversion: 1.0.0\nservers:\n  - {{server: lake, type: iceberg, namespace: sales}}\nschema:\n  - name: orders\n    quality:\n{rules}"),
         )
         .unwrap();
     };

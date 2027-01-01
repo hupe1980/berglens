@@ -4,8 +4,8 @@
 //! `quality.<contract>`, and the input dataset carries the snapshot as `datasetVersion` (with the
 //! branch or tag asked for as `ref`) and the results as `dataQualityAssertions` — aggregates only,
 //! never sample values. Only reports that describe the table itself are events: a restricted
-//! caller's numbers, or a table they cannot load, say nothing about it. A rule that could not run
-//! makes the run a `FAIL` and is no assertion.
+//! caller's numbers, or a table they cannot load, say nothing about it. Every rule is an assertion
+//! with its `status`; a rule that could not run also makes the run a `FAIL`.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 
 use crate::config::{LineageSettings, require_secure};
 use crate::error::{Error, Result};
-use crate::quality::{Status, TableReport};
+use crate::quality::{Coverage, Status, TableReport};
 use crate::secret::Secret;
 
 const PRODUCER: &str = concat!(
@@ -23,7 +23,7 @@ const PRODUCER: &str = concat!(
     env!("CARGO_PKG_VERSION")
 );
 const RUN_EVENT: &str = "https://openlineage.io/spec/2-0-2/OpenLineage.json#/$defs/RunEvent";
-const DQ_ASSERTIONS: &str = "https://openlineage.io/spec/facets/1-1-0/DataQualityAssertionsDatasetFacet.json#/$defs/DataQualityAssertionsDatasetFacet";
+const DQ_ASSERTIONS: &str = "https://openlineage.io/spec/facets/1-2-0/DataQualityAssertionsDatasetFacet.json#/$defs/DataQualityAssertionsDatasetFacet";
 const VERSION: &str = "https://openlineage.io/spec/facets/1-0-1/DatasetVersionDatasetFacet.json#/$defs/DatasetVersionDatasetFacet";
 
 /// The OpenLineage `RunEvent` for one table report.
@@ -31,11 +31,16 @@ pub fn run_event(report: &TableReport, namespace: &str, dataset_namespace: &str)
     let assertions: Vec<Value> = report
         .results
         .iter()
-        .filter(|r| matches!(r.status, Status::Passed | Status::Failed))
         .map(|r| {
             let mut a = json!({
                 "assertion": r.rule,
                 "success": r.status == Status::Passed,
+                "status": match r.status {
+                    Status::Passed => "pass",
+                    Status::Failed => "fail",
+                    Status::Error => "error",
+                    Status::Skipped => "skip",
+                },
                 "expected": r.expected,
                 "severity": if r.blocking { "error" } else { "warn" },
             });
@@ -49,9 +54,7 @@ pub fn run_event(report: &TableReport, namespace: &str, dataset_namespace: &str)
         })
         .collect();
     let errored = report.results.iter().any(|r| r.status == Status::Error);
-    let mut facets = json!({
-        "dataQualityAssertions": {"_producer": PRODUCER, "_schemaURL": DQ_ASSERTIONS, "assertions": assertions},
-    });
+    let mut facets = json!({});
     if let Some(s) = report.snapshot_id {
         facets["version"] =
             json!({"_producer": PRODUCER, "_schemaURL": VERSION, "datasetVersion": s.to_string()});
@@ -66,7 +69,14 @@ pub fn run_event(report: &TableReport, namespace: &str, dataset_namespace: &str)
         "schemaURL": RUN_EVENT,
         "run": {"runId": report.run_id},
         "job": {"namespace": namespace, "name": format!("quality.{}", report.contract)},
-        "inputs": [{"namespace": dataset_namespace, "name": report.table, "facets": facets}],
+        "inputs": [{
+            "namespace": dataset_namespace,
+            "name": report.table,
+            "facets": facets,
+            "inputFacets": {
+                "dataQualityAssertions": {"_producer": PRODUCER, "_schemaURL": DQ_ASSERTIONS, "assertions": assertions},
+            },
+        }],
         "outputs": [],
     })
 }
@@ -113,15 +123,20 @@ impl Sinks {
         self.jsonl.as_ref().map(|(p, _)| p.as_path())
     }
 
-    /// Whether any sink is configured.
-    pub fn enabled(&self) -> bool {
-        self.jsonl.is_some() || self.url.is_some()
-    }
-
     /// Emit one event per report that describes its table. Sink failures are logged, never fail the run.
     pub async fn emit(&self, reports: &[TableReport], dataset_namespace: &str) {
-        for r in reports.iter().filter(|r| r.describes_table) {
-            let ev = run_event(r, &self.namespace, dataset_namespace);
+        let events = self.record(reports, dataset_namespace);
+        self.send(&events).await;
+    }
+
+    /// The events of `reports`, appended to the JSON-lines file.
+    pub(crate) fn record(&self, reports: &[TableReport], dataset_namespace: &str) -> Vec<Value> {
+        let events: Vec<Value> = reports
+            .iter()
+            .filter(|r| r.coverage == Coverage::Table)
+            .map(|r| run_event(r, &self.namespace, dataset_namespace))
+            .collect();
+        for ev in &events {
             if let Some((path, lock)) = &self.jsonl {
                 let _g = lock.lock().unwrap();
                 let res = std::fs::OpenOptions::new()
@@ -133,8 +148,15 @@ impl Sinks {
                     tracing::warn!("lineage jsonl {}: {e}", path.display());
                 }
             }
+        }
+        events
+    }
+
+    /// Post `events` to the receiver.
+    pub(crate) async fn send(&self, events: &[Value]) {
+        for ev in events {
             if let Some(u) = &self.url {
-                let mut req = self.http.post(u.clone()).json(&ev);
+                let mut req = self.http.post(u.clone()).json(ev);
                 if let Some(t) = &self.token {
                     req = req.bearer_auth(t.expose());
                 }

@@ -7,7 +7,7 @@ mod support;
 use std::collections::HashMap;
 
 use berglens::config::Config;
-use berglens::quality::{Contracts, RuleResult, Status, TableReport};
+use berglens::quality::{Contracts, RuleResult, Source, Status, TableReport};
 use berglens::session::Lens;
 use berglens::trace::Correlation;
 use serde_json::json;
@@ -17,6 +17,7 @@ const CONTRACT: &str = r#"
 apiVersion: v3.2.0
 kind: DataContract
 id: events-nulls
+version: 1.0.0
 servers:
   - {server: lake, type: iceberg, namespace: sales}
 schema:
@@ -85,12 +86,15 @@ async fn null_counts_come_from_manifests_and_equal_a_scan() {
     for at in [None, Some("audit"), Some("v1")] {
         let meta = check(&c, None, at).await;
         assert!(
-            meta.results.iter().all(|x| x.source == "metadata"),
+            meta.results.iter().all(|x| x.source == Source::Metadata),
             "{at:?}: every completeness rule from manifests: {:?}",
             meta.results
         );
         let scan = check(&c, Some("all-rows"), at).await;
-        assert!(scan.results.iter().all(|x| x.source == "scan"), "{at:?}");
+        assert!(
+            scan.results.iter().all(|x| x.source == Source::Scan),
+            "{at:?}"
+        );
         assert_eq!(measured(&meta), measured(&scan), "{at:?}");
     }
     let main = check(&c, None, None).await;
@@ -121,7 +125,7 @@ async fn restricted_callers_scan_their_rows() {
     let r = check(&config(&lake, &dir), Some("analyst"), None).await;
     let n = by_rule(&r)["note.nulls"];
     // kind = 'a' on main: ids 1 and 3, both with a NULL note.
-    assert_eq!((n.actual, n.source), (Some(2.0), "scan"));
+    assert_eq!((n.actual, n.source), (Some(2.0), Source::Scan));
 }
 
 /// Delete files or server-side planning: the manifests are not the answer.
@@ -133,7 +137,7 @@ async fn deletes_and_server_planning_fall_back_to_a_scan() {
     lake.set_summary("sales", "events", "total-delete-files", "1");
     let r = check(&c, None, None).await;
     assert!(
-        r.results.iter().all(|x| x.source == "scan"),
+        r.results.iter().all(|x| x.source == Source::Scan),
         "{:?}",
         r.results
     );
@@ -150,7 +154,7 @@ async fn deletes_and_server_planning_fall_back_to_a_scan() {
     let c = config(&lake, &dir);
     let r = check(&c, Some("planned"), None).await;
     assert!(
-        r.results.iter().all(|x| x.source == "scan"),
+        r.results.iter().all(|x| x.source == Source::Scan),
         "{:?}",
         r.results
     );

@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
-use crate::quality::TableReport;
+use crate::quality::{Coverage, TableReport};
 
 /// Upper bounds of the query-duration histogram, in seconds.
 const BUCKETS: [f64; 11] = [
@@ -91,7 +91,7 @@ pub fn record_reports(reports: &[TableReport]) {
             .results
             .iter()
             .all(|x| x.status != crate::quality::Status::Error);
-        if rep.describes_table && rep.reference.is_none() && complete {
+        if rep.coverage == Coverage::Table && rep.reference.is_none() && complete {
             r.publishable
                 .lock()
                 .unwrap()

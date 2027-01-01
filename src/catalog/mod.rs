@@ -168,6 +168,13 @@ impl LoadedTable {
         format!("{}.{}", self.namespace.join("."), self.name)
     }
 
+    /// The table's UUID. Format v1 may leave it out, and the metadata parser then fills in zeros,
+    /// which would make every such table the same one.
+    pub fn uuid(&self) -> Option<String> {
+        let id = self.metadata.uuid();
+        (!id.is_nil()).then(|| id.to_string())
+    }
+
     /// Whether reading must not touch anything but what the catalog hands out.
     pub fn locked_down(&self) -> bool {
         self.planning == Planning::Server || !self.restrictions.is_empty()
@@ -825,7 +832,15 @@ impl TaskConverter<'_> {
                         )));
                     }
                 };
+                if file_type == DataContentType::EqualityDeletes
+                    && d.equality_ids.as_ref().is_none_or(Vec::is_empty)
+                {
+                    return Err(Error::Upstream(
+                        "the plan lists equality deletes without equality-ids".into(),
+                    ));
+                }
                 Ok(FileScanTaskDeleteFile::builder()
+                    .with_record_count(Some(d.record_count))
                     .with_file_path(d.file_path.clone())
                     .with_file_size_in_bytes(d.file_size_in_bytes)
                     .with_file_type(file_type)

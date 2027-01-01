@@ -81,8 +81,8 @@ namespace = "berglens"
 | `BERGLENS_PUBLIC_URL`, `BERGLENS_ALLOWED_HOSTS` | the names it answers to (hosts comma-separated) |
 | `BERGLENS_LOG` | log filter, e.g. `info` |
 
-Exit codes: `0` ok · `1` query or catalog error, or blocking checks failed · `2` configuration ·
-`3` budget exceeded · `4` access refused, or a restriction cannot be applied.
+Exit codes: `0` ok · `1` query or catalog error, blocking checks failed, or the data is not erased · `2`
+configuration · `3` budget exceeded · `4` access refused, or a restriction cannot be applied.
 
 ## Who may call the server
 
@@ -108,7 +108,7 @@ calls it through its own proxy.
 | `GET /v1/quality/last-publishable?table=&depth=` | the newest snapshot of main that passes |
 | `POST /v1/erasure` `{table, where}` | where rows matching a predicate are still readable |
 | `GET /v1/products`, `GET /v1/products/{id}` | data products, with only the tables you can read |
-| `POST /v1/quality/check` `{contract?, table?, ref?}`, `GET /v1/quality/verdict?table=&ref=` | data contracts; `ref` checks a branch, tag or snapshot |
+| `POST /v1/quality/check` `{contract?, table?, ref?}`, `GET /v1/quality/verdict?table=&ref=` | data contracts; `ref` checks a branch, tag or snapshot. A check of everything leaves out tables the catalog hides from you and counts them in `hidden` |
 | `/mcp`, `/.well-known/oauth-protected-resource` | MCP |
 | `/ui/` | the UI |
 | `GET /healthz`, `GET /readyz` | liveness, readiness |
@@ -118,7 +118,8 @@ mode (`direct` also takes none, for a catalog that asks for none).
 
 Errors are RFC 9457 `application/problem+json` with the request id, also for a body or query string
 berglens cannot read. A key it does not know is an error, never ignored: a mistyped `ref` does not
-answer about `main`. A `POST` needs a JSON body and its content type; `{}` checks every contract.
+answer about `main`. `503` means every query slot stayed taken. A `POST` needs a JSON body and its
+content type; `{}` checks every contract.
 
 ## Values in JSON
 

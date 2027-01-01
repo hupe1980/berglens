@@ -613,3 +613,28 @@ async fn hidden_metric_tools_tell_nothing_when_called() {
         assert!(!r.to_string().contains("total_revenue"), "{tool}: {r}");
     }
 }
+
+/// A contract on a table the catalog hides is not confirmed by asking for that table.
+#[tokio::test]
+async fn a_hidden_table_has_no_contract() {
+    let lake = Lake::new().await;
+    lake.policy(
+        "exchanged-hid",
+        Policy {
+            hidden: vec!["sales.events".into()],
+            ..Default::default()
+        },
+    );
+    let base = spawn_state(AppState::new(&config(&lake)).unwrap()).await;
+    let hid = token_with_scope(&lake.issuer(), AUDIENCE, "hid", 300, "berglens:ops");
+    for tool in ["check_table", "last_publishable"] {
+        let ask = |table: &str| call(tool, json!({ "table": table }));
+        let (_, _, r) = rpc(&base, "/mcp/ops", &hid, "tools/call", ask("sales.events")).await;
+        let (_, _, none) = rpc(&base, "/mcp/ops", &hid, "tools/call", ask("sales.nope")).await;
+        assert_eq!(
+            r.to_string().replace("sales.events", "sales.nope"),
+            none.to_string(),
+            "the same answer as for a table that is not there"
+        );
+    }
+}

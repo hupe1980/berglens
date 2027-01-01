@@ -2,6 +2,11 @@
 
 > Read-only SQL, governed metrics, data contracts and MCP for AI agents over any Apache Iceberg REST catalog, enforcing its row filters and column masks.
 
+berglens is one Rust binary. It asks the catalog as the calling user, applies the row filter and column
+masks the catalog returns inside its own scan, and refuses what it cannot apply. It never writes tables
+and calls no language model. Interfaces: command line, web UI, HTTP API, MCP, Arrow Flight SQL, Rust
+library. Storage: Parquet on S3-compatible stores. Not supported: catalogs that need SigV4, such as AWS Glue.
+
 ## Docs
 
 - [Getting started](https://hupe1980.github.io/berglens/docs/getting-started/): Install berglens, connect it to an Iceberg REST catalog, and run your first governed SQL query from the terminal, the web UI or an AI agent.

@@ -32,7 +32,7 @@ what it read. It never writes your tables.
   tables; raw SQL needs its own scope. In MCP Apps hosts, answers render as in the UI. No language
   model inside.
 - ✅ **Contracts as tests.** `berglens check` runs ODCS rules, fails CI on a blocking failure and
-  checks a branch before it is published. Every run is an OpenLineage event.
+  checks a branch before it is published. Results go out as OpenLineage events.
 - ⏳ **Branches, tags, time travel** under the same restrictions: `from sales."orders@audit"`.
 - 📦 **Data products.** ODPS products with owners and ports, checked against their contracts; a
   failing table notifies its owner once.

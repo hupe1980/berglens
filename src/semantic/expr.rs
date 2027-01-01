@@ -7,8 +7,8 @@
 use std::ops::ControlFlow;
 
 use sqlparser::ast::{
-    BinaryOperator, CastKind, DataType, Expr, FunctionArguments, Ident, Value, Visit, VisitMut,
-    Visitor, VisitorMut,
+    BinaryOperator, CastKind, DataType, Expr, FunctionArguments, Ident, ObjectNamePart, Value,
+    Visit, VisitMut, Visitor, VisitorMut,
 };
 use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::Parser;
@@ -49,54 +49,36 @@ pub fn column(alias: &str, column: &str) -> Expr {
     Expr::CompoundIdentifier(vec![quoted(alias), quoted(column)])
 }
 
-const AGGREGATES: &[&str] = &[
-    "count",
-    "sum",
-    "avg",
-    "min",
-    "max",
-    "stddev",
-    "stddev_pop",
-    "stddev_samp",
-    "variance",
-    "var_pop",
-    "var_samp",
-    "var",
-    "median",
-    "approx_distinct",
-    "approx_median",
-    "approx_percentile_cont",
-    "percentile_cont",
-    "percentile_disc",
-    "array_agg",
-    "string_agg",
-    "listagg",
-    "bool_and",
-    "bool_or",
-    "every",
-    "any_value",
-    "first_value",
-    "last_value",
-    "bit_and",
-    "bit_or",
-    "bit_xor",
-    "corr",
-    "covar",
-    "covar_pop",
-    "covar_samp",
-    "regr_slope",
-    "regr_intercept",
-    "mode",
-    "count_if",
-];
+/// Every aggregate the engine has, under each of its names, and the standard ones it lacks: those
+/// then fail by name instead of being taken for a scalar function.
+static AGGREGATES: std::sync::LazyLock<std::collections::HashSet<String>> =
+    std::sync::LazyLock::new(|| {
+        let lacking = [
+            "any_value",
+            "count_if",
+            "every",
+            "listagg",
+            "mode",
+            "percentile_disc",
+        ];
+        datafusion::functions_aggregate::all_default_aggregate_functions()
+            .iter()
+            .flat_map(|f| std::iter::once(f.name()).chain(f.aliases().iter().map(String::as_str)))
+            .chain(lacking)
+            .map(str::to_lowercase)
+            .collect()
+    });
 
 fn fn_name(f: &sqlparser::ast::Function) -> String {
-    f.name.to_string().to_lowercase()
+    match f.name.0.last() {
+        Some(ObjectNamePart::Identifier(i)) => i.value.to_lowercase(),
+        _ => f.name.to_string().to_lowercase(),
+    }
 }
 
 /// Whether a function call is an aggregate (and not a window function).
 pub fn is_aggregate(e: &Expr) -> bool {
-    matches!(e, Expr::Function(f) if f.over.is_none() && AGGREGATES.contains(&fn_name(f).as_str()))
+    matches!(e, Expr::Function(f) if f.over.is_none() && AGGREGATES.contains(&fn_name(f)))
 }
 
 struct Finder<F: FnMut(&Expr) -> bool> {
@@ -190,7 +172,7 @@ pub fn aggregate_calls(e: &Expr) -> Vec<Expr> {
 
 /// An aggregate call, windowed or not.
 fn is_aggregate_call(e: &Expr) -> bool {
-    matches!(e, Expr::Function(f) if AGGREGATES.contains(&fn_name(f).as_str()))
+    matches!(e, Expr::Function(f) if AGGREGATES.contains(&fn_name(f)))
 }
 
 /// Whether an identifier appears outside every aggregate call (windowed aggregates count as

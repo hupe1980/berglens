@@ -80,10 +80,10 @@ async fn products_with_owners_ports_and_tables() {
     let archive = port(p, "archive");
     assert_eq!(
         (
-            archive["contract_loaded"].clone(),
+            archive["contract_status"].clone(),
             archive["tables"].clone()
         ),
-        (json!(false), json!([]))
+        (json!("not-loaded"), json!([]))
     );
 
     let (status, one) = get(&base, "/v1/products/sales", None).await;
@@ -254,5 +254,50 @@ async fn the_cli_lists_products() {
     assert!(
         text.contains("archive-contract (contract not loaded)"),
         "{text}"
+    );
+}
+
+/// ODPS: a port's version is the version of its contract.
+#[test]
+fn a_port_gets_the_contract_of_its_version() {
+    use berglens::products::{ContractStatus, Product};
+    use berglens::quality::Contracts;
+    let contract = |version: &str, table: &str| {
+        serde_json::from_value(json!({
+            "id": "c", "version": version, "schema": [{"name": table}],
+            "servers": [{"type": "iceberg", "namespace": "ns"}],
+        }))
+        .unwrap()
+    };
+    let product: Product = serde_json::from_value(json!({
+        "kind": "DataProduct", "id": "p",
+        "outputPorts": [
+            {"name": "one", "contractId": "c", "version": "1.0.0"},
+            {"name": "two", "contractId": "c", "version": "2.0.0"},
+            {"name": "other", "contractId": "c", "version": "1.0.1"},
+            {"name": "any", "contractId": "c"},
+            {"name": "gone", "contractId": "x", "version": "1.0.0"},
+            {"name": "bare"},
+        ],
+    }))
+    .unwrap();
+    let contracts =
+        Contracts::from_contracts(vec![contract("1.0.0", "old"), contract("2.0.0", "new")]);
+    let got: Vec<_> = product
+        .resolve(&contracts)
+        .into_iter()
+        .map(|p| (p.contract_status, p.contract_version, p.tables.join(",")))
+        .collect();
+    let v = |s: &str| Some(s.to_string());
+    assert_eq!(
+        got,
+        [
+            (ContractStatus::Matched, v("1.0.0"), "ns.old".into()),
+            (ContractStatus::Matched, v("2.0.0"), "ns.new".into()),
+            (ContractStatus::VersionMismatch, v("1.0.0"), "ns.old".into()),
+            (ContractStatus::Unversioned, v("1.0.0"), "ns.old".into()),
+            (ContractStatus::NotLoaded, None, String::new()),
+            (ContractStatus::None, None, String::new()),
+        ]
     );
 }

@@ -537,10 +537,17 @@ pub fn write_products(
             writeln!(out, "   {purpose}").map_err(io)?;
         }
         for r in p.resolve(contracts) {
-            let contract = match (&r.port.contract_id, r.contract_loaded) {
-                (Some(id), true) => id.clone(),
-                (Some(id), false) => format!("{id} (contract not loaded)"),
-                (None, _) => "no contract".into(),
+            use crate::products::ContractStatus;
+            let id = r.port.contract_id.as_deref().unwrap_or_default();
+            let contract = match r.contract_status {
+                ContractStatus::None => "no contract".into(),
+                ContractStatus::NotLoaded => format!("{id} (contract not loaded)"),
+                ContractStatus::VersionMismatch => format!(
+                    "{id} (⚠️  the port names version {}, loaded is {})",
+                    r.port.version.as_deref().unwrap_or_default(),
+                    r.contract_version.as_deref().unwrap_or_default()
+                ),
+                ContractStatus::Matched | ContractStatus::Unversioned => id.into(),
             };
             let tables = if r.tables.is_empty() {
                 String::new()
@@ -593,7 +600,7 @@ pub fn write_reports(
     format: ListFormat,
     color: bool,
 ) -> Result<()> {
-    use crate::quality::Status;
+    use crate::quality::{Coverage, Source, Status};
     let io = |e: std::io::Error| Error::Engine(format!("writing output: {e}"));
     if format == ListFormat::Json {
         for r in reports {
@@ -618,7 +625,7 @@ pub fn write_reports(
         } else {
             paint("31", "❌ not publishable")
         };
-        let lock = if r.restricted {
+        let lock = if r.coverage == Coverage::Restricted {
             " 🔒 restricted view"
         } else {
             ""
@@ -663,7 +670,7 @@ pub fn write_reports(
                 (_, Some(_)) | (Some("rows") | None, _) => String::new(),
                 (Some(u), None) => format!(" {u}"),
             };
-            let src = if x.source == "metadata" {
+            let src = if x.source == Source::Metadata {
                 paint("2", " (metadata)")
             } else {
                 String::new()

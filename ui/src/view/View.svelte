@@ -6,7 +6,7 @@
   import Bars from "../components/Bars.svelte";
   import Provenance from "../components/Provenance.svelte";
   import Rules from "../components/Rules.svelte";
-  import type { Answer, RuleResult } from "../lib/api";
+  import type { Answer, Coverage, RuleResult } from "../lib/api";
   import type { ToolResult } from "../lib/mcpapp";
   import { plural } from "../lib/format";
 
@@ -17,7 +17,7 @@
   const answer = $derived(Array.isArray(data.columns) ? (data as unknown as Answer) : null);
   const verdict = $derived(
     typeof data.publishable === "boolean" && Array.isArray(data.results)
-      ? (data as { table: string; ref?: string | null; snapshot_id?: string | null; publishable: boolean; results: RuleResult[]; restricted?: boolean })
+      ? (data as { table: string; ref?: string | null; snapshot_id?: string | null; publishable: boolean; results: RuleResult[]; coverage: Coverage })
       : null,
   );
 </script>
@@ -64,7 +64,7 @@
       <p class="verdict">
         {#if verdict.publishable}<span class="state allowed"><Symbol name="check" size={12} />publishable</span>{:else}<span class="state denied"><Symbol name="xmark" size={12} />not publishable</span>{/if}
         <span class="muted small mono">snapshot {verdict.snapshot_id ?? "—"}</span>
-        {#if verdict.restricted}<span class="muted small"><Symbol name="lock" size={12} />your rows</span>{/if}
+        {#if verdict.coverage === "restricted"}<span class="muted small"><Symbol name="lock" size={12} />your rows</span>{/if}
       </p>
       <Rules results={verdict.results} />
     </section>

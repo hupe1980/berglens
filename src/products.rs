@@ -181,31 +181,41 @@ impl Product {
         }
     }
 
-    /// Each output port with its contract (when loaded) and the contract's tables (`ns.table`).
+    /// Each output port with its contract and the contract's tables (`ns.table`). A port gets the
+    /// contract of its own version; if that is not loaded, the first with its id, marked as a
+    /// mismatch, so that its tables and their owner still show.
     pub fn resolve(&self, contracts: &Contracts) -> Vec<ResolvedPort> {
         self.output_ports
             .iter()
             .map(|p| {
-                let contract = p
-                    .contract_id
-                    .as_deref()
-                    .and_then(|id| contracts.all().iter().find(|c| c.id.as_deref() == Some(id)));
-                let tables = match (contract, p.contract_id.as_deref()) {
-                    (Some(_), Some(id)) => {
-                        let mut t: Vec<String> = contracts
-                            .targets(Some(id), None)
-                            .into_iter()
-                            .map(|(_, _, ns, tbl)| format!("{}.{tbl}", ns.join(".")))
-                            .collect();
-                        t.dedup();
-                        t
-                    }
-                    _ => vec![],
+                let with_id = || {
+                    let id = p.contract_id.as_deref();
+                    contracts.all().iter().filter(move |c| id == Some(&c.id))
                 };
+                let (status, contract) = match (&p.contract_id, &p.version) {
+                    (None, _) => (ContractStatus::None, None),
+                    (_, None) => match with_id().next() {
+                        Some(c) => (ContractStatus::Unversioned, Some(c)),
+                        None => (ContractStatus::NotLoaded, None),
+                    },
+                    (_, Some(v)) => match with_id().find(|c| c.version == *v) {
+                        Some(c) => (ContractStatus::Matched, Some(c)),
+                        None => match with_id().next() {
+                            Some(c) => (ContractStatus::VersionMismatch, Some(c)),
+                            None => (ContractStatus::NotLoaded, None),
+                        },
+                    },
+                };
+                let mut tables: Vec<String> = contract
+                    .into_iter()
+                    .flat_map(|c| c.tables().map(|(_, t)| t))
+                    .collect();
+                tables.sort();
+                tables.dedup();
                 ResolvedPort {
                     port: p.clone(),
-                    contract_loaded: contract.is_some(),
-                    contract_version: contract.and_then(|c| c.version.clone()),
+                    contract_status: status,
+                    contract_version: contract.map(|c| c.version.clone()),
                     tables,
                 }
             })
@@ -225,14 +235,30 @@ impl Product {
     }
 }
 
+/// How an output port's contract was found. ODPS: a port's `version` is the version of its contract.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ContractStatus {
+    /// Loaded, at the version the port names.
+    Matched,
+    /// Loaded; the port names no version.
+    Unversioned,
+    /// Loaded, but only at another version.
+    VersionMismatch,
+    /// Not loaded.
+    NotLoaded,
+    /// The port names no contract.
+    None,
+}
+
 /// An output port, resolved against the loaded contracts.
 #[derive(Debug, Clone, Serialize)]
 pub struct ResolvedPort {
     /// The port as written.
     #[serde(flatten)]
     pub port: Port,
-    /// Whether its contract is loaded.
-    pub contract_loaded: bool,
+    /// Whether its contract is loaded, at the version the port names.
+    pub contract_status: ContractStatus,
     /// The loaded contract's version.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub contract_version: Option<String>,

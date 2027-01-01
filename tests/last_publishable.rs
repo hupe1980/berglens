@@ -18,6 +18,7 @@ const CONTRACT: &str = r#"
 apiVersion: v3.2.0
 kind: DataContract
 id: events-small
+version: 1.0.0
 servers:
   - {server: lake, type: iceberg, namespace: sales}
 schema:

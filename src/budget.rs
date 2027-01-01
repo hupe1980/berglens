@@ -15,7 +15,7 @@ use datafusion::execution::{SendableRecordBatchStream, SessionState, TaskContext
 use datafusion::logical_expr::LogicalPlan;
 use datafusion::object_store::ObjectStore;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
-use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::physical_plan::stream::RecordBatchReceiverStream;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, PlanProperties,
     execute_stream,
@@ -140,6 +140,10 @@ fn exceeded(msg: String) -> DataFusionError {
     DataFusionError::ResourcesExhausted(msg)
 }
 
+fn late() -> DataFusionError {
+    exceeded("query exceeded the time limit (raise budget.timeout)".into())
+}
+
 impl ExecutionPlan for BudgetExec {
     fn name(&self) -> &str {
         "BudgetExec"
@@ -177,7 +181,7 @@ impl ExecutionPlan for BudgetExec {
     ) -> Result<SendableRecordBatchStream> {
         let first = self.input.execute(partition, ctx.clone())?;
         let schema = first.schema();
-        let run = Run {
+        let mut run = Run {
             stream: Some(first),
             seen: 0,
             deadline: tokio::time::Instant::from_std(self.deadline),
@@ -186,14 +190,22 @@ impl ExecutionPlan for BudgetExec {
             ctx,
             _slot: self.slot.clone(),
         };
-        let stream = futures::stream::unfold(run, |mut run| async move {
-            let item = run.next().await?;
-            if item.is_err() {
-                run.stream = None;
+        // In a task of its own: a client that stops reading stops being asked, and at the deadline
+        // the task still ends, giving back the slot and the memory. What it returns reaches the
+        // client as the stream's last item, so a result cut short never looks complete.
+        let mut stream = RecordBatchReceiverStream::builder(schema, 1);
+        let out = stream.tx();
+        stream.spawn(async move {
+            while let Some(batch) = run.next().await {
+                match tokio::time::timeout_at(run.deadline, out.send(Ok(batch?))).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(_)) => break, // nobody reads on
+                    Err(_) => return Err(late()),
+                }
             }
-            Some((item, run))
+            Ok(())
         });
-        Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))
+        Ok(stream.build())
     }
 }
 
@@ -213,9 +225,7 @@ impl Run {
     async fn next(&mut self) -> Option<Result<RecordBatch>> {
         let batch = match tokio::time::timeout_at(self.deadline, self.batch()).await {
             Err(_) => {
-                return Some(Err(exceeded(
-                    "query exceeded the time limit (raise budget.timeout)".into(),
-                )));
+                return Some(Err(late()));
             }
             Ok(b) => b?,
         };

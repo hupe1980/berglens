@@ -55,3 +55,28 @@ pub fn id_as_string<S: serde::Serializer>(v: &Option<i64>, s: S) -> Result<S::Ok
         None => s.serialize_none(),
     }
 }
+
+/// A 64-bit id as a JSON string, both ways (see [`id_as_string`]).
+pub(crate) mod required_id {
+    pub(crate) fn serialize<S: serde::Serializer>(v: &i64, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(v)
+    }
+
+    pub(crate) fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<i64, D::Error> {
+        let text: String = serde::Deserialize::deserialize(d)?;
+        text.parse().map_err(serde::de::Error::custom)
+    }
+}
+
+/// An optional 64-bit id as a JSON string, both ways (see [`id_as_string`]).
+pub(crate) mod id {
+    pub(crate) use super::id_as_string as serialize;
+
+    pub(crate) fn deserialize<'de, D: serde::Deserializer<'de>>(
+        d: D,
+    ) -> Result<Option<i64>, D::Error> {
+        let text: Option<String> = serde::Deserialize::deserialize(d)?;
+        text.map(|t| t.parse().map_err(serde::de::Error::custom))
+            .transpose()
+    }
+}

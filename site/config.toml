@@ -77,7 +77,7 @@ a = "berglens is a read-only query layer for Apache Iceberg: one Rust binary tha
 
 [[extra.faq]]
 q = "Which Iceberg catalogs does it work with?"
-a = "Any catalog that implements the Iceberg REST protocol and accepts bearer tokens, such as Polaris, Lakekeeper, Gravitino, Unity Catalog or Nessie."
+a = "Any catalog that implements the Iceberg REST protocol and accepts bearer tokens, such as Polaris, Lakekeeper, Gravitino, Unity Catalog or Nessie. AWS Glue needs SigV4 request signing, which berglens does not support."
 
 [[extra.faq]]
 q = "How does it enforce row filters and column masks?"
@@ -86,6 +86,18 @@ a = "The catalog returns them with each table, per caller. berglens applies the 
 [[extra.faq]]
 q = "Can AI agents query Iceberg through berglens?"
 a = "Yes, over MCP. Agents get tools for governed metrics and data-contract checks, and SQL only behind its own scope. Every call runs under the user's identity. berglens itself calls no language model."
+
+[[extra.faq]]
+q = "How do I run data contracts on Iceberg tables in CI?"
+a = "Put your ODCS contracts in a folder and run berglens check. It exits 1 when a blocking rule fails; with --ref it checks a branch before you publish it to main."
+
+[[extra.faq]]
+q = "How do I check that a person's data is erased from an Iceberg table?"
+a = "Run berglens erasure with the table and a condition. It counts matching rows in every retained snapshot, branch and tag, and says what keeps each one and when expiry can remove it."
+
+[[extra.faq]]
+q = "Do I need Spark or Trino?"
+a = "No. berglens is a single binary with its own query engine, Apache DataFusion. It needs only the catalog's URL."
 
 [[extra.faq]]
 q = "Does it write to my tables?"

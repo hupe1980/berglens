@@ -351,12 +351,12 @@ async fn listings_wait_for_a_slot() {
     tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
     for path in ["/v1/tables", "/v1/products", "/v1/tables/sales/orders"] {
         let r = reqwest::get(format!("{base}{path}")).await.unwrap();
-        assert_eq!(r.status(), 408, "{path}");
+        assert_eq!(r.status(), 503, "{path}");
     }
     assert!(lake.recorded().is_empty(), "nothing asked the catalog");
     drop(busy);
     let r = reqwest::get(format!("{base}/v1/tables")).await.unwrap();
-    assert_ne!(r.status(), 408);
+    assert_ne!(r.status(), 503);
 }
 
 #[tokio::test]

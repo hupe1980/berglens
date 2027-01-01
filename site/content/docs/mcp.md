@@ -35,7 +35,8 @@ When a `query_metric` call asks a [verified query](@/docs/metrics.md#verified-qu
 carries `verified` (question, by, at), so the agent can tell the user it is an owner-checked answer.
 
 `check_table` lets an agent say "this table last updated 3 days ago, past its 1-day SLA" instead of
-answering from stale data. It returns `publishable`, the blocking `failed` rules and every result
+answering from stale data. It returns `publishable`, the blocking `failed` rules, the `skipped` ones,
+what the check covered (`coverage`: the whole `table`, or a `restricted` view) and every result
 with `actual`, `expected` and `unit`, all computed over the user's own rows. The SQL it runs comes
 from your contracts, not from the agent, so it needs no SQL scope.
 

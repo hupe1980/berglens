@@ -58,10 +58,14 @@ pub struct Policy {
     pub cred_prefix: Option<String>,
     /// Attach this position-delete file to every planned task: (path, size).
     pub position_delete: Option<(String, u64)>,
+    /// Keys to set on that delete file, over those of a position-delete file.
+    pub delete_extra: Option<Value>,
     /// Set `referenced-data-file` on that delete file to this location.
     pub delete_references: Option<String>,
     /// Tables (`ns.table`) the catalog says do not exist for this caller.
     pub hidden: Vec<String>,
+    /// Tables (`ns.table`) whose load the catalog answers with 503.
+    pub unavailable: Vec<String>,
     /// Namespaces (dotted) whose tables this caller may not list.
     pub closed: Vec<String>,
     /// Hand out each planned file as a plan task of its own.
@@ -92,6 +96,10 @@ pub struct StubState {
     pub exchanges: Vec<(String, String)>, // (subject_token, issued)
     pub overrides: HashMap<String, String>, // sent by /v1/config
     pub fail_jwks: bool,
+    /// Appended to the issuer the discovery document names.
+    pub issuer_suffix: String,
+    /// What the token endpoint answers instead of a token: status and OAuth error code.
+    pub refuse_token: Option<(u16, String)>,
 }
 
 #[derive(Clone)]
@@ -526,22 +534,27 @@ impl Lake {
 
     /// Write a position-delete file deleting `positions` of `data_file`; returns (path, size).
     pub fn write_position_deletes(&self, data_file: &str, positions: &[i64]) -> (String, u64) {
-        let path = self.dir.path().join("wh").join("pos-deletes.parquet");
         let schema = Arc::new(ArrowSchema::new(vec![
             fid(Field::new("file_path", DataType::Utf8, false), 2147483546),
             fid(Field::new("pos", DataType::Int64, false), 2147483545),
         ]));
         let batch = RecordBatch::try_new(
-            schema.clone(),
+            schema,
             vec![
                 Arc::new(StringArray::from(vec![data_file; positions.len()])),
                 Arc::new(Int64Array::from(positions.to_vec())),
             ],
         )
         .unwrap();
+        self.write_parquet("pos-deletes", &batch)
+    }
+
+    /// Write a Parquet file no table knows of; returns (path, size).
+    pub fn write_parquet(&self, name: &str, batch: &RecordBatch) -> (String, u64) {
+        let path = self.dir.path().join("wh").join(format!("{name}.parquet"));
         let f = std::fs::File::create(&path).unwrap();
-        let mut w = parquet::arrow::ArrowWriter::try_new(f, schema, None).unwrap();
-        w.write(&batch).unwrap();
+        let mut w = parquet::arrow::ArrowWriter::try_new(f, batch.schema(), None).unwrap();
+        w.write(batch).unwrap();
         w.close().unwrap();
         let size = std::fs::metadata(&path).unwrap().len();
         (format!("file://{}", path.display()), size)
@@ -1158,6 +1171,10 @@ async fn load(
     };
     let ns = s.levels(&ns);
     let st = s.0.lock().unwrap();
+    let full = format!("{}.{t}", ns.replace('\u{1f}', "."));
+    if p.unavailable.contains(&full) {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     let hidden = p
         .hidden
         .iter()
@@ -1253,6 +1270,9 @@ async fn plan(
         if let Some(r) = &p.delete_references {
             d["referenced-data-file"] = json!(r);
         }
+        for (k, v) in p.delete_extra.iter().flat_map(|e| e.as_object().unwrap()) {
+            d[k.as_str()] = v.clone();
+        }
         delete_files.push(d);
     }
     let fst: Vec<Value> = tasks
@@ -1334,9 +1354,12 @@ async fn file(
 }
 
 async fn discovery(State(s): State<Stub>) -> Json<Value> {
-    let base = s.0.lock().unwrap().base.clone();
+    let (base, suffix) = {
+        let st = s.0.lock().unwrap();
+        (st.base.clone(), st.issuer_suffix.clone())
+    };
     Json(
-        json!({"issuer": format!("{base}{ISSUER_PATH}"), "jwks_uri": format!("{base}{ISSUER_PATH}/jwks"), "token_endpoint": format!("{base}{ISSUER_PATH}/token")}),
+        json!({"issuer": format!("{base}{ISSUER_PATH}{suffix}"), "jwks_uri": format!("{base}{ISSUER_PATH}/jwks"), "token_endpoint": format!("{base}{ISSUER_PATH}/token")}),
     )
 }
 
@@ -1352,6 +1375,10 @@ async fn jwks(State(s): State<Stub>, h: HeaderMap) -> Response {
 
 async fn token_endpoint(State(s): State<Stub>, h: HeaderMap, body: String) -> Response {
     s.record("POST", "/idp/token", &h);
+    if let Some((status, code)) = s.0.lock().unwrap().refuse_token.clone() {
+        let status = StatusCode::from_u16(status).unwrap();
+        return (status, Json(json!({"error": code}))).into_response();
+    }
     let form: HashMap<String, String> = url::form_urlencoded::parse(body.as_bytes())
         .into_owned()
         .collect();

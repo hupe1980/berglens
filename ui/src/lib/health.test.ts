@@ -10,7 +10,7 @@ const report = (table: string, publishable: boolean, results: RuleResult[] = [])
   results,
   publishable,
   elapsed_ms: 1,
-  restricted: false,
+  coverage: "table",
 });
 
 describe("health", () => {

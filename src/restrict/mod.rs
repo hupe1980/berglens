@@ -340,8 +340,8 @@ fn parse_projection(v: &Value, fields: &FieldIndex) -> Result<Projection, String
     }
     let id = o
         .get("field-id")
-        .and_then(Value::as_i64)
-        .ok_or("a column projection has no integer field-id")? as i32;
+        .and_then(field_id)
+        .ok_or("a column projection has no integer field-id")?;
     let name = o
         .get("action")
         .and_then(Value::as_str)
@@ -478,14 +478,19 @@ fn is_reference(v: &Value) -> bool {
     }
 }
 
+/// A field id: a 32-bit integer, never a larger one cut down to another field's.
+fn field_id(v: &Value) -> Option<i32> {
+    v.as_i64()?.try_into().ok()
+}
+
 fn reference(v: &Value, fields: &FieldIndex) -> Result<FieldRef, String> {
     match v {
         // Deprecated string term: a top-level column name.
         Value::String(name) => resolve_name(name, fields),
         Value::Object(o) => match o.get("type").and_then(Value::as_str) {
             Some("reference") => {
-                if let Some(id) = o.get("id").and_then(Value::as_i64) {
-                    fields.reference(id as i32)
+                if let Some(id) = o.get("id") {
+                    fields.reference(field_id(id).ok_or("a reference id is not a field id")?)
                 } else if let Some(name) = o.get("name").and_then(Value::as_str) {
                     resolve_name(name, fields)
                 } else {

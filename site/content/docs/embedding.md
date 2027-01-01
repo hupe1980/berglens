@@ -11,7 +11,7 @@ ask the lake directly, with the same restrictions, budgets and provenance:
 
 ```toml
 [dependencies]
-berglens = { version = "0.2", default-features = false }   # without the web UI
+berglens = { version = "0.3", default-features = false }   # without the web UI
 ```
 
 Building needs `protoc`.
@@ -69,6 +69,12 @@ A parameter without a value, or a value without a parameter, is an error that na
 `table_name(namespace, name)` gives the exact SQL name of a table, quoted where it has to be, and
 an error for the few names SQL cannot express, such as a namespace level that contains a dot.
 `Lens::tables` returns the same name in each entry's `sql`.
+
+## Contract checks as proof
+
+`Lens::check` returns one `TableReport` per contract and table. `evidence::Requirement` verifies that a
+report proves the rules you depend on, for one snapshot of one table, and lists what is missing
+otherwise: see [Proof that certain rules passed](@/docs/quality.md#proof-that-certain-rules-passed).
 
 ## Fast lookups
 

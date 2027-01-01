@@ -13,7 +13,7 @@ use arrow::array::{
 use arrow::datatypes::{Field, Schema as ArrowSchema};
 
 use berglens::config::{Config, IdentityMode};
-use berglens::quality::{Contracts, Status, TableReport};
+use berglens::quality::{Contracts, Coverage, Source, Status, TableReport};
 use berglens::secret::Secret;
 use berglens::server::{AppState, router};
 use berglens::session::Lens;
@@ -61,7 +61,8 @@ async fn contract_matrix() {
     assert_eq!(st("orders.id.unique"), Status::Passed);
     assert_eq!(st("orders.rows"), Status::Passed);
     assert_eq!(
-        by["orders.rows"].source, "metadata",
+        by["orders.rows"].source,
+        Source::Metadata,
         "rowCount from the snapshot summary"
     );
     assert_eq!(by["orders.rows"].actual, Some(10.0));
@@ -90,8 +91,8 @@ async fn restricted_caller_counts_by_scan() {
     lake.policy("", Policy { restrictions: Some(json!({"required-row-filter": {"type": "eq", "left": {"type": "reference", "id": 2}, "right": "EU"}})), only_table: Some("orders".into()), ..Default::default() });
     let r = check(&cfg(&lake)).await;
     let rows = r.results.iter().find(|x| x.rule == "orders.rows").unwrap();
-    assert_eq!((rows.source, rows.actual), ("scan", Some(5.0)));
-    assert!(r.restricted);
+    assert_eq!((rows.source, rows.actual), (Source::Scan, Some(5.0)));
+    assert_eq!(r.coverage, Coverage::Restricted);
 }
 
 #[tokio::test]
@@ -144,7 +145,7 @@ async fn verdict_and_lineage_events() {
     let input = &ev["inputs"][0];
     assert_eq!(input["name"], "sales.orders");
     assert!(input["facets"]["version"]["datasetVersion"].is_string());
-    let a = input["facets"]["dataQualityAssertions"]["assertions"]
+    let a = input["inputFacets"]["dataQualityAssertions"]["assertions"]
         .as_array()
         .unwrap();
     assert!(
@@ -238,7 +239,7 @@ async fn check_all_is_computed_per_caller() {
             .find(|x| x["rule"] == "orders.rows")
             .unwrap()["actual"]
             .clone();
-        (orders["restricted"].as_bool().unwrap(), n)
+        (orders["coverage"] == "restricted", n)
     };
     let everyone = all(None).await;
     assert_eq!(
@@ -283,6 +284,7 @@ async fn comparisons_are_read_or_refused() {
 apiVersion: v3.2.0
 kind: DataContract
 id: comparisons
+version: 1.0.0
 servers:
   - {server: lake, type: iceberg, namespace: sales}
 schema:
@@ -344,6 +346,7 @@ async fn lists_of_values_are_read_or_refused() {
 apiVersion: v3.2.0
 kind: DataContract
 id: lists
+version: 1.0.0
 servers:
   - {server: lake, type: iceberg, namespace: sales}
 schema:
@@ -501,7 +504,7 @@ async fn listed_values_are_compared_in_the_columns_type() {
         &lake,
         &dir,
         &format!(
-            "apiVersion: v3.2.0\nkind: DataContract\nid: typed\nservers:\n  - {{server: lake, type: iceberg, namespace: sales}}\nschema:\n  - name: typed\n    properties:\n{rules}"
+            "apiVersion: v3.2.0\nkind: DataContract\nid: typed\nversion: 1.0.0\nservers:\n  - {{server: lake, type: iceberg, namespace: sales}}\nschema:\n  - name: typed\n    properties:\n{rules}"
         ),
     );
     let r = check(&c).await;
@@ -533,7 +536,11 @@ async fn an_unknown_number_of_delete_files_is_not_zero() {
     let r = check(&cfg(&lake)).await;
     for id in ["orders.rows", "orders.id.required"] {
         let x = r.results.iter().find(|x| x.rule == id).unwrap();
-        assert_eq!((x.source, x.status), ("scan", Status::Passed), "{x:?}");
+        assert_eq!(
+            (x.source, x.status),
+            (Source::Scan, Status::Passed),
+            "{x:?}"
+        );
     }
 }
 
@@ -599,16 +606,21 @@ async fn lineage_describes_the_table() {
     let ev = events().remove(0);
     assert_eq!(ev["eventType"], "FAIL", "some rules could not run");
     let facets = &ev["inputs"][0]["facets"];
-    let assertions = facets["dataQualityAssertions"]["assertions"]
+    let assertions = ev["inputs"][0]["inputFacets"]["dataQualityAssertions"]["assertions"]
         .as_array()
         .unwrap();
-    assert!(!assertions.is_empty());
-    assert!(
-        !assertions
-            .iter()
-            .any(|a| a["assertion"] == "orders.amount.string"),
-        "it did not run: neither met nor violated"
+    let status = |rule: &str| {
+        let a = assertions.iter().find(|a| a["assertion"] == rule).unwrap();
+        (a["status"].as_str().unwrap(), a["success"] == true)
+    };
+    assert_eq!(status("orders.rows"), ("pass", true));
+    assert_eq!(status("orders.region.duplicates"), ("fail", false));
+    assert_eq!(
+        status("orders.amount.string"),
+        ("error", false),
+        "could not run"
     );
+    assert_eq!(status("orders.text"), ("skip", false), "nothing to run");
     assert!(facets["version"].get("ref").is_none());
     post(None, json!({"table": "sales.events", "ref": "audit"})).await;
     assert_eq!(

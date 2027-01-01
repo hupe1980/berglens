@@ -58,6 +58,9 @@ export const post = <T>(path: string, body: unknown) => call<T>("POST", path, bo
 
 // ── Shapes ────────────────────────────────────────────────────────────────
 
+/** What a check covered: the whole table, only what you may see, or nothing (it could not be loaded). */
+export type Coverage = "table" | "restricted" | "none";
+
 export interface Restrictions {
   row_filter: boolean;
   row_filter_columns: string[];
@@ -144,7 +147,7 @@ export interface Report {
   results: RuleResult[];
   publishable: boolean;
   elapsed_ms: number;
-  restricted: boolean;
+  coverage: Coverage;
 }
 export interface Ref {
   name: string;
@@ -200,7 +203,8 @@ export interface ProductPort {
   type?: string;
   version?: string;
   contractId?: string;
-  contract_loaded: boolean;
+  /** Whether the contract is loaded, at the version the port names. */
+  contract_status: "matched" | "unversioned" | "version-mismatch" | "not-loaded" | "none";
   contract_version?: string;
   tables: string[];
 }

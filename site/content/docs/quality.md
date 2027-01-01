@@ -26,7 +26,8 @@ The exit code is `1` when a blocking rule fails, so the command is a CI step.
 ## Which table
 
 Files named `*.odcs.yaml` under `quality.contracts` are loaded. The table is the `iceberg` server's
-`namespace` plus the schema object's `physicalName` (or `name`).
+`namespace` plus the schema object's `physicalName` (or `name`). A contract needs an `id` and a
+`version`, as ODCS says; two files with the same id and version stop the load.
 
 ## Rules
 
@@ -38,7 +39,7 @@ Files named `*.odcs.yaml` under `quality.contracts` are loaded. The table is the
 | `invalidValues` | values outside `validValues`, or not matching `pattern` |
 | `duplicateValues` | on a property, or on `arguments.properties` together |
 | `rowCount` | from the snapshot's metadata when exact; otherwise counted |
-| `type: sql` | your query, with `{object}`/`{table}` and `{property}`/`{column}` filled in; must return one number |
+| `type: sql` | your query, with `{object}`/`{table}` and `{property}`/`{column}` filled in; must return one row with one number |
 
 Listed values are compared in the column's type: `1`, `1.0` and `"1"` are the same number, and decimals
 keep every digit. Text and dates compare as text (`"2026-12-26"`). In `validValues`, a value the column
@@ -50,11 +51,14 @@ With several, all must hold. Without one, a metric expects 0 and `rowCount` more
 and `rowCountChange` need one. A failure blocks unless `severity` is
 `warning`, `warn`, `info` or `low`. `text` and `custom` rules are reported as skipped.
 
-**A rule that cannot be evaluated is an error, never a pass** — a query returning text or no row, a
-`DELETE`, a read of a file, a comparison that is misspelt or not a number, an empty `validValues`.
-Checks run under the caller's identity and restrictions, read-only. A rule on a column that is masked
-for the caller is an error too: it would judge the mask, not the data. That covers `{property}` in a `sql`
-rule, but not a masked column the query names itself.
+A `sql` rule names its table as `{object}` (or `{table}`; `${object}` works too). Only then does it read
+the snapshot the report names; a query that names the table directly is an error.
+
+**A rule that cannot be evaluated is an error, never a pass** — a query returning text, no row or
+several, a `DELETE`, a read of a file, a comparison that is misspelt or not a number, an empty
+`validValues`. Checks run under the caller's identity and restrictions, read-only. A rule on a column
+that is masked for the caller is an error too: it would judge the mask, not the data. That covers
+`{property}` in a `sql` rule, but not a masked column the query names itself.
 
 Every rule reads the same snapshot: the one the report names. Row counts come from that
 snapshot's metadata only when they are exact: the snapshot says it has no delete files, and the
@@ -117,8 +121,43 @@ write would change.
 
 ## A verdict for pipelines
 
-`GET /v1/quality/verdict?table=sales.orders` answers `{publishable, snapshot_id, failed}` for the
-current snapshot — a gate before a pipeline publishes or a downstream job reads.
+`GET /v1/quality/verdict?table=sales.orders` answers for the current snapshot — a gate before a pipeline
+publishes or a downstream job reads:
+
+| Field | |
+|---|---|
+| `publishable` | no blocking rule failed or errored |
+| `failed`, `skipped` | the blocking rules that say no; the rules that did not run |
+| `coverage` | what was judged: `table`; `restricted`, only the rows and columns you may see; `none`, nothing could be read |
+| `snapshot_id`, `table_uuid` | which data, of which table: a table dropped and created again has another UUID |
+
+## Proof that certain rules passed
+
+`publishable` says that nothing blocking failed, not that a rule you rely on ran: it may be skipped, or
+deleted from the contract. Where a decision needs proof, state what it needs and check a report against
+it, with the [library](@/docs/embedding.md):
+
+```rust
+use berglens::evidence::Requirement;
+
+let needed = Requirement {
+    table: "sales.orders".into(),
+    table_uuid: Some(uuid),                        // None: any table of this name
+    contract: "orders-contract".into(),
+    contract_version: "1.2.0".into(),
+    snapshot_id,
+    rules: vec!["orders.rows".into(), "orders.id.required".into()],
+};
+match needed.verify(&report) {
+    Ok(evidence) => publish(evidence),
+    Err(gaps) => gaps.iter().for_each(|g| eprintln!("{g}")),
+}
+```
+
+It succeeds only when the report is about that table, contract version and snapshot, covers the whole
+table, and holds each named rule exactly once, passed. Otherwise it lists every gap. Other rules do not
+matter here. A report read from JSON verifies like a fresh one, so one service can check and another
+decide. Reports are not signed: take them only from a berglens you trust.
 
 ## Write-audit-publish
 
@@ -136,12 +175,11 @@ curl "$LENS/v1/quality/verdict?table=sales.events&ref=audit"
    ❌ events.max_id               sql             9 (expected ≤ 6)
 ```
 
-`ref` is a branch, tag or snapshot id (`snapshot-id=<id>` is always an id);
-`POST /v1/quality/check` takes `{"table", "ref"}`. The ref is resolved once, and every rule reads that snapshot, even if the branch moves during the run.
-A `type: sql` rule must name its table as `{object}` to be checked on a ref. A query that names the
-table directly would read `main`, so on a ref it is an error.
-The report names the ref and the snapshot. An unknown ref is an error, never a fallback to `main`.
-On the [table page](@/docs/ui.md), each branch and tag has its own **Check**.
+`ref` is a branch, tag or snapshot id (`snapshot-id=<id>` is always an id); `POST /v1/quality/check`
+takes `{"table", "ref"}`. The ref is resolved once, and every rule reads that snapshot, even if the
+branch moves during the run. The report names the ref and the snapshot. An unknown ref is an error,
+never a fallback to `main`. On the [table page](@/docs/ui.md), each branch and tag has its own
+**Check**.
 
 ## The last publishable snapshot
 
@@ -156,11 +194,11 @@ berglens check --table sales.events --last-publishable
    read it: select … from sales."events@snapshot-id=3284720416937932575"
 ```
 
-berglens walks `main` back from its current snapshot, checks each against the table's contracts,
-and stops at the first that passes: at most 20 snapshots (`depth`, up to 50), within one
-request's time budget. `GET /v1/quality/last-publishable?table=` returns
-`{snapshot_id, committed_at, behind, checked, restricted}`, the MCP tool `last_publishable` answers the same with `read_as`, and the table page has a **Last
-publishable** button. The CLI exits 1 when no checked snapshot passes.
+berglens walks `main` back from its current snapshot, checks each against the table's contracts, and
+stops at the first that passes: at most 20 snapshots (`depth`, up to 50), within one request's time
+budget. `GET /v1/quality/last-publishable?table=` returns `{snapshot_id, committed_at, behind, checked,
+restricted}`, the MCP tool `last_publishable` answers the same with `read_as`, and the table page has a
+**Last publishable** button. The CLI exits 1 when no checked snapshot passes.
 
 `latency` and `frequency` are left out: they measure how old the data is now, not whether a snapshot
 was good. When a blocking rule cannot run, the walk stops with an error, because that snapshot was not
@@ -170,7 +208,8 @@ judged. These checks send no notices and no lineage events, and leave the
 ## Telling the owner
 
 A failing check can notify the owner of the [data product](@/docs/products.md#telling-the-owner)
-behind the table: once per failing snapshot, never for restricted runs, never with data.
+behind the table: once per failing snapshot (and again when one that failed on a branch is published to
+`main`), never for restricted runs, never with data.
 
 ## Scheduled checks and lineage
 
@@ -180,11 +219,12 @@ last check hit a temporary problem — the catalog or storage did not answer, or
 [notice](@/docs/products.md#telling-the-owner) did not arrive. When a contract, product or model file
 changes, every table is checked at once, whatever the interval.
 
-Every run — scheduled, CLI or HTTP — is emitted as an [OpenLineage](https://openlineage.io/)
-`RunEvent` whose input dataset carries the snapshot as its version (and the branch or tag as `ref`)
-and the results as `dataQualityAssertions` (aggregates only, never sample values). A rule that could
-not run is no assertion; it makes the event a `FAIL`. Runs under read restrictions, and tables the
-caller cannot load, are not emitted: they describe the caller, not the table.
+Every run — scheduled, CLI or HTTP — is emitted as an [OpenLineage](https://openlineage.io/) `RunEvent`
+whose input dataset carries the snapshot as its version (and the branch or tag as `ref`) and, in
+`inputFacets`, the results as `dataQualityAssertions` (aggregates only, never sample values). Each rule
+has a `status`: `pass`, `fail`, `error` when it could not run, or `skip`. An `error` makes the event a
+`FAIL`. A slow receiver never delays a check over HTTP or MCP. Runs under read restrictions, and tables
+the caller cannot load, are not emitted: they describe the caller, not the table.
 
 ```toml
 [lineage]

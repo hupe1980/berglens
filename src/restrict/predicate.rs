@@ -204,6 +204,26 @@ fn literal(v: &Value, dt: &DataType) -> Result<Expr, String> {
         },
         _ => return Err(bad()),
     };
+    // A cast would round: `>= 3.5` on an integer column would let 3 through.
+    let digits = match &scalar {
+        ScalarValue::Float64(Some(f)) => f.to_string(),
+        ScalarValue::Utf8(Some(s)) => s.clone(),
+        _ => String::new(),
+    };
+    let fraction = digits
+        .split_once('.')
+        .map_or(0, |(_, f)| f.trim_end_matches('0').len());
+    let fits = match dt {
+        t if t.is_integer() => !matches!(scalar, ScalarValue::Float64(_)) && fraction == 0,
+        DataType::Date32 => !matches!(scalar, ScalarValue::Float64(_)),
+        DataType::Decimal128(_, scale) => {
+            !digits.contains(['e', 'E']) && fraction <= (*scale).max(0) as usize
+        }
+        _ => true,
+    };
+    if !fits {
+        return Err(bad());
+    }
     // Cast eagerly so a literal that does not fit fails here, not row by row.
     let cast = scalar.cast_to(dt).map_err(|_| bad())?;
     Ok(Expr::Literal(cast, None))

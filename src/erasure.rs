@@ -201,8 +201,6 @@ impl Lens {
                     continue;
                 }
             };
-            out.scanned += 1;
-            with_deletes += usize::from(!crate::quality::no_delete_files(s));
             let rows = o
                 .batches
                 .iter()
@@ -213,8 +211,16 @@ impl Lens {
                 .map(|a| {
                     use arrow::array::AsArray;
                     a.as_primitive::<arrow::datatypes::UInt64Type>().value(0)
-                })
-                .unwrap_or(0);
+                });
+            // No count is no proof.
+            let Some(rows) = rows else {
+                unreadable += 1;
+                continue;
+            };
+            // A policy may have changed since the table was loaded.
+            out.restricted |= o.provenance.restricted();
+            out.scanned += 1;
+            with_deletes += usize::from(!crate::quality::no_delete_files(s));
             if Some(s.snapshot_id()) == current {
                 out.main_rows = Some(rows);
             }

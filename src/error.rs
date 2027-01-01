@@ -51,9 +51,16 @@ pub enum Error {
     /// Anything the query engine reports.
     #[error("{0}")]
     Engine(String),
+    /// Every query slot stayed taken for the whole time budget.
+    #[error("the server is busy: all query slots were taken for {} (raise server.max_concurrent)", humantime::format_duration(*.0))]
+    Busy(Duration),
     /// Data-contract checks failed (the report was printed).
     #[error("{0} blocking quality check(s) failed")]
     ChecksFailed(usize),
+    /// Rows an erasure check looked for are still there, or could not be ruled out (the report was
+    /// printed).
+    #[error("not erased: rows are still readable, or some files could not be checked")]
+    NotErased,
     /// A metric query violates Ossie's rules.
     #[error("{code}: {message}")]
     Metric {
@@ -108,6 +115,15 @@ impl Error {
         }
     }
 
+    /// Whether this is how a catalog hides a table from a caller: not found, or refused. Any other
+    /// failure says nothing about what the caller may see.
+    pub fn hides(&self) -> bool {
+        matches!(
+            self,
+            Self::TableNotFound { .. } | Self::NamespaceNotFound(_) | Self::Forbidden(_)
+        )
+    }
+
     /// HTTP status and problem type slug.
     pub fn problem(&self) -> (u16, &'static str) {
         match self {
@@ -125,7 +141,9 @@ impl Error {
             Self::Upstream(_) => (502, "catalog-unavailable"),
             Self::Engine(_) => (500, "engine"),
             Self::Metric { .. } => (422, "metric-query"),
+            Self::Busy(_) => (503, "busy"),
             Self::ChecksFailed(_) => (422, "checks-failed"),
+            Self::NotErased => (422, "not-erased"),
         }
     }
 
@@ -140,6 +158,7 @@ impl Error {
             "unauthorized" => "Not authenticated",
             "forbidden" => "Access refused",
             "budget-exceeded" => "Budget exceeded",
+            "busy" => "Server busy",
             "catalog-unavailable" => "Catalog unavailable",
             "metric-query" => "Invalid metric query",
             _ => "Query failed",

@@ -2,6 +2,8 @@
 title = "Security model"
 description = "What berglens guarantees and how: read-only access, per-caller identity, fail-closed Iceberg restrictions, query budgets, no printed secrets."
 weight = 32
+[extra]
+seo_title = "Security model: governed reads on Apache Iceberg"
 +++
 
 berglens sits between people (and agents) and data they may only partly see. These are the

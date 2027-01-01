@@ -698,8 +698,20 @@ async fn list_tables(
 
 /// Whether a statement asks what tables there are; only then is the catalog listed.
 fn lists_tables(sql: &str) -> bool {
-    let sql = sql.to_ascii_lowercase();
-    sql.contains("information_schema") || sql.trim_start().starts_with("show")
+    use datafusion::sql::sqlparser::{
+        dialect::GenericDialect,
+        tokenizer::{Token, Tokenizer},
+    };
+    if sql.to_ascii_lowercase().contains("information_schema") {
+        return true;
+    }
+    // Comments are whitespace to the tokenizer.
+    let tokens = Tokenizer::new(&GenericDialect {}, sql).tokenize();
+    tokens.is_ok_and(|t| {
+        t.iter()
+            .find(|t| !matches!(t, Token::Whitespace(_)))
+            .is_some_and(|t| matches!(t, Token::Word(w) if w.value.eq_ignore_ascii_case("show")))
+    })
 }
 
 fn is_read_only_refusal(msg: &str) -> bool {

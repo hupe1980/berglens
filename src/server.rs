@@ -87,16 +87,18 @@ impl AppState {
         let lens = Lens::new(cfg)?;
         cfg.mcp.validate(lens.identity().mode())?;
         let models = Models::load(&cfg.metrics.models)?;
-        let servers = cfg.mcp.effective(lens.identity().mode());
-        for srv in &servers {
-            for m in &srv.models {
-                if models.get(Some(m)).is_err() {
-                    return Err(Error::Config(format!(
-                        "mcp server {}: no model named {m}",
-                        srv.name
-                    )));
-                }
-            }
+        let servers: Vec<Arc<McpServer>> = cfg
+            .mcp
+            .effective(lens.identity().mode())
+            .into_iter()
+            .map(Arc::new)
+            .collect();
+        check_models(&servers, &models)?;
+        if cfg.quality.interval.is_some_and(|d| d.is_zero()) {
+            return Err(Error::Config(
+                "quality.interval must be longer than 0s; leave it out to check on request only"
+                    .into(),
+            ));
         }
         Ok(Self {
             lens,
@@ -105,7 +107,7 @@ impl AppState {
                 contracts: crate::quality::Contracts::load(&cfg.quality.contracts)?,
                 products: crate::products::Products::load(&cfg.quality.products)?,
             })),
-            mcp_servers: Arc::new(servers.into_iter().map(Arc::new).collect()),
+            mcp_servers: Arc::new(servers),
             sources: Arc::new([
                 cfg.metrics.models.clone(),
                 cfg.quality.contracts.clone(),
@@ -138,6 +140,9 @@ impl AppState {
             let (scheme, token) = v.split_once(' ')?;
             scheme.eq_ignore_ascii_case("bearer").then(|| token.trim())
         });
+        if let Some(theirs) = &corr.client_request_id {
+            tracing::info!(request_id = %corr.request_id, client_request_id = %theirs, "request");
+        }
         match self.lens.identity().for_request(bearer, &corr).await {
             Ok(c) => Ok((corr, c)),
             Err(e) => Err(Problem::new(e, &corr)),
@@ -145,13 +150,14 @@ impl AppState {
     }
 
     /// Of `tables` (`ns.table`), those `credential` can load — eight at a time. Used wherever a
-    /// listing would otherwise name a table the caller's catalog hides from them.
+    /// listing would otherwise name a table the caller's catalog hides from them. A catalog that
+    /// does not answer is an error, not a table nobody may see.
     pub async fn loadable(
         &self,
         credential: &CatalogCredential,
         corr: &Correlation,
         tables: Vec<String>,
-    ) -> Vec<String> {
+    ) -> Result<Vec<String>> {
         let mut out = Vec::new();
         for chunk in tables.chunks(8) {
             let loads = futures::future::join_all(chunk.iter().map(|t| {
@@ -159,52 +165,18 @@ impl AppState {
                 let ns: Vec<String> = ns.split('.').map(str::to_string).collect();
                 let (cred, corr) = (credential.clone(), corr.clone());
                 let name = name.to_string();
-                async move { self.lens.load_table(cred, corr, &ns, &name).await.is_ok() }
+                async move { self.lens.load_table(cred, corr, &ns, &name).await }
             }))
             .await;
-            out.extend(
-                chunk
-                    .iter()
-                    .zip(loads)
-                    .filter(|(_, ok)| *ok)
-                    .map(|(t, _)| t.clone()),
-            );
+            for (t, loaded) in chunk.iter().zip(loads) {
+                match loaded {
+                    Ok(_) => out.push(t.clone()),
+                    Err(e) if e.hides() || matches!(e, Error::Restriction { .. }) => {}
+                    Err(e) => return Err(e),
+                }
+            }
         }
-        out
-    }
-
-    /// A product as shown: its text, owners and output ports, with only `visible` tables.
-    pub fn product_json(
-        &self,
-        p: &crate::products::Product,
-        visible: &std::collections::HashSet<String>,
-    ) -> Value {
-        let defs = self.defs.get();
-        let contracts = &defs.contracts;
-        let ports: Vec<Value> = p
-            .resolve(contracts)
-            .into_iter()
-            .map(|mut r| {
-                r.tables.retain(|t| visible.contains(t));
-                json!(r)
-            })
-            .collect();
-        json!({
-            "id": p.id,
-            "name": p.name.clone().unwrap_or_else(|| p.id.clone()),
-            "version": p.version,
-            "status": p.status,
-            "domain": p.domain,
-            "type": p.kind_of,
-            "description": p.description,
-            "tags": p.tags,
-            "owners": p.owners(),
-            "team": p.team,
-            "support": p.support,
-            "input_ports": p.input_ports,
-            "output_ports": ports,
-            "alerts": !p.alert_urls().is_empty(),
-        })
+        Ok(out)
     }
 
     /// Products as `product_json`, tables filtered by what `credential` can load.
@@ -213,7 +185,7 @@ impl AppState {
         credential: &CatalogCredential,
         corr: &Correlation,
         only: Option<&str>,
-    ) -> Vec<Value> {
+    ) -> Result<Vec<Value>> {
         let defs = self.defs.get();
         let (products, contracts) = (&defs.products, &defs.contracts);
         let chosen: Vec<&crate::products::Product> = products
@@ -226,32 +198,30 @@ impl AppState {
         tables.dedup();
         let visible: std::collections::HashSet<String> = self
             .loadable(credential, corr, tables)
-            .await
+            .await?
             .into_iter()
             .collect();
-        chosen
+        Ok(chosen
             .iter()
-            .map(|p| self.product_json(p, &visible))
-            .collect()
+            .map(|p| product_json(p, contracts, &visible))
+            .collect())
     }
 
-    /// After a check run: its lineage events, then notices to the owners of failing tables. The
-    /// notices go out in the background, so a slow receiver never holds the caller or a slot; the
-    /// handle yields how many have not arrived.
-    pub async fn report(
+    /// After a check run: its lineage events, and notices to the owners of failing tables. What
+    /// goes over the network goes in the background, so a slow receiver never holds the caller or a
+    /// slot; the handle yields how many notices have not arrived.
+    pub fn report(
         &self,
         reports: &[crate::quality::TableReport],
     ) -> tokio::task::JoinHandle<usize> {
         crate::telemetry::record_reports(reports);
-        self.sinks
-            .emit(reports, self.lens.catalog().base().as_str())
-            .await;
+        let base = self.lens.catalog().base().as_str();
+        let (sinks, events) = (self.sinks.clone(), self.sinks.record(reports, base));
         // One definitions snapshot for the whole report.
         let (alerts, defs, reports) = (self.alerts.clone(), self.defs.get(), reports.to_vec());
         tokio::spawn(async move {
-            alerts
-                .notify(&reports, &defs.products, &defs.contracts)
-                .await
+            let notices = alerts.notify(&reports, &defs.products, &defs.contracts);
+            tokio::join!(notices, sinks.send(&events)).0
         })
     }
 
@@ -260,9 +230,41 @@ impl AppState {
         let t = self.lens.budget().timeout;
         match tokio::time::timeout(t, self.slots.clone().acquire_owned()).await {
             Ok(Ok(p)) => Ok(p),
-            _ => Err(Error::Budget(crate::error::BudgetExceeded::Time(t))),
+            _ => Err(Error::Busy(t)),
         }
     }
+}
+
+/// A product as shown: its text, owners and output ports, with only `visible` tables.
+fn product_json(
+    p: &crate::products::Product,
+    contracts: &crate::quality::Contracts,
+    visible: &std::collections::HashSet<String>,
+) -> Value {
+    let ports: Vec<Value> = p
+        .resolve(contracts)
+        .into_iter()
+        .map(|mut r| {
+            r.tables.retain(|t| visible.contains(t));
+            json!(r)
+        })
+        .collect();
+    json!({
+        "id": p.id,
+        "name": p.name.clone().unwrap_or_else(|| p.id.clone()),
+        "version": p.version,
+        "status": p.status,
+        "domain": p.domain,
+        "type": p.kind_of,
+        "description": p.description,
+        "tags": p.tags,
+        "owners": p.owners(),
+        "team": p.team,
+        "support": p.support,
+        "input_ports": p.input_ports,
+        "output_ports": ports,
+        "alerts": !p.alert_urls().is_empty(),
+    })
 }
 
 /// Reload models, contracts and products when their files change, polling every `every`. All load
@@ -292,7 +294,7 @@ pub async fn watch_definitions(s: AppState, every: std::time::Duration) {
         }
         last = now;
         match (
-            Models::load(models),
+            Models::load(models).and_then(|m| check_models(&s.mcp_servers, &m).map(|()| m)),
             crate::quality::Contracts::load(contracts),
             crate::products::Products::load(products),
         ) {
@@ -302,7 +304,7 @@ pub async fn watch_definitions(s: AppState, every: std::time::Duration) {
                     .targets(None, None)
                     .into_iter()
                     .map(|(c, _, ns, t)| {
-                        let id = c.id.clone().or_else(|| c.name.clone()).unwrap_or_default();
+                        let id = c.id.clone();
                         (format!("{}.{t}", ns.join(".")), id)
                     })
                     .collect();
@@ -323,6 +325,19 @@ pub async fn watch_definitions(s: AppState, every: std::time::Duration) {
             }
         }
     }
+}
+
+/// Every model an MCP server names exists.
+fn check_models(servers: &[Arc<McpServer>], models: &Models) -> Result<()> {
+    for srv in servers {
+        if let Some(m) = srv.models.iter().find(|m| models.get(Some(m)).is_err()) {
+            return Err(Error::Config(format!(
+                "mcp server {}: no model named {m}",
+                srv.name
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Refuse to expose a lens on a public address without a deliberate identity choice.
@@ -430,11 +445,8 @@ fn base_url(s: &AppState, headers: &HeaderMap) -> String {
 /// RFC 9728 protected-resource metadata for one MCP server.
 fn protected_resource(s: &AppState, headers: &HeaderMap, srv: &McpServer) -> Response {
     let base = base_url(s, headers);
-    let mut scopes = vec![
-        srv.scope
-            .clone()
-            .unwrap_or_else(|| "berglens:metrics".into()),
-    ];
+    // Only scopes that are checked.
+    let mut scopes: Vec<String> = srv.scope.iter().cloned().collect();
     if srv.has(ToolGroup::Sql) {
         scopes.push(SQL_SCOPE.into());
     }
@@ -726,14 +738,18 @@ async fn quality_last_publishable(
 /// Every data product, with the tables behind its ports that the caller can load.
 async fn products_list(State(s): State<AppState>, c: Caller) -> Answer {
     let _slot = c.slot(&s).await?;
-    let products = s.products_json(&c.cred, &c.corr, None).await;
+    let products = s
+        .products_json(&c.cred, &c.corr, None)
+        .await
+        .map_err(|e| c.problem(e))?;
     c.json(Ok(json!({ "products": products })))
 }
 
 /// One data product.
 async fn product_one(State(s): State<AppState>, c: Caller, Path(id): Path<String>) -> Answer {
     let _slot = c.slot(&s).await?;
-    match s.products_json(&c.cred, &c.corr, Some(&id)).await.pop() {
+    let found = s.products_json(&c.cred, &c.corr, Some(&id)).await;
+    match found.map_err(|e| c.problem(e))?.pop() {
         Some(p) => c.json(Ok(p)),
         None => Err(Problem::refusal(
             StatusCode::NOT_FOUND,
@@ -804,12 +820,19 @@ async fn table_facts(
     let pick = |k: &str| props.get(k).cloned();
     let full = t.display_name();
     let contracts: Vec<Value> = s
-        .defs.get().contracts
+        .defs
+        .get()
+        .contracts
         .targets(None, Some(&full))
         .into_iter()
         .map(|(c, o, _, _)| {
-            let rules = o.quality.len() + c.checked_slas(o) + o.properties.iter().map(|p| p.quality.len() + usize::from(p.required) + usize::from(p.unique)).sum::<usize>();
-            json!({"id": c.id.clone().or_else(|| c.name.clone()), "version": c.version, "object": o.name, "rules": rules})
+            let rules = o.quality.len()
+                + c.checked_slas(o)
+                + o.properties
+                    .iter()
+                    .map(|p| p.quality.len() + usize::from(p.required) + usize::from(p.unique))
+                    .sum::<usize>();
+            json!({"id": c.id, "version": c.version, "object": o.name, "rules": rules})
         })
         .collect();
     let owner = pick("owner").or_else(|| pick("comment.owner"));
@@ -911,7 +934,7 @@ fn recent_lineage(path: &std::path::Path, table: &str, n: usize) -> Vec<Value> {
         })
         .take(n)
         .map(|e| {
-            let assertions = e["inputs"][0]["facets"]["dataQualityAssertions"]["assertions"]
+            let assertions = e["inputs"][0]["inputFacets"]["dataQualityAssertions"]["assertions"]
                 .as_array()
                 .cloned()
                 .unwrap_or_default();
@@ -922,7 +945,7 @@ fn recent_lineage(path: &std::path::Path, table: &str, n: usize) -> Vec<Value> {
                 "run": e["run"]["runId"],
                 "version": e["inputs"][0]["facets"]["version"]["datasetVersion"],
                 "passed": assertions.iter().filter(|a| a["success"] == true).count(),
-                "failed": assertions.iter().filter(|a| a["success"] == false).count(),
+                "failed": assertions.iter().filter(|a| a["status"] == "fail").count(),
             })
         })
         .collect()
@@ -948,7 +971,8 @@ async fn run_checks(
         )
         .await
         .map_err(|e| c.problem(e))?;
-    s.report(&reports).await;
+    // Nobody waits for the notices.
+    drop(s.report(&reports));
     Ok(reports)
 }
 
@@ -958,8 +982,15 @@ async fn quality_check(
     Body(q): Body<CheckRequest>,
 ) -> Answer {
     let (contract, table) = (q.contract.as_deref(), q.table.as_deref());
-    let reports = run_checks(&s, &c, contract, table, q.reference.as_deref()).await?;
-    c.json(Ok(json!({ "reports": reports })))
+    let mut reports = run_checks(&s, &c, contract, table, q.reference.as_deref()).await?;
+    let all = reports.len();
+    // A table the caller named is answered; others the catalog hides from them are only counted.
+    if table.is_none() {
+        reports.retain(|r| !r.hidden);
+    }
+    c.json(Ok(
+        json!({ "hidden": all - reports.len(), "reports": reports }),
+    ))
 }
 
 /// Is the table's current snapshot — or the snapshot of `ref`, for write-audit-publish —
@@ -991,8 +1022,16 @@ pub fn verdict_json(
         "table": table,
         "ref": reference,
         "snapshot_id": reports.first().and_then(|r| r.snapshot_id).map(|s| s.to_string()),
+        "table_uuid": reports.iter().find_map(|r| r.table_uuid.as_ref()),
+        "coverage": reports.iter().map(|r| r.coverage).min(),
         "publishable": failed.is_empty(),
         "failed": failed,
+        "skipped": reports
+            .iter()
+            .flat_map(|r| &r.results)
+            .filter(|x| x.status == Status::Skipped)
+            .map(|x| &x.rule)
+            .collect::<Vec<_>>(),
         "contracts": reports.iter().map(|r| &r.contract).collect::<Vec<_>>(),
     })
 }
@@ -1054,7 +1093,7 @@ pub async fn schedule_checks(s: AppState, every: std::time::Duration) {
                 .await
             {
                 Ok(reports) => {
-                    let missing = s.report(&reports).await.await.unwrap_or(1);
+                    let missing = s.report(&reports).await.unwrap_or(1);
                     let again = reports.iter().flat_map(|r| &r.results).any(|x| x.retry);
                     if missing == 0 && !again {
                         last.insert(name, snap);

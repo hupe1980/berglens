@@ -4,6 +4,8 @@ description = "Query, govern and check Apache Iceberg tables with berglens: SQL,
 sort_by = "weight"
 template = "docs-section.html"
 page_template = "docs-page.html"
+[extra]
+seo_title = "Docs: query and govern Apache Iceberg"
 +++
 
 berglens is a read-only query layer over any Apache Iceberg REST catalog. It answers SQL and metric

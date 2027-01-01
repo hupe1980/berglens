@@ -607,3 +607,186 @@ async fn a_filter_on_a_defaulted_column_keeps_its_rows() {
         );
     }
 }
+
+/// Columns are found by field id, also when a rename and a reorder leave the types in place.
+#[tokio::test]
+async fn ids_survive_a_rename_with_a_reorder() {
+    let lake = Lake::new().await;
+    lake.evolve("sales", "events", |f| {
+        f[1]["name"] = json!("category");
+        let note = f.remove(3);
+        f.insert(1, note);
+    });
+    let sql = "select id, note, category from sales.events where id = 2";
+    for p in both() {
+        lake.policy("", p.clone());
+        assert_eq!(rows(&lake, sql).await, ["2|x|b"]);
+        lake.policy(
+            "",
+            Policy {
+                restrictions: Some(json!({"required-column-projections":
+                    [{"field-id": 2, "action": "replace-with-null"}]})),
+                ..p
+            },
+        );
+        assert_eq!(rows(&lake, sql).await, ["2|x|"]);
+    }
+}
+
+/// Page indexes the reader cannot read are not consulted.
+#[tokio::test]
+async fn null_checks_work_on_every_type() {
+    use arrow::array::{BinaryArray, FixedSizeBinaryArray};
+    let lake = Lake::new().await;
+    let uuid = FixedSizeBinaryArray::try_from_iter([[1u8; 16], [2; 16]].into_iter()).unwrap();
+    let raw = BinaryArray::from(vec![Some(&[0xffu8, 0xfe][..]), None]);
+    let file = batch(vec![
+        (
+            fid(Field::new("u", DataType::FixedSizeBinary(16), true), 1),
+            Arc::new(uuid) as ArrayRef,
+        ),
+        (fid(Field::new("b", DataType::Binary, true), 2), {
+            Arc::new(raw) as ArrayRef
+        }),
+    ]);
+    let optional = |id, name: &str, t| NestedField::optional(id, name, Type::Primitive(t));
+    lake.add_table(
+        "odd",
+        schema(vec![
+            optional(1, "u", PrimitiveType::Uuid),
+            optional(2, "b", PrimitiveType::Binary),
+        ]),
+        None,
+        vec![(file, Struct::empty())],
+        WriterProperties::default(),
+    )
+    .await;
+    for (filter, n) in [("u is not null", "2"), ("b is null", "1")] {
+        let sql = format!("select count(*) from sales.odd where {filter}");
+        assert_eq!(rows(&lake, &sql).await, [n], "{filter}");
+    }
+}
+
+/// A literal that does not fit its column would be rounded, and show rows the policy hides.
+#[tokio::test]
+async fn policies_are_applied_as_written_or_not_at_all() {
+    let lake = Lake::new().await;
+    let filter = |id: i64, right: Value| Policy {
+        restrictions: Some(json!({"required-row-filter":
+            {"type": "gt-eq", "left": {"type": "reference", "id": id}, "right": right}})),
+        ..Default::default()
+    };
+    let sql = "select count(*) from sales.events";
+    lake.policy("", filter(1, json!(2)));
+    assert!(run(&lake, sql).await.is_ok());
+    for (id, right) in [
+        (1, json!(1.5)),
+        (1, json!("1.5")),
+        (4_294_967_297, json!(2)),
+    ] {
+        lake.policy("", filter(id, right.clone()));
+        assert!(run(&lake, sql).await.is_err(), "{id} {right}");
+    }
+    lake.policy(
+        "",
+        Policy {
+            restrictions: Some(json!({"required-column-projections":
+                [{"field-id": 4_294_967_298i64, "action": "replace-with-null"}]})),
+            ..Default::default()
+        },
+    );
+    assert!(run(&lake, sql).await.is_err());
+}
+
+/// An equality delete on a partition column the file does not store: the reader would take the
+/// value for NULL and keep the deleted row.
+#[tokio::test]
+async fn deletes_that_cannot_be_applied_fail_the_query() {
+    let lake = Lake::new().await;
+    parted(&lake).await;
+    let delete = |ids: Value, file: &(String, u64)| Policy {
+        server_planning: true,
+        position_delete: Some(file.clone()),
+        delete_extra: Some(json!({"content": "equality-deletes", "equality-ids": ids})),
+        ..Default::default()
+    };
+    let sql = "select id from sales.parted";
+    let all = rows(&lake, sql).await;
+    let id = batch(vec![longs("id", Some(1), &[1])]);
+    let by_id = lake.write_parquet("by-id", &id);
+    lake.policy("", delete(json!([1]), &by_id));
+    assert_eq!(rows(&lake, sql).await.len(), all.len() - 1);
+    let day = batch(vec![longs("day", Some(2), &[10])]);
+    let by_day = lake.write_parquet("by-day", &day);
+    lake.policy("", delete(json!([2]), &by_day));
+    let e = run(&lake, sql).await.unwrap_err().to_string();
+    assert!(e.contains("deletes cannot be applied"), "{e}");
+    lake.policy("", delete(json!(null), &by_id));
+    let e = run(&lake, sql).await.unwrap_err().to_string();
+    assert!(e.contains("without equality-ids"), "{e}");
+}
+
+/// A restriction on a field inside a column needs that field's id or name in the file.
+#[tokio::test]
+async fn nested_restrictions_are_matched_or_refused() {
+    use arrow::array::StructArray;
+    let lake = Lake::new().await;
+    let inner = Field::new("country", DataType::Int64, true);
+    let person = StructArray::from(vec![(
+        Arc::new(inner.clone()),
+        Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef,
+    )]);
+    let file = batch(vec![
+        longs("id", None, &[1, 2]),
+        (
+            Field::new("person", DataType::Struct(vec![inner].into()), true),
+            Arc::new(person),
+        ),
+    ]);
+    let person = Type::Struct(iceberg::spec::StructType::new(vec![Arc::new(
+        NestedField::optional(3, "country", Type::Primitive(PrimitiveType::Long)),
+    )]));
+    lake.add_table(
+        "people",
+        schema(vec![
+            long(1, "id"),
+            NestedField::optional(2, "person", person),
+        ]),
+        None,
+        vec![(file, Struct::empty())],
+        WriterProperties::default(),
+    )
+    .await;
+    lake.edit_metadata("sales", "people", |md| {
+        md["properties"]["schema.name-mapping.default"] = json!(
+            json!([{"field-id": 1, "names": ["id"]}, {"field-id": 2, "names": ["person"],
+                "fields": [{"field-id": 3, "names": ["country"]}]}])
+            .to_string()
+        );
+    });
+    for p in both() {
+        lake.policy(
+            "",
+            Policy {
+                restrictions: Some(json!({"required-row-filter":
+                    {"type": "not-eq", "left": {"type": "reference", "id": 3}, "right": 1}})),
+                ..p
+            },
+        );
+        let e = run(&lake, "select id from sales.people").await;
+        let e = e.map(|o| o.provenance.rows).unwrap_err().to_string();
+        assert!(e.contains("a field inside a column"), "{e}");
+    }
+}
+
+#[tokio::test]
+async fn show_tables_works_behind_a_comment() {
+    let lake = Lake::new().await;
+    for sql in [
+        "show tables",
+        "/* all */ show tables",
+        "-- all\nSHOW TABLES",
+    ] {
+        assert!(!rows(&lake, sql).await.is_empty(), "{sql}");
+    }
+}

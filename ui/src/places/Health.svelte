@@ -8,6 +8,7 @@
   import { plural } from "../lib/format";
 
   let reports = $state<Report[] | null>(null);
+  let hidden = $state(0);
   let failure = $state<string | null>(null);
   let noContracts = $state(false);
   let busy = $state(false);
@@ -18,7 +19,9 @@
     busy = true;
     failure = null;
     try {
-      reports = byUrgency((await post<{ reports: Report[] }>("/v1/quality/check", {})).reports);
+      const answer = await post<{ reports: Report[]; hidden: number }>("/v1/quality/check", {});
+      reports = byUrgency(answer.reports);
+      hidden = answer.hidden;
       checkedAt = new Date();
     } catch (e) {
       noContracts = e instanceof ApiError && /no data contracts/i.test(e.message);
@@ -40,11 +43,14 @@
 
   {#if reports}
     <div class="summary" aria-live="polite">
-      {#if broken}
+      {#if !reports.length}
+        <span class="state denied"><Symbol name="lock" size={12} />no contracted table is visible to you</span>
+      {:else if broken}
         <span class="state denied"><Symbol name="xmark" size={12} />{plural(broken, "table")} not publishable</span>
       {:else}
         <span class="state allowed"><Symbol name="check" size={12} />all {plural(reports.length, "table")} publishable</span>
       {/if}
+      {#if hidden}<span class="chip"><Symbol name="lock" size={12} />{plural(hidden, "more table")} not visible to you</span>{/if}
       <span class="muted">{plural(reports.length, "table")} · checked {checkedAt?.toLocaleTimeString()}</span>
       <button class="btn" onclick={run} disabled={busy}><Symbol name="restore" size={14} />{busy ? "Checking…" : "Check again"}</button>
     </div>
@@ -72,7 +78,7 @@
             {#if r.publishable}<span class="state allowed"><Symbol name="check" size={12} />publishable</span>{:else}<span class="state denied"><Symbol name="xmark" size={12} />not publishable</span>{/if}
             <a class="mono name" href={`#/table/${encodeURIComponent(r.table)}`}>{r.table}</a>
             <span class="chip mono">{r.contract}</span>
-            {#if r.restricted}<span class="chip"><Symbol name="lock" size={12} />your rows</span>{/if}
+            {#if r.coverage === "restricted"}<span class="chip"><Symbol name="lock" size={12} />your rows</span>{/if}
           </div>
           <div class="signals">
             {#if f}<span class={`state ${f.ok ? "" : "denied"}`}><Symbol name="clock" size={12} />{f.text}</span>{/if}

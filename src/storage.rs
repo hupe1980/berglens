@@ -230,7 +230,7 @@ impl PlanStorage {
         }
         let url = url::Url::parse(path)
             .map_err(|e| err(format!("bad file URL {}: {e}", display_location(path))))?;
-        if url.scheme() == "http" && !crate::config::is_loopback(&url) {
+        if url.scheme() == "http" && !(a.allow_local && crate::config::is_loopback(&url)) {
             return Err(err(format!(
                 "refusing plain-http file URL {}",
                 display_location(path)
@@ -524,5 +524,13 @@ mod tests {
             io.new_input("http://169.254.169.254/latest/meta-data")
                 .is_err()
         );
+        // This host is reachable over plain http only when the catalog runs on it too.
+        let on_this_host = "http://127.0.0.1:1/x";
+        assert!(io.new_input(on_this_host).is_err());
+        let (io, _) = file_io(Access {
+            allow_local: true,
+            ..Default::default()
+        });
+        assert!(io.new_input(on_this_host).is_ok());
     }
 }

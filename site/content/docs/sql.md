@@ -56,7 +56,8 @@ files, row groups and pages that cannot match: a top-level column compared with 
 exact type, `IN`, `IS [NOT] NULL`, `LIKE 'prefix%'`, combined with `AND`, `OR`, `NOT`. Every filter
 still runs on each row read. Some columns skip less, because skipping could lose rows:
 
-- timestamps and the sources of identity partitions skip files, not row groups or pages
+- timestamps, decimals, UUIDs, binary columns and the sources of identity partitions skip files, not row
+  groups or pages
 - columns with an initial default, or whose type has changed, skip nothing
 
 `EXPLAIN` shows `pruned`; `files` and `bytes` in the provenance show the saving.

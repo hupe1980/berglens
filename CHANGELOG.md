@@ -4,6 +4,54 @@ Notable changes to berglens. The format follows [Keep a Changelog](https://keepa
 and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before 1.0, a
 minor version may break.
 
+## [0.3.0] — 2027-01-01
+
+**Security: upgrade if your catalog returns column masks.** A mask could land on the wrong column. On a
+table whose columns had been renamed and reordered, older files were matched by position instead of
+field id, and the protected values were readable under another name. 0.1.0 and 0.2.0 are affected.
+
+### Breaking
+
+- **Contracts:** `id` and `version` are required and may not repeat. `check --contract` takes the id. A
+  `sql` rule names its table as `{object}` or `{table}` and returns exactly one value.
+- **Reports and verdicts:** `coverage` (`none`, `restricted`, `table`) replaces `restricted`.
+- **Products:** `contract_status` replaces `contract_loaded` on output ports.
+- **Metrics:** a dataset metric that is not one value per group stops the model load. SQL with measures
+  refuses clauses it used to ignore: modifiers on `AGG()`, pipe operators, column lists and
+  `TABLESAMPLE` on model relations, a nested `WITH` reusing an outer name, more than 64 grouping sets.
+- **OpenLineage:** `dataQualityAssertions` (facet 1-2-0) moves to `inputFacets`, with a `status` for every
+  rule. The table page no longer counts the results of runs recorded before.
+- **HTTP:** a full server answers `503` instead of `408`. A check of every contract leaves out tables the
+  catalog hides from the caller and counts them in `hidden`.
+- **Storage:** plain `http` locations are read only on loopback, with a loopback catalog.
+- **Library:** `AppState::loadable` and `products_json` return a `Result`, `report` is not `async`,
+  `product_json` and `Sinks::enabled` are gone, and `Error` has `Busy` and `NotErased`.
+
+### Added
+
+- **Proof that certain rules passed:** `evidence::Requirement` verifies a report for named rules of one
+  contract version on one snapshot, and lists every gap.
+- Reports and verdicts carry the table's UUID; verdicts list skipped rules.
+- Output ports resolve their contract by `version`.
+
+### Fixed
+
+- **Restrictions:** filter values that do not fit the column, and nested restrictions or equality deletes
+  that do not match a file, fail the query.
+- **Queries** with a filter on a UUID or binary column could fail.
+- **Measures in SQL:** `GROUP BY` takes aliases, bare and qualified names; rolled-up columns are `NULL`
+  inside expressions; correlated measures may be dates or booleans; a large `CUBE` no longer ends the
+  process. Measures of one relation share one pass over the data.
+- **Identity:** issuers ending in a slash work. A provider that refuses berglens's own client gives `502`,
+  not `401`.
+- **Outages:** a catalog that does not answer is an error, not an empty list.
+- **MCP:** a hidden table gets the same answer as one that does not exist.
+- **Flight SQL:** a client that stops reading loses its slot at the deadline; waiting for a slot ends.
+- **Checks:** slow lineage receivers hold nobody. Publishing a failing branch sends its own notice.
+- **Server:** `quality.interval = "0s"` is refused; a reload that removes a model an MCP server names keeps
+  the previous one.
+- **Erasure:** files that cannot be read count as not erased.
+
 ## [0.2.0] — 2026-12-26
 
 0.1.0 could give wrong answers without an error. Upgrade, above all where tables carry read
@@ -93,5 +141,6 @@ The first release: a read-only lens over any Iceberg REST catalog.
 - **Distribution:** static Linux binaries (x86_64, arm64), macOS arm64, `brew install
   hupe1980/tap/berglens`, `ghcr.io/hupe1980/berglens`, `cargo install berglens`.
 
+[0.3.0]: https://github.com/hupe1980/berglens/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/hupe1980/berglens/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/hupe1980/berglens/releases/tag/v0.1.0

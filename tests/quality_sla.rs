@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use berglens::config::{Config, IdentityMode};
-use berglens::quality::{Contracts, RuleResult, Status, TableReport};
+use berglens::quality::{Contracts, Coverage, RuleResult, Source, Status, TableReport};
 use berglens::secret::Secret;
 use berglens::server::AppState;
 use berglens::session::Lens;
@@ -22,6 +22,7 @@ const CONTRACT: &str = r#"
 apiVersion: v3.2.0
 kind: DataContract
 id: events-sla
+version: 1.0.0
 servers:
   - {server: lake, type: iceberg, namespace: sales}
 schema:
@@ -77,7 +78,7 @@ async fn freshness_frequency_and_retention() {
     let commit = r["fresh.commit"];
     assert_eq!(
         (commit.status, commit.source, commit.unit.as_deref()),
-        (Status::Passed, "metadata", Some("h"))
+        (Status::Passed, Source::Metadata, Some("h"))
     );
     assert!(commit.actual.unwrap() < 0.1, "just committed: {commit:?}");
     assert_eq!(commit.expected, "≤ 1 h");
@@ -86,7 +87,7 @@ async fn freshness_frequency_and_retention() {
 
     // The newest `day` is in January 2026: older than a day, younger than a century.
     let data = r["fresh.data"];
-    assert_eq!((data.status, data.source), (Status::Failed, "scan"));
+    assert_eq!((data.status, data.source), (Status::Failed, Source::Scan));
     assert!(data.actual.unwrap() > 300.0, "{data:?}");
     assert_eq!(data.property.as_deref(), Some("day"));
     assert_eq!(r["fresh.data.loose"].status, Status::Passed);
@@ -124,7 +125,7 @@ async fn volume_change_from_the_parent_snapshot() {
     let r = by_rule(&main[0]);
     assert_eq!(
         (r["volume"].actual, r["volume"].status, r["volume"].source),
-        (Some(100.0), Status::Failed, "metadata")
+        (Some(100.0), Status::Failed, Source::Metadata)
     );
     assert_eq!(r["volume"].unit.as_deref(), Some("percent"));
     assert_eq!(r["volume.rows"].actual, Some(3.0));
@@ -164,11 +165,11 @@ async fn volume_change_counts_only_the_callers_rows() {
     // kind = 'a': two rows on main and its parent, three on audit.
     let main = check(&c, Some("analyst"), None).await;
     let rows = by_rule(&main[0])["volume.rows"];
-    assert_eq!((rows.actual, rows.source), (Some(0.0), "scan"));
+    assert_eq!((rows.actual, rows.source), (Some(0.0), Source::Scan));
     let audit = check(&c, Some("analyst"), Some("audit")).await;
     let rows = by_rule(&audit[0])["volume.rows"];
-    assert_eq!((rows.actual, rows.source), (Some(1.0), "scan"));
-    assert!(audit[0].restricted);
+    assert_eq!((rows.actual, rows.source), (Some(1.0), Source::Scan));
+    assert_eq!(audit[0].coverage, Coverage::Restricted);
 }
 
 /// Nothing that cannot be measured passes.
@@ -183,6 +184,7 @@ async fn unmeasurable_rules_are_errors() {
 apiVersion: v3.2.0
 kind: DataContract
 id: broken
+version: 1.0.0
 servers:
   - {server: lake, type: iceberg, namespace: sales}
 schema:
@@ -322,6 +324,7 @@ async fn rules_do_not_judge_masked_values() {
 apiVersion: v3.1.0
 kind: DataContract
 id: masks
+version: 1.0.0
 servers:
   - {server: lake, type: iceberg, namespace: sales}
 schema:
@@ -381,6 +384,7 @@ async fn data_from_the_future_is_not_fresh() {
 apiVersion: v3.2.0
 kind: DataContract
 id: future
+version: 1.0.0
 servers:
   - {server: lake, type: iceberg, namespace: sales}
 schema:

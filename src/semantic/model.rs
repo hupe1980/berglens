@@ -447,7 +447,14 @@ impl Model {
                         d.name, m.name
                     )
                 })?;
-                expr::parse(sql).map_err(|e| format!("metric {}.{}: {e}", d.name, m.name))?;
+                let e =
+                    expr::parse(sql).map_err(|e| format!("metric {}.{}: {e}", d.name, m.name))?;
+                if expr::has_unaggregated_reference(&e) || expr::has_window(&e) {
+                    return Err(format!(
+                        "metric {}.{}: {sql} is not one value per group: aggregate every column, without OVER",
+                        d.name, m.name
+                    ));
+                }
             }
         }
         let mut model_names = HashSet::new();

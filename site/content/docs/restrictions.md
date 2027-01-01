@@ -46,8 +46,8 @@ does the batch move on. Because of where that is:
   pushed below the scan, nor sent to the catalog. The catalog's own row filter does skip files.
 - **A filter keeps a row only when it is true.** Comparisons follow Iceberg, where a missing value is
   different from every value: `region != 'EU'` keeps rows without a region, `region = 'EU'` does not.
-- **Columns by field id.** Renaming a column moves neither the filter nor the mask. A file written
-  without field ids is refused unless the table has a name mapping.
+- **Columns by field id.** Renaming or moving a column moves neither the filter nor the mask, also in files
+  written before. A file written without field ids is refused unless the table has a name mapping.
 - **Every snapshot.** Reading a branch, tag or old snapshot (`"orders@audit"`) applies the same
   restrictions, and shows the table's current columns: under their current names, without columns
   dropped since. The catalog's masks say nothing about a dropped column, so it stays out of reach.
@@ -61,11 +61,11 @@ does the batch move on. Because of where that is:
 
 ## When berglens refuses
 
-The query fails, naming the table and the reason, when the restriction contains an unknown action
-or expression, a field the schema does not have, a duplicate field, a mask on a map key, masks on a
-struct and a field inside it, `replace-with-null` on a required column, an action on a type it does
-not apply to, or a filter or mask inside a list or map. Refusing is the specification's rule: a
-partial answer would be a disclosure.
+The query fails, naming the table and the reason, when the restriction contains an unknown action or
+expression, a filter value the column's type cannot hold, a field the schema does not have, a duplicate
+field, a mask on a map key, masks on a struct and a field inside it, `replace-with-null` on a required
+column, an action on a type it does not apply to, or a filter or mask inside a list or map. Refusing is
+the specification's rule: a partial answer would be a disclosure.
 
 ## Server-side planning
 

@@ -446,7 +446,7 @@ async fn check_table_gives_the_verdict_under_the_callers_identity() {
         .map(|f| f["rule"].as_str().unwrap())
         .collect();
     assert_eq!(failed, ["events.rows", "events.max_id"]);
-    assert_eq!(v["restricted"], false);
+    assert_eq!(v["coverage"], "table");
 
     // Sam's catalog shows only kind = 'a': the counts are Sam's.
     let sam = token(&lake.issuer(), AUDIENCE, "sam", 300);
@@ -462,7 +462,7 @@ async fn check_table_gives_the_verdict_under_the_callers_identity() {
     )
     .await;
     let v = &r["result"]["structuredContent"];
-    assert_eq!(v["restricted"], true, "{r}");
+    assert_eq!(v["coverage"], "restricted", "{r}");
     let rows = v["results"]
         .as_array()
         .unwrap()

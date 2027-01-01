@@ -6,10 +6,11 @@ weight = 23
 seo_title = "Data products (ODPS) for Apache Iceberg"
 +++
 
-A data product is what a team offers: a purpose, an owner, a place to ask, and the tables you can
-use. berglens reads products in the [Open Data Product Standard](https://github.com/bitol-io/open-data-product-standard)
-(ODPS 1.1) and joins them to your [data contracts](@/docs/quality.md): each output port names a
-contract by `contractId`, and the contract's schema objects are the tables.
+A data product is what a team offers: a purpose, an owner, a place to ask, and the tables you can use.
+berglens reads products in the [Open Data Product
+Standard](https://github.com/bitol-io/open-data-product-standard) (ODPS 1.1) and joins them to your
+[data contracts](@/docs/quality.md): each output port names a contract by `contractId`, and the
+contract's schema objects are the tables.
 
 ```yaml
 apiVersion: v1.1.0
@@ -27,7 +28,7 @@ team:
 support:
   - {channel: "#sales-data", url: "https://chat.example/sales-data", tool: slack}
 outputPorts:
-  - {name: orders, type: tables, contractId: orders-contract}
+  - {name: orders, type: tables, contractId: orders-contract, version: 1.2.0}
   - {name: events, type: tables, contractId: events-contract}
 ```
 
@@ -44,7 +45,14 @@ berglens products
 ```
 
 ODPS has no owner field: berglens shows the team members whose `role` is `owner`, or else the team's
-name. A port whose contract is not loaded is shown as such, not hidden. A file that is not a
+name.
+
+A port's `version` is the version of its contract. Each port says how the two meet, as
+`contract_status`: `matched`; `unversioned`, when the port names no version; `version-mismatch`, when
+that version is not loaded (the one that is loaded is shown beside it); `not-loaded`; or `none`, for a
+port without a contract.
+
+A file that is not a
 `DataProduct`, or that repeats a product id, stops the load. While serving, product files are
 re-read when they change, and a broken edit keeps the previous version.
 
@@ -67,10 +75,10 @@ managementPorts:
 The `text` line is what Slack and Teams incoming webhooks show. Every check path can send one: the
 CLI, the HTTP API, MCP `check_table` and the scheduler. To keep the channel useful:
 
-- **Once per failure.** A table's failing snapshot under a contract is announced once per
-  process, so a scheduler re-checking a still-broken table stays quiet. Another notice follows only when
-  a rule fails that none has named, for example after the contract changed. A notice your receiver did
-  not accept is sent again: the scheduler repeats the check at its next interval.
+- **Once per failure.** A failing snapshot is announced once per contract and process, and once more when
+  it failed on a branch and is then published to `main`. Another notice follows only when a rule fails
+  that none has named, for example after the contract changed. A notice your receiver did not accept is
+  sent again: the scheduler repeats the check at its next interval.
 - **Only the table's state.** A check run under read restrictions describes one caller's rows,
   not the table, so it never notifies.
 - **No data.** Rule results only, never sample values.
