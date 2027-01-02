@@ -7,7 +7,7 @@ import App from "./App.svelte";
 
 const provenance = {
   request_id: "01a2", trace_id: "t", identity: "exchange", subject: "ann",
-  tables: [{ table: "sales.orders", snapshot_id: 1, planning: "client", files: 1, bytes: 2048,
+  tables: [{ table: "sales.orders", table_uuid: "0f2f6c1e-5b0e-4c55-9d0e-3f1f0a7c9b21", snapshot_id: "1", planning: "client", files: 1, bytes: 2048,
     restrictions: { row_filter: true, row_filter_columns: ["region"], masks: [["email", "mask-alphanum"]] } }],
   rows: 2, truncated: false, row_limit: 10000, elapsed_ms: 12,
 };
@@ -16,7 +16,7 @@ const routes: Record<string, unknown> = {
   "/v1/metrics/query": { columns: [{ name: "region", type: "Utf8" }, { name: "total_revenue", type: "Float64" }], rows: [["EAST", 350], ["WEST", 300]], provenance, sql: "SELECT 1" },
   "/v1/tables": { tables: [{ namespace: ["sales"], name: "orders", restricted: true }] },
   "/v1/tables/sales/orders": {
-    table: "sales.orders", namespace: ["sales"], name: "orders", format_version: "V2", location: "s3://w/orders",
+    table: "sales.orders", table_uuid: "0f2f6c1e-5b0e-4c55-9d0e-3f1f0a7c9b21", namespace: ["sales"], name: "orders", format_version: "V2", location: "s3://w/orders",
     schema: [{ id: 1, name: "id", type: "long", required: true }, { id: 3, name: "email", type: "string", required: false }],
     snapshot: { id: 1, timestamp_ms: 0, operation: "append", summary: { "total-records": "10" } }, snapshots: 1, owner: "sales-eng",
     retention: { max_snapshot_age_ms: null, min_snapshots_to_keep: null, max_ref_age_ms: null }, planning: "client",
@@ -61,6 +61,7 @@ describe("accessibility", () => {
     const root = await at("#/ask?q=orders.total_revenue%20by%20customers.region");
     expect(root.textContent).toContain("EAST");
     expect(root.textContent).toContain("Policy applied");
+    expect(root.textContent).toContain("table 0f2f6c1e-5b0e-4c55-9d0e-3f1f0a7c9b21");
     expect(await violations(root)).toEqual([]);
   });
   it("tables", async () => {
@@ -72,6 +73,7 @@ describe("accessibility", () => {
     const root = await at("#/table/sales.orders");
     expect(root.textContent).toContain("orders-contract");
     expect(root.textContent).toContain("Erasure check");
+    expect(root.textContent).toContain("0f2f6c1e-5b0e-4c55-9d0e-3f1f0a7c9b21");
     expect(await violations(root)).toEqual([]);
   });
 });

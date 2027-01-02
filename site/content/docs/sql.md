@@ -9,6 +9,7 @@ seo_title = "Read-only SQL on Apache Iceberg"
 berglens runs SQL with [Apache DataFusion](https://datafusion.apache.org/) over the tables of one
 Iceberg REST catalog, addressed `namespace.table` (or `iceberg.namespace.table`). The dialect is
 DataFusion's, close to PostgreSQL. `information_schema` and `SHOW TABLES` list what you can see.
+Position deletes, equality deletes and deletion vectors are applied.
 
 ## Parameters
 
@@ -103,6 +104,7 @@ Every answer carries what the executed plan actually did — not what the SQL te
 | Field | Meaning |
 |---|---|
 | `tables[].table`, `snapshot_id` | each table read and the snapshot it was read at (ids are strings: they exceed 2⁵³) |
+| `tables[].table_uuid` | which table of that name: one dropped and created again has another UUID. Absent when a format v1 table has none |
 | `tables[].ref` | the branch or tag, when the query named one |
 | `tables[].restrictions` | whether rows were filtered (and on which columns), which columns were masked and how |
 | `tables[].planning` | `client` (berglens read the manifests) or `server` (the catalog planned the scan) |
@@ -111,4 +113,5 @@ Every answer carries what the executed plan actually did — not what the SQL te
 | `rows`, `truncated`, `row_limit`, `elapsed_ms` | the budget's view |
 | `request_id`, `trace_id` | joins this answer to the catalog's audit trail and your traces |
 
-Deletes are applied: position deletes, equality deletes and deletion vectors.
+To accept an answer only from the table you expect, compare `table_uuid` and `snapshot_id`. Scans that
+differ only in files and bytes share one entry; a table and a branch of it are two.

@@ -22,8 +22,8 @@ what it read. It never writes your tables.
   actions (Iceberg 1.12) are applied inside the scan; anything that cannot be applied is refused.
 - 🪪 **Reads as you.** Your catalog token, your SSO token exchanged for one (RFC 8693), or one
   service credential — never a shared superuser. Every catalog call carries a request id.
-- 🧾 **Shows its work.** The SQL that ran, the snapshots read and the restrictions applied, taken
-  from the executed plan.
+- 🧾 **Shows its work.** The SQL that ran, the tables and snapshots read and the restrictions
+  applied, taken from the executed plan.
 - 📊 **Metrics defined once.** [Apache Ossie](https://github.com/apache/ossie) semantics: the
   model's joins, no double counting, an error code instead of a guess. Verified answers say so.
 - 🧮 **Measures in SQL.** `SELECT c.region, AGG(o.revenue) FROM shop.customers c JOIN shop.orders o …`

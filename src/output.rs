@@ -283,6 +283,14 @@ pub fn footer(p: &Provenance, color: bool) -> String {
             None => t.table.clone(),
         };
         let mut line = format!(" {name} @ {snap}");
+        // Two tables of one name, one created while the query ran: only the UUID tells them apart.
+        if let Some(id) = &t.table_uuid
+            && p.tables
+                .iter()
+                .any(|o| o.table == t.table && o.table_uuid != t.table_uuid)
+        {
+            line.push_str(&format!(" ({id})"));
+        }
         let r = &t.restrictions;
         let mut parts = Vec::new();
         if r.row_filter {

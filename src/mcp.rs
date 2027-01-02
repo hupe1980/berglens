@@ -259,7 +259,7 @@ fn tools(metrics: bool, products: bool, checkable: &[String], sql: bool) -> Vec<
                 }, "required": ["table"], "additionalProperties": false})),
             )
             .with_raw_output_schema(obj(json!({"type": "object", "properties": {
-                "table": {"type": "string"}, "snapshot_id": {"type": ["string", "null"]}, "committed_at": {"type": "string"},
+                "table": {"type": "string"}, "table_uuid": {"type": "string"}, "snapshot_id": {"type": ["string", "null"]}, "committed_at": {"type": "string"},
                 "behind": {"type": "integer", "description": "snapshots between it and main"},
                 "checked": {"type": "integer"}, "restricted": {"type": "boolean"}, "read_as": {"type": "string"}
             }, "required": ["table", "snapshot_id", "behind", "checked", "restricted"]})))

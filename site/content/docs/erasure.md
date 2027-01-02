@@ -46,6 +46,9 @@ delete files hide rows from queries, but the data files still hold them until a 
 them. The command exits 0 only when the data is erased, so it can run as a compliance
 check.
 
+**It is about one table.** `table_uuid` in the JSON result names it. Rows of a table that takes over the
+name meanwhile are never counted.
+
 **It shows no data.** The result has counts per snapshot, never values. The predicate is a single
 condition on the table's columns: no subquery, aggregate, window or second statement. It runs under
 your identity, like every query.

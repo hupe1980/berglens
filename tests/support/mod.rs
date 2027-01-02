@@ -100,6 +100,9 @@ pub struct StubState {
     pub issuer_suffix: String,
     /// What the token endpoint answers instead of a token: status and OAuth error code.
     pub refuse_token: Option<(u16, String)>,
+    /// Tables dropped and created again: once `ns\u{1f}name` was loaded that many times, it has this
+    /// UUID and is otherwise the same, snapshot ids included.
+    pub replace_after: HashMap<String, (usize, String)>,
 }
 
 #[derive(Clone)]
@@ -380,6 +383,13 @@ impl Lake {
                 snap["summary"][key] = json!(value);
             }
         }
+    }
+
+    /// Replace `sales.<table>` by one with `uuid` and the same snapshots, after `loads` more loads.
+    pub fn replace_after(&self, table: &str, loads: usize, uuid: &str) {
+        let key = format!("sales\u{1f}{table}");
+        let mut st = self.stub.0.lock().unwrap();
+        st.replace_after.insert(key, (loads, uuid.into()));
     }
 
     /// Edit the table metadata the catalog serves.
@@ -1170,7 +1180,7 @@ async fn load(
         Err(r) => return r,
     };
     let ns = s.levels(&ns);
-    let st = s.0.lock().unwrap();
+    let mut st = s.0.lock().unwrap();
     let full = format!("{}.{t}", ns.replace('\u{1f}', "."));
     if p.unavailable.contains(&full) {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -1192,6 +1202,15 @@ async fn load(
             .is_none_or(|only| only == t || only == format!("{ns}.{t}"))
     {
         body["read-restrictions"] = r.clone();
+    }
+    let key = format!("{ns}\u{1f}{t}");
+    let now = st.replace_after.get_mut(&key).and_then(|(left, uuid)| {
+        *left = left.saturating_sub(1);
+        (*left == 0).then(|| uuid.clone())
+    });
+    if let Some(uuid) = now {
+        st.replace_after.remove(&key);
+        st.tables.get_mut(&key).unwrap().0["table-uuid"] = json!(uuid);
     }
     Json(body).into_response()
 }

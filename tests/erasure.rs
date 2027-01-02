@@ -179,3 +179,21 @@ async fn delete_files_are_no_erasure() {
     let e = erasure(&lake, None, "id = 99").await;
     assert!(!e.erased && e.caveat.is_some(), "{e:?}");
 }
+
+/// The proof names its table, and never counts in one created meanwhile under the name.
+#[tokio::test]
+async fn the_proof_is_about_one_table() {
+    let lake = Lake::new().await;
+    let e = erasure(&lake, None, "id = 99").await;
+    assert!(e.erased && e.table_uuid.is_some(), "{e:?}");
+
+    lake.replace_after("events", 1, "11111111-2222-3333-4444-555555555555");
+    let lens = Lens::new(&lake.config(None)).unwrap();
+    let corr = Correlation::new(None, None);
+    let cred = lens.identity().for_cli(&corr).await.unwrap();
+    let e = lens
+        .erasure("sales.events", "id = 99", cred, corr)
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("was replaced"), "{e}");
+}

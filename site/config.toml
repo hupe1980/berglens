@@ -84,6 +84,10 @@ q = "How does it enforce row filters and column masks?"
 a = "The catalog returns them with each table, per caller. berglens applies the row filter and all nine masking actions inside its scan, before any part of the query sees a value. A restriction it cannot apply fails the query."
 
 [[extra.faq]]
+q = "How do I know which data an answer came from?"
+a = "Every answer carries its provenance, taken from the executed plan: each table with its UUID, snapshot and branch or tag, the row filter and masks applied, the files and bytes read, and a request id for the catalog's audit log."
+
+[[extra.faq]]
 q = "Can AI agents query Iceberg through berglens?"
 a = "Yes, over MCP. Agents get tools for governed metrics and data-contract checks, and SQL only behind its own scope. Every call runs under the user's identity. berglens itself calls no language model."
 

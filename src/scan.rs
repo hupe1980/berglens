@@ -92,6 +92,10 @@ impl fmt::Debug for ReadContext {
 pub struct TableRead {
     /// `ns.table`.
     pub table: String,
+    /// The Iceberg UUID of the table the files belong to: a table dropped and created again has
+    /// another one, even at the same snapshot id. `None` when the metadata has none (format v1).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub table_uuid: Option<String>,
     /// Snapshot read; `None` for a table without snapshots. A string in JSON.
     #[serde(serialize_with = "crate::provenance::id_as_string")]
     pub snapshot_id: Option<i64>,
@@ -284,6 +288,22 @@ impl IcebergTableProvider {
         self.table.restrictions.is_empty()
     }
 
+    /// The catalog plans by name, in a later call than the load, and does not say which table it
+    /// planned. A UUID is never given to a second table: the same one before and after planning
+    /// means the files are this table's. Those of another must not be read under its restrictions.
+    async fn same_after_planning(&self) -> Result<(), Error> {
+        let t = &self.table;
+        let Some(uuid) = t.uuid() else {
+            return Ok(());
+        };
+        let now = self.ctx.session.load_table(&t.namespace, &t.name).await?;
+        if now.uuid().as_ref() == Some(&uuid) {
+            Ok(())
+        } else {
+            Err(Error::replaced(&t.display_name()))
+        }
+    }
+
     /// The files to read, every task carrying the query's schema, field ids and `predicate`.
     async fn plan(
         &self,
@@ -320,6 +340,7 @@ impl IcebergTableProvider {
                     storage_credentials,
                     aliases,
                 } = self.ctx.session.plan_scan(t, request).await?;
+                self.same_after_planning().await?;
                 access.credentials.extend(storage_credentials);
                 access.aliases = aliases;
                 let (io, fetched) = storage::file_io(access);
@@ -584,6 +605,7 @@ impl TableProvider for IcebergTableProvider {
                 .map_err(ext)?;
         let read = TableRead {
             table: self.table.display_name(),
+            table_uuid: self.table.uuid(),
             snapshot_id: self.snapshot.as_ref().map(|s| s.snapshot_id()),
             reference: self.reference.clone(),
             planning: match self.table.planning {
@@ -1010,17 +1032,31 @@ fn conform(batch: RecordBatch, schema: &SchemaRef) -> datafusion::error::Result<
     )?)
 }
 
-/// The tables an executed plan read: scans of one table at one snapshot (a metric query scans a
-/// table once per branch) are merged, their files and bytes summed.
+impl TableRead {
+    /// Whether both read the same thing the same way: all but the files and bytes is equal.
+    pub(crate) fn same_read(&self, other: &Self) -> bool {
+        *self
+            == Self {
+                files: self.files,
+                bytes: self.bytes,
+                ..other.clone()
+            }
+    }
+}
+
+/// The tables an executed plan read. Scans that differ only in files and bytes (a metric query
+/// scans a table once per branch) are merged and these summed; another UUID, ref or restriction is
+/// an entry of its own.
 pub fn table_reads(plan: &Arc<dyn ExecutionPlan>) -> Vec<TableRead> {
     let mut all = Vec::new();
     collect_reads(plan, &mut all);
+    merge(all)
+}
+
+fn merge(all: Vec<TableRead>) -> Vec<TableRead> {
     let mut out: Vec<TableRead> = Vec::new();
     for r in all {
-        match out
-            .iter_mut()
-            .find(|o| o.table == r.table && o.snapshot_id == r.snapshot_id)
-        {
+        match out.iter_mut().find(|o| o.same_read(&r)) {
             Some(o) => {
                 o.files += r.files;
                 o.bytes += r.bytes;
@@ -1122,6 +1158,41 @@ mod tests {
         ] {
             let bound = p.bind(schema.clone(), true).unwrap();
             assert_eq!(looks_for_few(&bound), few, "{bound}");
+        }
+    }
+
+    #[test]
+    fn only_equal_reads_merge() {
+        let read = TableRead {
+            table: "sales.orders".into(),
+            table_uuid: Some("a".into()),
+            snapshot_id: Some(1),
+            planning: "client".into(),
+            files: 1,
+            bytes: 10,
+            ..Default::default()
+        };
+        type Change = fn(&mut TableRead);
+        let changes: [Change; 7] = [
+            |r| r.table = "sales.events".into(),
+            // A table recreated while the query was planned.
+            |r| r.table_uuid = Some("b".into()),
+            |r| r.table_uuid = None,
+            |r| r.snapshot_id = Some(2),
+            |r| r.reference = Some("audit".into()),
+            |r| r.planning = "server".into(),
+            |r| r.restrictions.row_filter = true,
+        ];
+        for change in changes {
+            let mut other = read.clone();
+            change(&mut other);
+            let out = merge(vec![read.clone(), other.clone(), read.clone()]);
+            let both = TableRead {
+                files: 2,
+                bytes: 20,
+                ..read.clone()
+            };
+            assert_eq!(out, [both, other]);
         }
     }
 

@@ -237,3 +237,21 @@ fn a_contract_version_is_defined_once() {
     std::fs::write(&two, CONTRACT.replace("version: 1.2.0\n", "")).unwrap();
     assert!(Contracts::load(&[dir.path().into()]).is_err());
 }
+
+/// Rules load the table again, by name: one replaced after the check began is not what was checked.
+#[tokio::test]
+async fn a_rule_never_judges_another_table() {
+    let lake = Lake::new().await;
+    lake.replace_after("orders", 1, "11111111-2222-3333-4444-555555555555");
+    let r = check_as(&lake, "", None, CONTRACT).await;
+    assert_ne!(
+        r.table_uuid.as_deref(),
+        Some("11111111-2222-3333-4444-555555555555")
+    );
+    let key = r.results.iter().find(|x| x.rule == "key").unwrap();
+    assert_eq!(key.status, Status::Error);
+    assert!(key.retry, "the next check may pass");
+    assert!(key.message.as_deref().unwrap().contains("was replaced"));
+    assert!(!r.publishable);
+    assert!(needs(&r, &["key"]).verify(&r).is_err());
+}

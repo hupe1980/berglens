@@ -407,8 +407,10 @@ impl Lens {
         let plan = plan.ok_or_else(|| Error::Engine("a result without a plan".to_string()))?;
         let mut tables = table_reads(&plan);
         // What the first run read was read.
-        for (t, b) in tables.iter_mut().zip(before) {
-            t.bytes += b.bytes;
+        for b in before {
+            if let Some(t) = tables.iter_mut().find(|t| t.same_read(&b)) {
+                t.bytes += b.bytes;
+            }
         }
         let provenance = Provenance {
             request_id: corr.request_id.clone(),

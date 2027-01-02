@@ -239,3 +239,24 @@ async fn a_rule_that_cannot_run_stops_the_walk() {
         .to_string();
     assert!(e.contains("events.broken"), "{e}");
 }
+
+/// The snapshot is one of the named table; a walk that meets another table of the name fails.
+#[tokio::test]
+async fn the_walk_stays_in_one_table() {
+    let lake = Lake::new().await;
+    let dir = tempfile::tempdir().unwrap();
+    let c = config(&lake, &dir, None);
+    let first = walk(&c, 20).await.table_uuid;
+    assert!(first.is_some());
+
+    lake.replace_after("events", 1, "11111111-2222-3333-4444-555555555555");
+    let lens = Lens::new(&c).unwrap();
+    let corr = Correlation::new(None, None);
+    let cred = lens.identity().for_cli(&corr).await.unwrap();
+    let contracts = Contracts::load(&c.quality.contracts).unwrap();
+    let e = lens
+        .last_publishable(&contracts, "sales.events", 20, cred, corr)
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("was replaced"), "{e}");
+}

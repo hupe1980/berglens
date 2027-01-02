@@ -7,6 +7,7 @@ use arrow::array::{AsArray, Int64Array};
 use berglens::error::Error;
 use berglens::session::Lens;
 use berglens::trace::Correlation;
+use serde_json::json;
 use support::{Lake, Policy};
 
 async fn run(
@@ -44,6 +45,114 @@ async fn client_planned_query_with_provenance() {
     assert_eq!(p.files(), 1);
     assert!(p.bytes() > 0);
     assert_eq!(p.identity, "direct");
+}
+
+const RECREATED: &str = "11111111-2222-3333-4444-555555555555";
+
+/// A name and a snapshot id do not identify a table: one dropped and created again may have both.
+#[tokio::test]
+async fn provenance_names_the_table_not_only_its_name() {
+    let lake = Lake::new().await;
+    lake.policy(
+        "planned",
+        Policy {
+            server_planning: true,
+            ..Default::default()
+        },
+    );
+    // Two scans, merged into one entry.
+    let sql = "select id from sales.orders union all select id from sales.orders";
+    let read = async |token| {
+        let mut out = run(&lake, token, sql).await.unwrap();
+        assert_eq!(out.provenance.tables.len(), 1);
+        out.provenance.tables.remove(0)
+    };
+    let (first, first_planned) = (read(None).await, read(Some("planned")).await);
+    lake.edit_metadata("sales", "orders", |m| m["table-uuid"] = json!(RECREATED));
+    let (second, second_planned) = (read(None).await, read(Some("planned")).await);
+    assert_eq!(first_planned.planning, "server");
+    assert_eq!(first.table_uuid, first_planned.table_uuid);
+    assert_ne!(first.table_uuid, second.table_uuid);
+    for t in [&second, &second_planned] {
+        assert_eq!(t.table_uuid.as_deref(), Some(RECREATED));
+        assert_eq!((&t.table, t.snapshot_id), (&first.table, first.snapshot_id));
+    }
+
+    // The metadata has more to tell than a caller should hear: locations, credentials.
+    let v = serde_json::to_value(&second).unwrap();
+    let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        [
+            "bytes",
+            "files",
+            "planning",
+            "restrictions",
+            "snapshot_id",
+            "table",
+            "table_uuid"
+        ]
+    );
+
+    // What the parser fills in for a v1 table without a UUID is not one.
+    lake.edit_metadata("sales", "orders", |m| {
+        m["table-uuid"] = json!("00000000-0000-0000-0000-000000000000");
+    });
+    for token in [None, Some("planned")] {
+        let v = serde_json::to_value(read(token).await).unwrap();
+        assert!(v.get("table_uuid").is_none(), "{v}");
+    }
+}
+
+/// The catalog plans by name, after the load: the files of a table created meanwhile must not be read
+/// under the restrictions of the one before.
+#[tokio::test]
+async fn a_table_replaced_before_the_catalog_plans_is_not_read() {
+    let lake = Lake::new().await;
+    lake.policy(
+        "planned",
+        Policy {
+            server_planning: true,
+            ..Default::default()
+        },
+    );
+    lake.replace_after("orders", 1, RECREATED);
+    let sql = "select count(*) from sales.orders";
+    let e = run(&lake, Some("planned"), sql).await.unwrap_err();
+    assert!(
+        matches!(&e, berglens::error::Error::Upstream(m) if m.contains("sales.orders was replaced")),
+        "{e:?}"
+    );
+    assert!(lake.recorded().iter().any(|r| r.path.ends_with("/plan")));
+    // Again, as the message says.
+    let out = run(&lake, Some("planned"), sql).await.unwrap();
+    assert_eq!(count(&out), 10);
+}
+
+/// Each name of a table is loaded for itself: what differs between them is never merged away.
+#[tokio::test]
+async fn refs_and_replaced_tables_stay_apart_in_provenance() {
+    let lake = Lake::new().await;
+    let sql = r#"select id from sales.events union all select id from sales."events@main""#;
+    let out = run(&lake, None, sql).await.unwrap();
+    let t = &out.provenance.tables;
+    assert_eq!(t.len(), 2, "{t:?}");
+    assert_eq!(t[0].snapshot_id, t[1].snapshot_id);
+    assert_eq!(t[0].table_uuid, t[1].table_uuid);
+    let mut refs = [t[0].reference.as_deref(), t[1].reference.as_deref()];
+    refs.sort_unstable();
+    assert_eq!(refs, [None, Some("main")]);
+    let footer = berglens::output::footer(&out.provenance, false);
+    assert!(!footer.contains(t[0].table_uuid.as_deref().unwrap()));
+
+    lake.replace_after("events", 1, RECREATED);
+    let out = run(&lake, None, sql).await.unwrap();
+    let t = &out.provenance.tables;
+    assert_eq!(t.len(), 2, "{t:?}");
+    assert_ne!(t[0].table_uuid, t[1].table_uuid);
+    let footer = berglens::output::footer(&out.provenance, false);
+    assert!(footer.contains(&format!("({RECREATED})")), "{footer}");
 }
 
 #[tokio::test]

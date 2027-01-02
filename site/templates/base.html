@@ -59,7 +59,9 @@
   "@graph": [
   {
   "@type": "TechArticle",
-  "headline": {{ page.title | json_encode | safe }},
+  "headline": {{ page_title | json_encode | safe }},
+  "image": {{ get_url(path=config.extra.og_image, trailing_slash=false) | json_encode | safe }},
+  "author": { "@type": "Person", "name": {{ config.author | json_encode | safe }}, "url": "https://github.com/hupe1980" },
   "description": {{ page.description | default(value=config.description) | json_encode | safe }},
   "url": {{ page.permalink | json_encode | safe }},
   "inLanguage": "en",
@@ -107,6 +109,8 @@
         "Governed metrics from Apache Ossie semantic models",
         "MCP server for AI agents",
         "ODCS data-contract checks with OpenLineage results",
+        "Provenance with every answer: table UUIDs, snapshots and restrictions applied",
+        "GDPR erasure check across snapshots, branches and tags",
         "Arrow Flight SQL"
       ]
     },

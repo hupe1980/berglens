@@ -42,8 +42,7 @@ Files named `*.ossie.yaml` (or `.yml`, `.json`) under `metrics.models` are loade
 stops `serve` with the file and the problem.
 
 `primary_key`, `from_columns` and `to_columns` name **fields** of the dataset, not columns of the
-table: the two may differ. A name that is not a field stops the
-load.
+table: the two may differ. A name that is not a field stops the load.
 
 **`/` keeps the fraction.** In the model's expressions, in a metric query's filter and between
 `AGG()` results, `5 / 2` is `2.5`, as Ossie defines it; `DECIMAL` stays exact. For integer division

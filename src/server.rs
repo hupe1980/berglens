@@ -872,6 +872,7 @@ async fn table_facts(
         .collect();
     let body = json!({
         "table": full,
+        "table_uuid": t.uuid(),
         "namespace": t.namespace,
         "name": t.name,
         "format_version": format!("{:?}", md.format_version()),
@@ -1018,11 +1019,13 @@ pub fn verdict_json(
         .flat_map(|r| r.results.iter())
         .filter(|x| x.blocking && matches!(x.status, Status::Failed | Status::Error))
         .collect();
+    // Each contract loads the table: one UUID is named only if all saw the same table.
+    let uuid = reports.first().and_then(|r| r.table_uuid.as_ref());
     json!({
         "table": table,
         "ref": reference,
         "snapshot_id": reports.first().and_then(|r| r.snapshot_id).map(|s| s.to_string()),
-        "table_uuid": reports.iter().find_map(|r| r.table_uuid.as_ref()),
+        "table_uuid": uuid.filter(|u| reports.iter().all(|r| r.table_uuid.as_ref() == Some(u))),
         "coverage": reports.iter().map(|r| r.coverage).min(),
         "publishable": failed.is_empty(),
         "failed": failed,
@@ -1036,12 +1039,14 @@ pub fn verdict_json(
     })
 }
 
-/// Re-check tables whose snapshot changed — and tables with a freshness SLA every time — as the
+/// Re-check tables whose snapshot changed, or that were created again — and tables with a freshness SLA every time — as the
 /// service identity. A snapshot is done when its rules ran and its notices arrived; until then every
 /// tick checks it again. Reloaded definitions are checked at once, on every table: a new rule says
 /// something new about an old snapshot.
 pub async fn schedule_checks(s: AppState, every: std::time::Duration) {
-    let mut last: std::collections::HashMap<String, Option<i64>> = Default::default();
+    // The table's UUID and snapshot, by name.
+    let mut last: std::collections::HashMap<String, (Option<String>, Option<i64>)> =
+        Default::default();
     let mut tick = tokio::time::interval(every);
     // A run that takes longer than `every` is not followed by the ticks it missed.
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1078,7 +1083,10 @@ pub async fn schedule_checks(s: AppState, every: std::time::Duration) {
                 .load_table(cred.clone(), corr.clone(), &ns, &tbl)
                 .await
             {
-                Ok(t) => t.metadata.current_snapshot().map(|x| x.snapshot_id()),
+                Ok(t) => (
+                    t.uuid(),
+                    t.metadata.current_snapshot().map(|x| x.snapshot_id()),
+                ),
                 Err(e) => {
                     tracing::warn!("quality: {name}: {e}");
                     continue;

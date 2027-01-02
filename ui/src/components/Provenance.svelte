@@ -35,6 +35,7 @@
             {#each t.restrictions.masks as [col, action]}
               <span class="state restricted"><Symbol name="eye-slash" size={12} />{col} · {action}</span>
             {/each}
+            {#if t.table_uuid}<span class="muted mono uuid">table {t.table_uuid}</span>{/if}
           </li>
         {/each}
       </ul>
@@ -97,6 +98,11 @@
     flex-wrap: wrap;
     gap: 6px 10px;
     align-items: center;
+  }
+  .uuid {
+    flex-basis: 100%;
+    font-size: 12px;
+    overflow-wrap: anywhere;
   }
   a {
     color: var(--accent-ink);

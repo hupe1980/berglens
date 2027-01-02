@@ -56,7 +56,7 @@ the conversation:
 <a href="../../screenshots/mcp-app.webp" aria-label="Open the full-size screenshot: A verified answer rendered as an MCP app view">
 <picture>
 <source srcset="../../screenshots/mcp-app-dark.webp" media="(prefers-color-scheme: dark)">
-<img src="../../screenshots/mcp-app.webp" alt="The MCP app view: the verified mark, a table and bars of revenue and returns by region, tables read and the policy applied" width="1520" height="1312" loading="lazy" decoding="async">
+<img src="../../screenshots/mcp-app.webp" alt="The MCP app view: the verified mark, a table and bars of revenue and returns by region, tables read and the policy applied" width="1520" height="1452" loading="lazy" decoding="async">
 </picture>
 </a>
 <figcaption>The answer an agent got, as the person in the chat sees it.</figcaption>

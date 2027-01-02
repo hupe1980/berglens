@@ -4,6 +4,30 @@ Notable changes to berglens. The format follows [Keep a Changelog](https://keepa
 and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before 1.0, a
 minor version may break.
 
+## [0.4.0] — 2027-01-02
+
+**Security: upgrade if your catalog plans scans (`scan-planning-mode: server`).** A table dropped and created
+again while a query was being planned was read under the old table's restrictions. Such a query now
+fails, unless the table has no UUID (possible in format v1). All earlier versions are affected.
+
+### Breaking
+
+- **Provenance:** a table and a branch of it at the same snapshot are two entries of `tables`. The second
+  ref used to be dropped.
+- **Library:** `TableRead`, `LastPublishable` and `Erasure` have a new public field, `table_uuid`.
+
+### Added
+
+- **Table UUID** in provenance (`tables[].table_uuid`), the last publishable snapshot, erasure results, owner
+  notices and the UI: it tells a recreated table from the one you expect, even at the same snapshot id.
+
+### Fixed
+
+- **Server-side planning:** the table is loaded again after planning, one more metadata request per scan.
+- **Checks**, the erasure check and the last publishable snapshot never count rows of a table that replaced the
+  checked one while they ran.
+- **Scheduled checks and owner notices** treat a recreated table as new.
+
 ## [0.3.0] — 2027-01-01
 
 **Security: upgrade if your catalog returns column masks.** A mask could land on the wrong column. On a
@@ -141,6 +165,7 @@ The first release: a read-only lens over any Iceberg REST catalog.
 - **Distribution:** static Linux binaries (x86_64, arm64), macOS arm64, `brew install
   hupe1980/tap/berglens`, `ghcr.io/hupe1980/berglens`, `cargo install berglens`.
 
+[0.4.0]: https://github.com/hupe1980/berglens/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/hupe1980/berglens/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/hupe1980/berglens/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/hupe1980/berglens/releases/tag/v0.1.0

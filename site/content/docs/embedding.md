@@ -11,7 +11,7 @@ ask the lake directly, with the same restrictions, budgets and provenance:
 
 ```toml
 [dependencies]
-berglens = { version = "0.3", default-features = false }   # without the web UI
+berglens = { version = "0.4", default-features = false }   # without the web UI
 ```
 
 Building needs `protoc`.
@@ -46,12 +46,25 @@ A `Lens` holds what repeated queries share, so build one per catalog, not one pe
 | Kept | For | Shared between |
 |---|---|---|
 | the catalog's `/v1/config` answer | 60 s | requests with the same credential |
-| parsed table metadata | while the catalog returns the same document | requests with the same credential |
+| parsed table metadata | while the catalog returns the same document | requests the catalog sends that document to |
 | manifests, Parquet footers and page indexes | until `catalog.cache` (64 MiB) is full | requests with the same credential |
 
 **Every query still loads its tables from the catalog.** That one request is what brings the current
 snapshot, the caller's credentials and the caller's restrictions, so none of them is ever reused: a
 revoked grant or a new mask applies to the next query. Results and scan plans are not kept either.
+
+## Accept an answer only from the table you expect
+
+Between two calls, a name can pass to a new table. Compare what the query read:
+
+```rust
+let read = &answer.provenance.tables[0];
+if read.table_uuid.as_deref() != Some(expected_uuid) || read.snapshot_id != Some(expected_snapshot) {
+    // another table of this name, or another snapshot: discard the answer
+}
+```
+
+A format v1 table may have no UUID (`None`) and then never matches.
 
 ## Values are parameters
 

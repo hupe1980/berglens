@@ -137,6 +137,7 @@
               <dt>Rows</dt><dd class="muted">not shown: you see only some of them</dd>
             {/if}
             <dt>History</dt><dd>{plural(facts.snapshots, "snapshot")} kept</dd>
+            {#if facts.table_uuid}<dt>Table UUID</dt><dd class="mono uuid">{facts.table_uuid}</dd>{/if}
           </dl>
         {:else}
           <p class="muted">No data yet.</p>
@@ -434,6 +435,9 @@
   }
   a:hover {
     text-decoration: underline;
+  }
+  .uuid {
+    overflow-wrap: anywhere;
   }
   .erasure {
     display: flex;

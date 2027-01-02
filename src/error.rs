@@ -105,6 +105,13 @@ impl std::fmt::Display for BudgetExceeded {
 }
 
 impl Error {
+    /// `table` is no longer the table this request loaded: dropped and created again meanwhile.
+    pub(crate) fn replaced(table: &str) -> Self {
+        Self::Upstream(format!(
+            "{table} was replaced by another table of that name meanwhile: try again"
+        ))
+    }
+
     /// Process exit code for the CLI.
     pub fn exit_code(&self) -> u8 {
         match self {

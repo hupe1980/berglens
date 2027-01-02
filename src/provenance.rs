@@ -2,6 +2,7 @@
 
 use serde::Serialize;
 
+use crate::error::Error;
 use crate::scan::TableRead;
 
 /// Provenance of one query.
@@ -37,6 +38,16 @@ impl Provenance {
     /// Bytes read across all scans.
     pub fn bytes(&self) -> u64 {
         self.tables.iter().map(|t| t.bytes).sum()
+    }
+
+    /// Fails if what was read under the name `table` is not the table with `uuid`: it was dropped
+    /// and created again since that one was loaded.
+    pub(crate) fn same_table(&self, table: &str, uuid: Option<&str>) -> Result<(), Error> {
+        let other = |t: &TableRead| t.table == table && t.table_uuid.as_deref() != uuid;
+        if self.tables.iter().any(other) {
+            return Err(Error::replaced(table));
+        }
+        Ok(())
     }
 
     /// Whether any scanned table was restricted.

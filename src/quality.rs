@@ -479,6 +479,9 @@ pub struct TableReport {
 pub struct LastPublishable {
     /// `namespace.table`.
     pub table: String,
+    /// The table's Iceberg UUID: `snapshot_id` means nothing in another table of this name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub table_uuid: Option<String>,
     /// The snapshot, or `None` when none of the checked ones passed (a string in JSON).
     #[serde(serialize_with = "crate::provenance::id_as_string")]
     pub snapshot_id: Option<i64>,
@@ -1086,6 +1089,9 @@ struct Run<'a> {
     cred: CatalogCredential,
     corr: Correlation,
     restricted: AtomicBool,
+    /// The checked table and its UUID.
+    table: String,
+    uuid: Option<String>,
 }
 
 impl Run<'_> {
@@ -1096,6 +1102,9 @@ impl Run<'_> {
             .lens
             .query(self.cred.clone(), self.corr.clone(), sql)
             .await?;
+        // Rules load the table again, by name.
+        out.provenance
+            .same_table(&self.table, self.uuid.as_deref())?;
         if out.provenance.restricted() {
             self.restricted.store(true, Ordering::Relaxed);
         }
@@ -1141,6 +1150,7 @@ impl Lens {
         let deadline = Instant::now() + self.timeout();
         let mut out = LastPublishable {
             table: table.to_string(),
+            table_uuid: loaded.uuid(),
             snapshot_id: None,
             committed_at: None,
             behind: 0,
@@ -1171,6 +1181,12 @@ impl Lens {
                 break;
             };
             let reports = reports?;
+            if reports
+                .iter()
+                .any(|r| r.coverage != Coverage::None && r.table_uuid != out.table_uuid)
+            {
+                return Err(Error::replaced(table));
+            }
             if let Some(x) = reports
                 .iter()
                 .flat_map(|r| &r.results)
@@ -1306,7 +1322,10 @@ impl Lens {
                 Ok((t, snap))
             });
         let hidden = loaded.as_ref().is_err_and(Error::hides);
+        let table_uuid = loaded.as_ref().ok().and_then(|(t, _)| t.uuid());
         let run = Run {
+            table: display.clone(),
+            uuid: table_uuid.clone(),
             lens: self,
             cred,
             corr,
@@ -1564,7 +1583,7 @@ impl Lens {
             contract: c.id.clone(),
             contract_version: c.version.clone(),
             table: display,
-            table_uuid: loaded.as_ref().ok().and_then(|(t, _)| t.uuid()),
+            table_uuid,
             reference: reference.map(String::from),
             snapshot_id,
             results,

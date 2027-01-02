@@ -480,3 +480,36 @@ async fn a_changed_contract_is_checked_at_once() {
     assert_eq!(got.len(), 2, "{got:?}");
     assert_eq!(got[1]["failed"].as_array().unwrap().len(), 2, "{got:?}");
 }
+
+/// A table dropped and created again may have the old snapshot id. It is checked and reported as the
+/// new table it is.
+#[tokio::test]
+async fn a_recreated_table_is_news() {
+    let lake = Lake::new().await;
+    let (hook, got) = receiver().await;
+    let dir = tempfile::tempdir().unwrap();
+    let c = scheduled(config(&lake, product(&dir, &hook)), &lake);
+    tokio::spawn(berglens::server::schedule_checks(
+        AppState::new(&c).unwrap(),
+        std::time::Duration::from_millis(200),
+    ));
+    let wait = async |n: usize| {
+        for _ in 0..100 {
+            if got.lock().unwrap().len() >= n {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        // Two more ticks: nothing is said twice.
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        got.lock().unwrap().clone()
+    };
+    assert_eq!(wait(1).await.len(), 1);
+    let uuid = "11111111-2222-3333-4444-555555555555";
+    lake.edit_metadata("sales", "orders", |m| m["table-uuid"] = json!(uuid));
+    let got = wait(2).await;
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert_eq!(got[0]["snapshot_id"], got[1]["snapshot_id"]);
+    assert_ne!(got[0]["table_uuid"], got[1]["table_uuid"]);
+    assert_eq!(got[1]["table_uuid"], uuid);
+}

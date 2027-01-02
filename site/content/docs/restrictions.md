@@ -75,5 +75,9 @@ falls back to credentials it happens to have (environment variables, instance ro
 returned credential covers is not read. If a pre-signed data file has position deletes that do not
 name their original file, the query fails rather than return deleted rows.
 
+The catalog plans by table name, after it returned your restrictions. berglens loads the table once more
+after planning; if another table has taken the name, the query fails, because the restrictions were not
+written for it. Only a format v1 table without a UUID cannot be told from its successor.
+
 Local `file://` locations are read only when the catalog itself is on a loopback address (a
 development setup); otherwise a catalog could point berglens at files on its own host.

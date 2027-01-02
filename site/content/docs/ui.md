@@ -47,8 +47,8 @@ A question is a link (`/ui/#/ask?q=…`): share it, and the recipient sees their
 ## Tables and a table
 
 **Tables** lists every table the catalog lets you see; 🔒 marks those it restricts for you. A table
-page shows the current snapshot, the policy for you (which rows and columns are restricted — never
-the filter's values), retention, the schema with masked columns marked, the data contracts that
+page shows the current snapshot, the table's UUID, the policy for you (which rows and columns are
+restricted — never the filter's values), retention, the schema with masked columns marked, the data contracts that
 cover it (with **Run checks**), the metrics built on it, and recent quality runs.
 
 <figure class="shot">

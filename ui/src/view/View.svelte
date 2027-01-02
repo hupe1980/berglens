@@ -17,7 +17,7 @@
   const answer = $derived(Array.isArray(data.columns) ? (data as unknown as Answer) : null);
   const verdict = $derived(
     typeof data.publishable === "boolean" && Array.isArray(data.results)
-      ? (data as { table: string; ref?: string | null; snapshot_id?: string | null; publishable: boolean; results: RuleResult[]; coverage: Coverage })
+      ? (data as { table: string; ref?: string | null; table_uuid?: string | null; snapshot_id?: string | null; publishable: boolean; results: RuleResult[]; coverage: Coverage })
       : null,
   );
 </script>
@@ -66,6 +66,7 @@
         <span class="muted small mono">snapshot {verdict.snapshot_id ?? "—"}</span>
         {#if verdict.coverage === "restricted"}<span class="muted small"><Symbol name="lock" size={12} />your rows</span>{/if}
       </p>
+      {#if verdict.table_uuid}<p class="muted small mono">table {verdict.table_uuid}</p>{/if}
       <Rules results={verdict.results} />
     </section>
   {:else}

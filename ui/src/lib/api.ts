@@ -69,6 +69,8 @@ export interface Restrictions {
 // Snapshot ids are 64-bit: the API sends them as strings so no JavaScript number rounds them.
 export interface TableRead {
   table: string;
+  /** Another table of the same name has another one. Absent when the metadata has none (format v1). */
+  table_uuid?: string;
   /** The branch or tag the query named (`orders@audit`). */
   ref?: string;
   snapshot_id: string | null;
@@ -142,6 +144,7 @@ export interface RuleResult {
 export interface Report {
   contract: string;
   table: string;
+  table_uuid?: string;
   ref?: string;
   snapshot_id: string | null;
   results: RuleResult[];
@@ -158,6 +161,7 @@ export interface Ref {
 }
 export interface TableFacts {
   table: string;
+  table_uuid: string | null;
   namespace: string[];
   name: string;
   format_version: string;
@@ -212,6 +216,7 @@ export interface ProductPort {
 /** The newest snapshot of main that passes the table's contracts. */
 export interface LastPublishable {
   table: string;
+  table_uuid?: string;
   snapshot_id: string | null;
   committed_at?: string;
   behind: number;
@@ -222,6 +227,7 @@ export interface LastPublishable {
 /** Where rows matching a predicate are still readable. */
 export interface Erasure {
   table: string;
+  table_uuid?: string;
   predicate: string;
   erased: boolean;
   caveat?: string;

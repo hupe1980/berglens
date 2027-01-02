@@ -25,6 +25,9 @@ const DAY_MS: i64 = 86_400_000;
 pub struct Erasure {
     /// `namespace.table`.
     pub table: String,
+    /// The table's Iceberg UUID: the answer is about this table, not a later one of its name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub table_uuid: Option<String>,
     /// The predicate as it ran.
     pub predicate: String,
     /// No retained snapshot holds a matching row or has delete files, all were scanned, the view was
@@ -166,6 +169,7 @@ impl Lens {
         let deadline = Instant::now() + self.timeout();
         let mut out = Erasure {
             table: table.to_string(),
+            table_uuid: t.uuid(),
             predicate: predicate.clone(),
             erased: false,
             caveat: None,
@@ -201,6 +205,7 @@ impl Lens {
                     continue;
                 }
             };
+            o.provenance.same_table(table, out.table_uuid.as_deref())?;
             let rows = o
                 .batches
                 .iter()

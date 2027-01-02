@@ -131,6 +131,8 @@ publishes or a downstream job reads:
 | `coverage` | what was judged: `table`; `restricted`, only the rows and columns you may see; `none`, nothing could be read |
 | `snapshot_id`, `table_uuid` | which data, of which table: a table dropped and created again has another UUID |
 
+If the table is replaced while its rules run, they end in an error instead of judging the new one.
+
 ## Proof that certain rules passed
 
 `publishable` says that nothing blocking failed, not that a rule you rely on ran: it may be skipped, or
@@ -196,9 +198,9 @@ berglens check --table sales.events --last-publishable
 
 berglens walks `main` back from its current snapshot, checks each against the table's contracts, and
 stops at the first that passes: at most 20 snapshots (`depth`, up to 50), within one request's time
-budget. `GET /v1/quality/last-publishable?table=` returns `{snapshot_id, committed_at, behind, checked,
-restricted}`, the MCP tool `last_publishable` answers the same with `read_as`, and the table page has a
-**Last publishable** button. The CLI exits 1 when no checked snapshot passes.
+budget. `GET /v1/quality/last-publishable?table=` returns `{table_uuid, snapshot_id, committed_at, behind,
+checked, restricted}`, the MCP tool `last_publishable` answers the same with `read_as`, and the table
+page has a **Last publishable** button. The CLI exits 1 when no checked snapshot passes.
 
 `latency` and `frequency` are left out: they measure how old the data is now, not whether a snapshot
 was good. When a blocking rule cannot run, the walk stops with an error, because that snapshot was not

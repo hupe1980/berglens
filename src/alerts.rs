@@ -4,9 +4,9 @@
 //! report is not publishable and describes the table itself: it loaded, without read restrictions,
 //! at the current snapshot or a named ref. It carries a one-line `text` (Slack and Teams incoming
 //! webhooks render it) and the failed rules' ids, values and expectations, never engine messages,
-//! which can quote row values. Each failing (url, table, snapshot, contract) is delivered once per
-//! process, and once more when a snapshot that failed on a branch is published to `main`; a failed
-//! delivery is logged and counted, and the next check sends it again.
+//! which can quote row values. Each failing (url, table UUID, snapshot, contract) is delivered once
+//! per process, and once more when a snapshot that failed on a branch is published to `main`; a
+//! failed delivery is logged and counted, and the next check sends it again.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -90,8 +90,13 @@ impl Alerts {
                         .iter()
                         .map(|x| {
                             format!(
-                                "{url}\u{1f}{}\u{1f}{published}\u{1f}{:?}\u{1f}{}\u{1f}{}\u{1f}{}",
-                                r.table, r.snapshot_id, r.contract, x["rule"], x["expected"]
+                                "{url}\u{1f}{}\u{1f}{:?}\u{1f}{published}\u{1f}{:?}\u{1f}{}\u{1f}{}\u{1f}{}",
+                                r.table,
+                                r.table_uuid,
+                                r.snapshot_id,
+                                r.contract,
+                                x["rule"],
+                                x["expected"]
                             )
                         })
                         .collect();
@@ -148,6 +153,7 @@ impl Alerts {
                         "text": text,
                         "product": p.id,
                         "table": r.table,
+                        "table_uuid": r.table_uuid,
                         "ref": r.reference,
                         "snapshot_id": r.snapshot_id.map(|s| s.to_string()),
                         "contract": r.contract,
